@@ -237,8 +237,35 @@ fn fes_system_block_returns_through_nested_calls_before_restoring_body_wait() ->
 }
 
 #[test]
+fn message_visibility_notification_runs_its_tail_before_returning_to_the_body() -> Result<()> {
+    let (mut driver, mut shared) = message_callback_driver()?;
+    assert!(matches!(driver.advance(10, &mut shared, 64)?, FesDriverEffect::Waiting { .. }));
+    let body_position = driver.interpreter.position();
+
+    for visible in [0, 1] {
+        driver.interpreter.local_values_mut()[0] = visible;
+        assert!(driver.dispatch_system_block(b"MES_SHOW")?);
+        assert!(matches!(driver.advance_notification(11, &mut shared, 64)?,
+            FesDriverEffect::SystemBlock { name, complete: false } if name == b"MES_SHOW"));
+        assert!(matches!(driver.advance_notification(11, &mut shared, 64)?,
+            FesDriverEffect::Command(command) if command.source == br"pl disp \52"
+                && command.context.block == b"MES_SHOW" && command.context.local[52] == visible));
+        assert!(matches!(driver.advance_notification(11, &mut shared, 64)?,
+            FesDriverEffect::SystemBlock { name, complete: true } if name == b"MES_SHOW"));
+        assert_eq!(driver.interpreter.position(), body_position);
+        assert_eq!(driver.interpreter.call_depth(), 1);
+        assert_eq!(driver.waiting(), Some(&FesDriverWait::Frames { until: 110 }));
+    }
+    assert_eq!(driver.interpreter.local_values()[100], 2);
+    assert!(matches!(driver.advance(110, &mut shared, 64)?, FesDriverEffect::Frame));
+    assert_eq!(driver.interpreter.current_block(), b"START");
+    Ok(())
+}
+
+#[test]
 fn fes_system_block_keeps_legacy_return_without_leaking_handler_calls() -> Result<()> {
-    for (verified, block) in [(false, b"MES_SHOW".as_slice()), (true, b"MES_OTHER".as_slice())] {
+    let block = b"MES_OTHER";
+    for verified in [false, true] {
         let (mut driver, mut shared) = message_callback_driver()?;
         driver.set_rebellions_message_fes_source(verified);
         assert!(matches!(driver.advance(10, &mut shared, 64)?, FesDriverEffect::Waiting { .. }));

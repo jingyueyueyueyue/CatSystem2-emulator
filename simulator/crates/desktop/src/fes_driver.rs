@@ -778,9 +778,12 @@ impl FesScriptDriver {
                 if handler.phase == HandlerPhase::System
                     && handler.target.name.is_empty()
                     && handler.target.bank == 0
-                    && returns.as_ref().is_some_and(|returns| {
+                    // Visibility notifications can call helpers before updating
+                    // the message plane and text. Return to that tail before
+                    // restoring the parked main block.
+                    && (handler.event == b"MES_SHOW" || returns.as_ref().is_some_and(|returns| {
                         returns.applies(&handler.event, self.interpreter.current_block())
-                    })
+                    }))
                     && self.interpreter.return_call_at_block_end(handler.depth)
                 {
                     continue;
@@ -1250,8 +1253,7 @@ impl FesScriptDriver {
                 && handler.target.name.is_empty()
                 && matches!(
                     (handler.event.as_slice(), self.interpreter.current_block()),
-                    (b"MES_SHOW" | b"MES_WAITINPUT" | b"MES_WAITPAGE", b"SETBUTTON" | b"_SETBUTTON")
-                        | (b"MES_SHOW", b"PDA_ON")
+                    (b"MES_WAITINPUT" | b"MES_WAITPAGE", b"SETBUTTON" | b"_SETBUTTON")
                 ));
         if self.interpreter.at_block_end()
             && (!preserves_nested_returns || self.interpreter.call_depth() <= handler.depth)
