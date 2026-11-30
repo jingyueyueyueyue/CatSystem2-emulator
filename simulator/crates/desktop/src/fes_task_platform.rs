@@ -2475,6 +2475,56 @@ mod media_lifecycle_tests {
     }
 
     #[test]
+    fn fes_string_table_routes_file_and_writes_shared_string_bytes() -> Result<()> {
+        let legacy = b"002\twrong\r\n007\t\x82\xa0\\nword\tother\tlast\r\n\
+            continuation\r\n\r\n42\nnext\r008\tnew row\t\r\n";
+        let mut archive = b"KIF\0\x01\x00\x00\x00".to_vec();
+        archive.extend_from_slice(b"legacy.csv");
+        archive.resize(72, 0);
+        archive.extend_from_slice(&80u32.to_le_bytes());
+        archive.extend_from_slice(&(legacy.len() as u32).to_le_bytes());
+        archive.extend_from_slice(legacy);
+        with_script_sections(&[
+            (b"DEFINE", &[b"STRTABLE words[2]"]),
+            (b"OBJECT FILE", &[b"words[0] legacy.csv", b"words[1] unicode.csv"]),
+            (b"START", &[
+                b"words get 7 0 400",
+                b"words[$10] get $11 1 401",
+                b"words get 7 2 402",
+                b"words get 1 0 403",
+                b"words get 7 1 404",
+                b"words get 8 0 405",
+                b"words get 8 1 406",
+            ]),
+        ], &[
+            ("config/startup.xml", br#"<?xml version="1.0" encoding="UTF-8"?><document><INT>
+                <int00><name>config</name><int>config.int</int><ext>xml</ext><dir>config</dir></int00>
+                </INT></document>"#),
+            ("config.int", &archive),
+            ("unicode.csv", b"\xef\xbb\xbf007\tfirst\t\xe3\x81\x84\n\xe3\x81\x86"),
+        ], |host, view, runtime, driver, shared| {
+            shared.shared[10] = 1;
+            shared.shared[11] = 7;
+            shared.strings.insert(402, b"old".to_vec());
+            shared.strings.insert(403, b"old".to_vec());
+            for _ in 0..7 {
+                command(host, view, runtime, driver, shared)?;
+            }
+            assert_eq!(shared.strings[&400], b"\x82\xa0\\nword");
+            assert_eq!(shared.strings[&401], b"\xe3\x81\x84\\n\xe3\x81\x86");
+            assert_eq!(shared.strings[&402], b"last\\ncontinuation\\n\\n42\\nnext");
+            assert!(shared.strings[&403].is_empty());
+            assert_eq!(shared.strings[&404], b"other");
+            assert_eq!(shared.strings[&405], b"new row");
+            assert!(shared.strings[&406].is_empty());
+            let origins = &host.data_services.cst_text_origins;
+            assert_eq!(origins.shared(400, &shared.strings[&400]), Some(crate::ScriptTextEncoding::Cp932));
+            assert_eq!(origins.shared(401, &shared.strings[&401]), Some(crate::ScriptTextEncoding::Utf8));
+            Ok(())
+        })
+    }
+
+    #[test]
     fn fes_bgtable2_queries_enabled_rows_and_exact_variant_cells() -> Result<()> {
         let commands: &[&[u8]] = &[
             b"bg[0] max 880",

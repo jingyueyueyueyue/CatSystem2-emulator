@@ -7,6 +7,9 @@ use super::fes_driver::{FesDriverEffect, FesScriptDriver};
 use super::fes_tasks::FesTaskView;
 use super::{FesRuntime, LoggingHost};
 
+#[path = "fes_string_table.rs"]
+mod string_table;
+
 pub(super) fn apply_effect(
     host: &mut LoggingHost<'_>, view: &FesTaskView, runtime: &mut FesRuntime,
     driver: &mut FesScriptDriver, effect: &FesDriverEffect, shared: &mut ExpressionState,
@@ -54,6 +57,9 @@ pub(super) fn apply_effect(
         return Ok(Some(true));
     }
     if super::database_native::apply_fes_effect(host, driver, effect, shared)? {
+        return Ok(Some(true));
+    }
+    if string_table::apply_effect(host, driver, effect, shared)? {
         return Ok(Some(true));
     }
     if let Some(result) = driver.apply_file_effect(host, effect, shared)? {

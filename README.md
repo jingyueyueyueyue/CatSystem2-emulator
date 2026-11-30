@@ -48,6 +48,8 @@
 }
 ```
 
+自动模式优先读取清单内的封包，缺项时继续读取已安装的游戏资源和 `UPDATE` 封包。补丁可用 `font_family` 指定封包内的字族。若安装目录提供 UIF 替字字体及 `uif_config.json`，模拟器也可按其中的字族设置显示游戏自带的汉化。
+
 ## 项目目录
 
 | 目录 | 说明 |
@@ -57,6 +59,7 @@
 | `scripts/build/` | Windows 与 Android 构建脚本 |
 | `scripts/convert/` | 游戏资源与汉化补丁转换脚本 |
 | `scripts/analysis/` | PC 自动化回放测试、Android 性能分析与静态检查脚本 |
+| `localization/sengokux/` | 《战国恋姬 X》的模拟器汉化封包和加载清单 |
 
 ## 测试过的游戏
 

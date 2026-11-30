@@ -383,7 +383,9 @@ impl FesTask {
                 !crate::fes_task_platform::checkpoint::supported_object(&object.definition.kind_name)
                     && !crate::fes_text::is_text_kind(&object.definition.kind_name)
                     && !matches!(object.definition.kind_name.as_slice(),
-                        b"VIEWPORT" | b"IMGWND" | b"SLIDER" | b"SCROLL2" | b"SCROLL" | b"DRAW" | b"SOUND" | b"SNDTABLE" | b"PARTICLE" | b"SAVEPANEL")) {
+                        b"VIEWPORT" | b"IMGWND" | b"SLIDER" | b"SCROLL2" | b"SCROLL" | b"DRAW"
+                            | b"SOUND" | b"SNDTABLE" | b"PARTICLE" | b"SAVEPANEL")
+                    && object.definition.kind != cs2_runtime::FesObjectKind::StringTable) {
                 bail!("FES checkpoint object kind needs its matching extension owner/physical-task adapter");
             }
             if let Some(scope) = self.button_refresh.as_ref().and_then(|refresh| refresh.notifications.as_ref()) {

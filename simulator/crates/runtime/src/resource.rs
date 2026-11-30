@@ -966,6 +966,8 @@ impl ResourceIndex {
     }
 
     pub fn initialize_resource_router(&mut self) -> RuntimeResult<()> {
+        self.diagnostics.retain(|diagnostic| !diagnostic.message.starts_with(
+            crate::resource_router::ARCHIVE_LIST_WARNING_PREFIX));
         self.routing_startup = None;
         self.routing_document.take();
         let mut startup = None;
@@ -992,7 +994,10 @@ impl ResourceIndex {
             };
             (Some(config), parent.strip_prefix(&self.root).unwrap_or(Path::new("")).to_path_buf())
         } else { (None, PathBuf::new()) };
-        let router = ResourceRouter::from_index(self, config.as_deref(), &base)?;
+        let mut diagnostics = Vec::new();
+        let router = ResourceRouter::from_index(self, config.as_deref(), &base, &mut diagnostics);
+        self.diagnostics.extend(diagnostics);
+        let router = router?;
         self.routing_base = base;
         self.set_resource_router(router)
     }
@@ -1767,14 +1772,15 @@ fn parse_archive(
             source,
         })?
         .len();
-    if file_length >= 8 {
-        let mut signature = [0u8; 8];
-        file.read_exact(&mut signature).map_err(|source| RuntimeError::Io {
-            path: path.to_path_buf(), source,
-        })?;
-        if &signature == cs2_formats::archive::fuyin::SIGNATURE {
-            return parse_fuyin_archive(&mut file, path, relative_path, file_length);
-        }
+    if file_length < KIF_HEADER_SIZE {
+        return Ok(malformed_archive(relative_path, 0, "archive header is truncated"));
+    }
+    let mut signature = [0u8; 8];
+    file.read_exact(&mut signature).map_err(|source| RuntimeError::Io {
+        path: path.to_path_buf(), source,
+    })?;
+    if &signature == cs2_formats::archive::fuyin::SIGNATURE {
+        return parse_fuyin_archive(&mut file, path, relative_path, file_length);
     }
     let (table, entry_count, layout) = match read_archive_directory(&mut file, path, file_length) {
         Ok(value) => value,

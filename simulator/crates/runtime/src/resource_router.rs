@@ -1,7 +1,7 @@
 //! Independent resource routing from docs/resources.md and fixed PE mount code.
 //! Paths are UTF-16; only prefix comparison is ASCII insensitive. No path
 //! normalization, global candidate sorting, resource decoding or I/O happens here.
-use crate::{RuntimeError, RuntimeResult};
+use crate::{RuntimeError, RuntimeResult, ScanDiagnostic, ScanDiagnosticLevel};
 use encoding_rs::{GBK, SHIFT_JIS};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -87,6 +87,8 @@ pub struct ResourceRouter {
     localized_scene_encodings: Vec<(usize, LocalizedSceneEncoding)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     declared_localization_patches: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    localization_font_family: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -98,6 +100,7 @@ pub enum LocalizedSceneEncoding {
 }
 
 const LOCALIZATION_MANIFEST: &str = "cs2-localization.json";
+pub(crate) const ARCHIVE_LIST_WARNING_PREFIX: &str = "archive list: ";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -110,6 +113,13 @@ struct LocalizationManifest {
 struct LocalizationPatch {
     archive: String,
     scene_encoding: Option<LocalizedSceneEncoding>,
+    font_family: Option<String>,
+}
+
+fn valid_font_family(name: &str) -> Option<&str> {
+    let name = name.trim();
+    (!name.is_empty() && !name.chars().any(char::is_control) && name.encode_utf16().count() <= 63)
+        .then_some(name)
 }
 
 impl Default for ResourceRouter {
@@ -117,7 +127,7 @@ impl Default for ResourceRouter {
         Self { slots: vec![ResourceSlot::default(); 256], groups: Vec::new(), patches: Vec::new(),
             island_chinese_scene: None, island_chinese_fes: None, daydream_gbk_scene_archive: None,
             campanella_glyph_patch: None, localized_scene_encodings: Vec::new(),
-            declared_localization_patches: Vec::new() }
+            declared_localization_patches: Vec::new(), localization_font_family: None }
     }
 }
 
@@ -147,6 +157,10 @@ pub(crate) fn encode_wide_name<'a>(name: &str, scratch: &'a mut [u16; MAX_PATH_U
 enum RouteSource<'a> { File(&'a [u16]), Archive(u8), Patch(usize) }
 
 impl ResourceRouter {
+    pub fn localization_font_family(&self) -> Option<&str> {
+        self.localization_font_family.as_deref()
+    }
+
     pub fn is_island_chinese_scene(&self, index: &crate::ResourceIndex, path: &Path) -> bool {
         Self::matches_archive(self.island_chinese_scene, index, path)
     }
@@ -471,9 +485,12 @@ impl ResourceRouter {
     /// explicit and ordered; no same-name archive is selected globally.
     pub(crate) fn from_index(
         index: &crate::ResourceIndex, config: Option<&cs2_formats::ConfigXml>,
-        base: &std::path::Path,
+        base: &Path, diagnostics: &mut Vec<ScanDiagnostic>,
     ) -> RuntimeResult<Self> {
-        let mut builder = MountBuilder { index, base, router: Self::default(), occupied: [false; 256], active_lists: Vec::new() };
+        let mut builder = MountBuilder {
+            index, base, router: Self::default(), occupied: [false; 256],
+            active_lists: Vec::new(), diagnostics,
+        };
         if let Some(config) = config {
             for slot in 0..128 {
                 let key = format!("int{slot:02}");
@@ -495,7 +512,9 @@ impl ResourceRouter {
                 let loaded = builder.register(&name, &directory)?;
                 if loaded.is_none() && (0..64).any(|need| {
                     config.integer(&[b"document", b"INT", format!("need{need:02}").as_bytes()], -1) == slot
-                }) { return Err(error("required startup INT registration failed")); }
+                }) {
+                    return Err(error(&format!("required startup INT registration failed for {name:?}")));
+                }
             }
             if index.game_language() != GameLanguage::Japanese {
                 builder.bind_island_translation();
@@ -532,6 +551,9 @@ impl ResourceRouter {
             builder.router.patches.retain(|mount| !disabled.contains(&Some(mount.archive)));
             return Ok(builder.router);
         }
+        if builder.router.localization_font_family.is_none() {
+            builder.router.localization_font_family = builder.installed_uif_font_family();
+        }
         builder.router.campanella_glyph_patch = campanella;
         let labyrinth_patch = base.join(crate::resource::LABYRINTH_PATCH);
         if let Some((archive, entry)) = index.archives().iter().enumerate()
@@ -557,6 +579,7 @@ struct MountBuilder<'a> {
     router: ResourceRouter,
     occupied: [bool; 256],
     active_lists: Vec<String>,
+    diagnostics: &'a mut Vec<ScanDiagnostic>,
 }
 
 impl MountBuilder<'_> {
@@ -606,6 +629,11 @@ impl MountBuilder<'_> {
                 if let Some(encoding) = patch.scene_encoding {
                     self.router.localized_scene_encodings.push((archive, encoding));
                 }
+                if let Some(family) = patch.font_family {
+                    let family = valid_font_family(&family)
+                        .ok_or_else(|| error("cs2-localization.json: invalid font family"))?;
+                    self.router.localization_font_family.get_or_insert_with(|| family.to_owned());
+                }
             }
         }
         // Declared patches come first. Keep the original update order for the fallback.
@@ -615,6 +643,31 @@ impl MountBuilder<'_> {
         patches.append(&mut self.router.patches);
         self.router.patches = patches;
         Ok(())
+    }
+
+    fn installed_uif_font_family(&self) -> Option<String> {
+        let relative = self.base.join("uif_config.json");
+        let config = self.index.files().iter()
+            .find(|file| physical_path_equal(&file.relative_path, &relative) && file.size <= 64 * 1024)?;
+        let mut bytes = Vec::new();
+        std::fs::File::open(self.index.root().join(&config.relative_path)).ok()?
+            .take(64 * 1024 + 1).read_to_end(&mut bytes).ok()?;
+        if bytes.len() > 64 * 1024 { return None; }
+        let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+        let config: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        let substitution = &config["character_substitution"];
+        let fonts = &config["font_manager"];
+        let creation = &fonts["spoof_creation"];
+        if substitution["enable"].as_bool() != Some(true)
+            || fonts["enable"].as_bool() != Some(true)
+            || creation["enable"].as_bool() != Some(true)
+            || !fonts["resource_files"].as_array()?.iter().filter_map(serde_json::Value::as_str)
+                .any(|name| self.index.files().iter().any(|file|
+                    physical_path_equal(&file.relative_path, &self.base.join(name))))
+        {
+            return None;
+        }
+        valid_font_family(creation["override_face"].as_str()?).map(str::to_owned)
     }
 
     fn bind_island_translation(&mut self) {
@@ -742,9 +795,12 @@ impl MountBuilder<'_> {
             if self.active_lists.iter().any(|name| name.eq_ignore_ascii_case(prefix)) {
                 return Err(error("recursive archive list registration"));
             }
-            let Some(path) = self.index_path(prefix, false) else { return Ok(None); };
-            let bytes = std::fs::read(self.index.root().join(path)).map_err(|source| crate::RuntimeError::Io {
-                path: self.index.root().join(path), source,
+            let Some(path) = self.index_path(prefix, false).map(Path::to_path_buf) else {
+                self.warn_archive_list(&self.base.join(prefix), "file is missing");
+                return Ok(None);
+            };
+            let bytes = std::fs::read(self.index.root().join(&path)).map_err(|source| crate::RuntimeError::Io {
+                path: self.index.root().join(&path), source,
             })?;
             if bytes.len() > 64 * 1024 * 1024 { return Err(error("archive list exceeds 64 MiB")); }
             let definitions = parse_list(&bytes)?;
@@ -754,6 +810,11 @@ impl MountBuilder<'_> {
             for (directory, name) in definitions {
                 let member_slot = self.register(&name, &directory)?;
                 let enabled = self.directory_exists(&directory);
+                if member_slot.is_none() && !name.is_empty()
+                    && !list_prefix(&name.encode_utf16().collect::<Vec<_>>())
+                {
+                    self.warn_archive_list(&path, &format!("member {name:?} is missing or unreadable"));
+                }
                 self.router.groups[group].members.push(ResourceMember {
                     slot: member_slot, loose_directory: directory.encode_utf16().collect(), loose_enabled: enabled,
                 });
@@ -775,6 +836,14 @@ impl MountBuilder<'_> {
             return Ok(None);
         }
         Ok(Some(slot as u8))
+    }
+
+    fn warn_archive_list(&mut self, path: &Path, detail: &str) {
+        self.diagnostics.push(ScanDiagnostic {
+            level: ScanDiagnosticLevel::Warning,
+            path: path.to_path_buf(),
+            message: format!("{ARCHIVE_LIST_WARNING_PREFIX}{detail}"),
+        });
     }
 
     fn directory_exists(&self, directory: &str) -> bool {
@@ -1027,17 +1096,25 @@ mod localization_manifest_tests {
         write_archive(&root.join("scene.int"), b"start.cst", b"original");
         write_archive(&root.join("update01.int"), b"opening.cst", b"Japanese update");
         write_archive(&root.join("translation.int"), b"opening.cst", b"translated");
+        fs::write(root.join("installed.ttf"), []).unwrap();
+        fs::write(root.join("uif_config.json"), br#"{
+            "character_substitution": {"enable": true},
+            "font_manager": {"enable": true, "resource_files": ["installed.ttf"],
+                "spoof_creation": {"enable": true, "override_face": "Installed translation"}}
+        }"#).unwrap();
         let mode = ResourceMode::LooseFirst;
         let index = crate::ResourceIndex::scan(&root).unwrap();
         assert_eq!(index.read_mode("scene.int/opening.cst", mode).unwrap().unwrap(), b"Japanese update");
+        assert_eq!(index.resource_router().unwrap().localization_font_family(), Some("Installed translation"));
         drop(index);
 
         fs::write(root.join(LOCALIZATION_MANIFEST),
-            br#"{"patches":[{"archive":"translation.int","scene_encoding":"gbk"}]}"#).unwrap();
+            br#"{"patches":[{"archive":"translation.int","scene_encoding":"gbk","font_family":"Overlay translation"}]}"#).unwrap();
         let index = crate::ResourceIndex::scan(&root).unwrap();
         assert_eq!(index.read_mode("scene.int/opening.cst", mode).unwrap().unwrap(), b"translated");
         assert_eq!(index.read_mode("scene.int/start.cst", mode).unwrap().unwrap(), b"original");
         let router = index.resource_router().unwrap();
+        assert_eq!(router.localization_font_family(), Some("Overlay translation"));
         assert_eq!(router.localized_scene_encoding(&index, &root.join("translation.int")),
             Some(LocalizedSceneEncoding::Gbk));
         assert_eq!(router.localized_scene_encoding(&index, &root.join("scene.int")), None);
@@ -1046,6 +1123,7 @@ mod localization_manifest_tests {
         drop(index);
         let japanese = crate::ResourceIndex::scan_with_language(&root, GameLanguage::Japanese).unwrap();
         assert_eq!(japanese.read_mode("scene.int/opening.cst", mode).unwrap().unwrap(), b"Japanese update");
+        assert_eq!(japanese.resource_router().unwrap().localization_font_family(), None);
         drop(japanese);
         let localized = crate::ResourceIndex::scan_with_language(&root, GameLanguage::Localized).unwrap();
         assert_eq!(localized.read_mode("scene.int/opening.cst", mode).unwrap().unwrap(), b"translated");
@@ -1054,6 +1132,8 @@ mod localization_manifest_tests {
         for language in [GameLanguage::Automatic, GameLanguage::Japanese] {
             let index = crate::ResourceIndex::scan_with_language(&root, language).unwrap();
             assert_eq!(index.read_mode("scene.int/opening.cst", mode).unwrap().unwrap(), b"Japanese update");
+            assert_eq!(index.resource_router().unwrap().localization_font_family(),
+                (language == GameLanguage::Automatic).then_some("Installed translation"));
         }
         let localized = crate::ResourceIndex::scan_with_language(&root, GameLanguage::Localized).unwrap();
         assert!(localized.read_mode("scene.int/opening.cst", mode).is_err());

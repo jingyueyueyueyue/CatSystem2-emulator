@@ -215,6 +215,36 @@ mod tests {
     }
 
     #[test]
+    fn reports_unavailable_list_members_and_keeps_available_resources() {
+        let temp = TempDirectory::new();
+        fs::write(temp.path.join("startup.xml"), br#"<?xml version="1.0" encoding="UTF-8"?>
+            <document><INT>
+            <int00><name>image</name><int>image.lst</int><ext>hg3</ext><dir>images</dir></int00>
+            </INT></document>"#).unwrap();
+        fs::write(temp.path.join("image.lst"),
+            b"images/part0.int\r\nimages/part1.int\r\nimages/part2.int\r\nimages/part3.int").unwrap();
+        fs::create_dir(temp.path.join("images")).unwrap();
+        fs::write(temp.path.join("images/loose.hg3"), b"loose").unwrap();
+        write_kif(&temp.path.join("part0.int"), b"one.hg3", b"first");
+        fs::write(temp.path.join("part2.int"), b"KIF\0").unwrap();
+        write_kif(&temp.path.join("part3.int"), b"two.hg3", b"last");
+
+        let mut index = ResourceIndex::scan(&temp.path).unwrap();
+        index.initialize_resource_router().unwrap();
+        let warnings: Vec<_> = index.diagnostics().iter()
+            .filter(|diagnostic| diagnostic.path == Path::new("image.lst"))
+            .map(|diagnostic| (diagnostic.level.clone(), diagnostic.message.as_str()))
+            .collect();
+        assert_eq!(warnings, [
+            (ScanDiagnosticLevel::Warning, "archive list: member \"part1.int\" is missing or unreadable"),
+            (ScanDiagnosticLevel::Warning, "archive list: member \"part2.int\" is missing or unreadable"),
+        ]);
+        assert_eq!(index.read_category(b"image", "one").unwrap(), b"first");
+        assert_eq!(index.read_category(b"image", "loose").unwrap(), b"loose");
+        assert_eq!(index.read_category(b"image", "two").unwrap(), b"last");
+    }
+
+    #[test]
     fn scans_directory_and_reads_kif_entries() {
         let temp = TempDirectory::new();
         let startup = br#"<?xml version="1.0" encoding="UTF-8"?><document><title>directory</title></document>"#;

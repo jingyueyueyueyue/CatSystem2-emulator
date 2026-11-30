@@ -168,6 +168,7 @@ pub(super) struct DesktopMessageDevice {
     named_fonts: BTreeMap<String, Vec<Arc<NamedFace>>>,
     resource_font_files: BTreeMap<String, GameFontFile>,
     fallback_faces: Vec<Arc<NamedFace>>,
+    localization_font_family: Option<String>,
     #[cfg(any(windows, target_os = "android"))]
     fallback_cache: RefCell<FontFallbackCache>,
     platform_substitutions: RefCell<BTreeSet<MessageFontSubstitution>>,
@@ -437,6 +438,7 @@ impl Default for DesktopMessageDevice {
             named_fonts: BTreeMap::new(),
             resource_font_files: BTreeMap::new(),
             fallback_faces: Vec::new(),
+            localization_font_family: None,
             #[cfg(any(windows, target_os = "android"))]
             fallback_cache: RefCell::default(),
             platform_substitutions: RefCell::new(BTreeSet::new()),
@@ -565,7 +567,10 @@ impl DesktopMessageDevice {
     /// its own inventory and shared source caches still validate fresh loads.
     pub(super) fn initialize_fonts(&mut self, resources: &ResourceIndex, fonts: Arc<[LoadedFont]>) {
         let source_versions = font_registration_versions(resources);
-        if self.fonts_loaded && self.font_source_versions == source_versions && self.fonts.len() == fonts.len() && self.fonts.iter().zip(fonts.iter()).all(|(old, new)| {
+        let localization_font_family = resources.resource_router()
+            .and_then(|router| router.localization_font_family()).map(str::to_lowercase);
+        if self.fonts_loaded && self.localization_font_family == localization_font_family
+            && self.font_source_versions == source_versions && self.fonts.len() == fonts.len() && self.fonts.iter().zip(fonts.iter()).all(|(old, new)| {
             old.origin == new.origin && old.index == new.index && Arc::ptr_eq(&old.bytes, &new.bytes)
         }) {
             return;
@@ -582,6 +587,7 @@ impl DesktopMessageDevice {
             { *self.fallback_cache.get_mut() = FontFallbackCache::default(); }
         }
         self.fonts = fonts;
+        self.localization_font_family = localization_font_family;
         self.load_font_names(resources);
         self.load_game_font_files(resources);
         self.font_source_versions = source_versions;
@@ -1218,6 +1224,13 @@ impl DesktopMessageDevice {
             ));
         }
         let units = override_name.map_or_else(|| configuration.font_name(), |name| name.to_vec());
+        if let Some(fonts) = self.localization_font_family.as_ref().and_then(|family| self.named_fonts.get(family))
+            && let Some((face, font)) = fonts.iter().filter(|face| face.private && !face.last_resort)
+                .filter_map(|face| face.get_if_covers([character]).map(|font| (face, font)))
+                .min_by_key(|(face, _)| (face.italic != italic, face.weight.abs_diff(if bold { 700 } else { 400 })))
+        {
+            return Ok(face.select(font));
+        }
         if units.is_empty() {
             let requested_weight = if bold { 700 } else { 400 };
             let mut candidates: Vec<_> = self

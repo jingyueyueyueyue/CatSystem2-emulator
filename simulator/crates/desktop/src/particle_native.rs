@@ -559,8 +559,11 @@ impl LoggingHost<'_> {
                 // the real image dispatcher, including HG2/BMP/JPEG and HG
                 // metadata/translation, without introducing cache insertion
                 // or expanding a cropped HG frame to its canvas dimensions.
-                let bytes = self.read_managed_image_bytes(&image_name)?
-                    .ok_or_else(|| native_state_error("particle texture resource is unavailable; old state released"))?;
+                let bytes = self.read_managed_image_bytes(&image_name)?.ok_or_else(|| {
+                    super::native_state_error_owned(format!(
+                        "particle texture resource {image_name:?} is unavailable; old state released"
+                    ))
+                })?;
                 Some(self.decode_managed_image_frame(&bytes, 0)?
                     .ok_or_else(|| native_state_error("particle texture frame0 is unavailable; old state released"))?)
             };
