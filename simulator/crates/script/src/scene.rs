@@ -1747,6 +1747,10 @@ impl FesInterpreter {
         self.calls.len()
     }
 
+    pub fn discard_calls_above(&mut self, depth: usize) {
+        self.calls.truncate(depth);
+    }
+
     pub fn at_block_end(&self) -> bool {
         self.program.blocks.get(self.block)
             .is_some_and(|block| self.pc >= block.lines.len())
@@ -1811,6 +1815,7 @@ impl FesInterpreter {
 
     /// Restores only control position. Calls consumed/cleared by an event
     /// remain consumed/cleared, matching FES event `next`/default-call behavior.
+    /// The caller is responsible for discarding any unfinished nested calls.
     pub fn restore_control_position(&mut self, saved: FesControlPosition) -> Result<()> {
         let block = self.program.blocks.get(saved.block)
             .ok_or_else(|| scene_error(saved.position, "FES saved block is invalid"))?;

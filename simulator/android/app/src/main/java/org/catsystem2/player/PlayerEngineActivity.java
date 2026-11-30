@@ -37,6 +37,7 @@ import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.view.Gravity;
+import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.PointerIcon;
@@ -276,6 +277,7 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
             return insets;
         });
         surfaceView.setOnTouchListener(this::touch);
+        surfaceView.setOnHoverListener(this::hover);
         setContentView(root);
         if (Build.VERSION.SDK_INT >= 33) {
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
@@ -1930,12 +1932,43 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
         }
     }
 
+    private boolean hover(View view, MotionEvent event) {
+        int action = event.getActionMasked();
+        if (!event.isFromSource(InputDevice.SOURCE_MOUSE)
+                || (action != MotionEvent.ACTION_HOVER_ENTER && action != MotionEvent.ACTION_HOVER_MOVE)) {
+            return false;
+        }
+        long handle = inputSession();
+        if (!canSendPointer(handle, view)) return false;
+        gamePointer.hide();
+        checkPointerInputResult(handle, enqueuePointerPosition(handle, view, event.getX(), event.getY()));
+        return true;
+    }
+
+    private boolean canSendPointer(long handle, View view) {
+        return handle != 0 && !paused && logicalWidth > 0 && logicalHeight > 0
+            && view.getWidth() > 0 && view.getHeight() > 0;
+    }
+
+    private int enqueuePointerPosition(long handle, View view, float x, float y) {
+        int gameX = Math.max(0, Math.min(logicalWidth - 1, (int)(x * logicalWidth / view.getWidth())));
+        int gameY = Math.max(0, Math.min(logicalHeight - 1, (int)(y * logicalHeight / view.getHeight())));
+        return nativeEnqueueInput(handle, 0, gameX, gameY, -1, 0);
+    }
+
+    private void checkPointerInputResult(long handle, int result) {
+        if (result >= 0) return;
+        worker.post(() -> {
+            if (session == handle) stopWithError("游戏输入队列失败", new IOException("Android input mailbox rejected an event"));
+        });
+    }
+
     private boolean touch(View view, MotionEvent event) {
         long handle = inputSession();
-        if (handle == 0 || paused || logicalWidth <= 0 || view.getWidth() <= 0 || view.getHeight() <= 0) return true;
+        if (!canSendPointer(handle, view)) return true;
         int action = event.getActionMasked();
         boolean down = action == MotionEvent.ACTION_DOWN;
-        if (down && event.isFromSource(android.view.InputDevice.SOURCE_MOUSE)
+        if (down && event.isFromSource(InputDevice.SOURCE_MOUSE)
                 && (event.getButtonState() & MotionEvent.BUTTON_SECONDARY) != 0) {
             showPlaybackControls();
             return true;
@@ -1969,9 +2002,7 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
         }
         int result = 0;
         if (!cancelled) {
-            int x = Math.max(0, Math.min(logicalWidth - 1, (int)(event.getX(index) * logicalWidth / view.getWidth())));
-            int y = Math.max(0, Math.min(logicalHeight - 1, (int)(event.getY(index) * logicalHeight / view.getHeight())));
-            result = nativeEnqueueInput(handle, 0, x, y, -1, 0);
+            result = enqueuePointerPosition(handle, view, event.getX(index), event.getY(index));
         }
         if (down) {
             result |= nativeEnqueueInput(handle, 1, button, 0, eventToUiMs, inputUiMonoUs);
@@ -1980,11 +2011,7 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
             activePointerId = -1;
             result |= nativeEnqueueInput(handle, 2, button, 0, -1, 0);
         }
-        if (result < 0) {
-            worker.post(() -> {
-                if (session == handle) stopWithError("触摸输入队列失败", new IOException("Android input mailbox rejected an event"));
-            });
-        }
+        checkPointerInputResult(handle, result);
         return true;
     }
 

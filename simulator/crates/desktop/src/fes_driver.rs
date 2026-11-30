@@ -1264,6 +1264,11 @@ impl FesScriptDriver {
     fn finish_handler(&mut self, transferred: bool) -> Result<FesDriverEffect> {
         let mut handler = self.handler.take()
             .ok_or_else(|| anyhow::anyhow!("FES handler completion without an active handler"))?;
+        if !transferred {
+            // A bounded handler can finish inside a nested call. Its return
+            // addresses must not become part of the resumed main block.
+            self.interpreter.discard_calls_above(handler.depth);
+        }
         if handler.phase == HandlerPhase::Default && handler.object_exists {
             handler.phase = HandlerPhase::Object;
             if !self.interpreter.enter_block(&handler.object_header) {

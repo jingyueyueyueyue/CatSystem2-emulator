@@ -237,7 +237,7 @@ fn fes_system_block_returns_through_nested_calls_before_restoring_body_wait() ->
 }
 
 #[test]
-fn fes_system_block_keeps_legacy_return_outside_verified_rebellions_callbacks() -> Result<()> {
+fn fes_system_block_keeps_legacy_return_without_leaking_handler_calls() -> Result<()> {
     for (verified, block) in [(false, b"MES_SHOW".as_slice()), (true, b"MES_OTHER".as_slice())] {
         let (mut driver, mut shared) = message_callback_driver()?;
         driver.set_rebellions_message_fes_source(verified);
@@ -253,6 +253,10 @@ fn fes_system_block_keeps_legacy_return_outside_verified_rebellions_callbacks() 
         assert_eq!(driver.interpreter.local_values()[0], 1);
         assert_eq!(driver.interpreter.local_values()[100], 1);
         assert_eq!(driver.waiting(), Some(&FesDriverWait::Frames { until: 110 }));
+        assert_eq!(driver.interpreter.call_depth(), 1);
+        assert!(matches!(driver.advance(110, &mut shared, 64)?, FesDriverEffect::Frame));
+        assert_eq!(driver.interpreter.current_block(), b"START");
+        assert_eq!(driver.interpreter.call_depth(), 0);
     }
     Ok(())
 }
