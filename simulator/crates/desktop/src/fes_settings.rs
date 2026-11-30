@@ -625,7 +625,20 @@ pub(super) fn apply_effect(
             }
         } else if verb == b"setconf" {
             host.set_fes_setting(name, values[0] as u32, values[1], values[2])?;
-        } else if let Some(value) = host.get_fes_setting(name, values[1], values[2])? {
+        } else if let Some(mut value) = host.get_fes_setting(name, values[1], values[2])? {
+            let alpha = value >> 24;
+            if name == b"wndcolor"
+                && alpha > 100
+                && driver.interpreter.command_continuation(&command.context, command.offset)
+                    .is_some_and(|line| expects_window_alpha_percent(line, values[0]))
+                && host.read_legacy_sound_xml("startup.xml")?.as_ref()
+                    .and_then(|xml| xml_integer(xml, "document/CONFIG_B/wnd_alpha")) == Some(0)
+            {
+                // Startup and restored settings can supply different units.
+                // Convert a byte-valued channel that cannot be a percentage.
+                let percent = alpha * 100 / 255;
+                value = (value & 0x00ff_ffff) | (percent << 24);
+            }
             if let Some(target) = usize::try_from(values[0]).ok().and_then(|index| shared.shared.get_mut(index)) {
                 *target = value as i32;
             }
@@ -638,6 +651,17 @@ pub(super) fn apply_effect(
     })();
     if result.is_err() { host.data_services.fes_settings.pending.insert(stamp, values); }
     result.map(|_| Some(true))
+}
+
+fn expects_window_alpha_percent(line: &[u8], destination: i32) -> bool {
+    // The division is part of the expression. Strip only the FES comment.
+    let expression = if let Some(comment) = line.windows(2).position(|pair| pair == b"//") {
+        &line[..comment]
+    } else {
+        line
+    };
+    let compact: Vec<_> = expression.iter().copied().filter(|byte| !byte.is_ascii_whitespace()).collect();
+    compact == format!("${destination}=(${destination}>>24)*255/100").as_bytes()
 }
 
 fn apply_font_command(

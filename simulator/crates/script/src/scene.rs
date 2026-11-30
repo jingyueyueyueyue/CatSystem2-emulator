@@ -1743,6 +1743,16 @@ impl FesInterpreter {
         (self.block, self.pc)
     }
 
+    /// Return the next source line in the command's block, without executing it.
+    pub fn command_continuation(&self, context: &FesExecutionContext, offset: usize) -> Option<&[u8]> {
+        let block = self.program.blocks.iter().find(|block| block.name == context.block)?;
+        let command = block.lines.get(context.position.checked_sub(1)?)?;
+        if command.offset != offset {
+            return None;
+        }
+        block.lines.get(context.position).map(|line| line.bytes.as_slice())
+    }
+
     pub fn call_depth(&self) -> usize {
         self.calls.len()
     }
