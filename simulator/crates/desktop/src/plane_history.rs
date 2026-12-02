@@ -177,14 +177,6 @@ impl LoggingHost<'_> {
         if index == 398 && id == 0 {
             return Ok(Some(NativeReturn::Continue));
         }
-        if (id != 0 && self.scene_nodes.get(&id).is_some_and(|node| node.kind != 2))
-            || self
-                .movie_host
-                .as_ref()
-                .is_some_and(|movie| movie.plane_target_handle(id).is_some())
-        {
-            return Ok(None);
-        }
         let (code, data, mut record) = if index == 398 {
             let values: Vec<_> = (1..12)
                 .map(|index| word(args, index * 4))
@@ -227,18 +219,22 @@ impl LoggingHost<'_> {
             bytes[8..12].copy_from_slice(&word(args, 24)?.to_le_bytes());
             (80, [0; 3], Some(bytes))
         };
-        self.dispatch_plane_command(
+        // The wrappers send the command to the task by ID. Its receiver
+        // decides whether it handles history, including when the target
+        // is a camera or a task without a drawable.
+        self.receive_task_command(
             TaskCommand {
                 target: id as i32,
                 sender: self.current_task_id as i32,
                 code,
                 data,
             },
-            &mut PlaneCommandBuffers {
+            &mut cs2_runtime::TaskCommandBuffers {
                 data0: None,
                 data1: record.as_deref_mut(),
             },
             &mut 0,
+            4096,
         )?;
         Ok(Some(NativeReturn::Continue))
     }
