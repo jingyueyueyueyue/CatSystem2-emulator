@@ -14456,6 +14456,25 @@ mod tests {
     }
 
     #[test]
+    fn plane_history_natives_dispatch_to_non_plane_tasks() -> Result<()> {
+        let temp = TempDir::new();
+        let mut player = HeadlessPlayer::open_with_save_root(&temp.0, temp.0.join("save"))?;
+        player.with_host(|host| {
+            let camera = host.create_task_object(65, 0, b"camera", b"")?;
+            let mut vm = Vm::from_program(KcsProgram::from_code(&[0x3b], vec![0; 256], 64)?)?;
+            let mut configure = [0; 48];
+            configure[..4].copy_from_slice(&camera.to_le_bytes());
+            assert_eq!(host.call(398, &configure, &mut vm)?, NativeReturn::Continue);
+
+            let snapshot = [camera, 16, 32, 48, 64, u32::MAX, 1]
+                .map(u32::to_le_bytes)
+                .concat();
+            assert_eq!(host.call(399, &snapshot, &mut vm)?, NativeReturn::Continue);
+            Ok(())
+        })
+    }
+
+    #[test]
     fn particle_natives_cover_create_control_query_release_and_unknown_plugin() -> Result<()> {
         let temp = TempDir::new();
         let mut program = b"KCS\0".to_vec();
