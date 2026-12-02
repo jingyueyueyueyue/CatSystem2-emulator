@@ -15,9 +15,24 @@ from unittest.mock import patch
 import zlib
 
 import run_playthrough_batch as batch
+import run_button_batch as buttons
+from batch_progress import BatchProgress
 
 
 class PlaythroughBatchSelfTest(unittest.TestCase):
+    def test_playthrough_cache_prefers_explicit_absolute_root(self):
+        explicit = self.root / "explicit"
+        configured = self.root / "configured"
+        with patch.dict(os.environ, {"CS2_BUILD_CACHE_ROOT": str(configured)}):
+            self.assertEqual(batch.playthrough_cache_root(), configured / "playthrough")
+            self.assertEqual(batch.playthrough_cache_root(explicit), explicit / "playthrough")
+            with self.assertRaisesRegex(ValueError, "--cache-root must be an absolute path"):
+                batch.playthrough_cache_root(Path("relative"))
+
+    def test_playthrough_cache_defaults_to_archive_for_local_game(self):
+        with patch.dict(os.environ, {"CS2_BUILD_CACHE_ROOT": ""}):
+            self.assertEqual(batch.playthrough_cache_root(single_game=True), self.root / "archive")
+
     def setUp(self):
         temporary = TemporaryDirectory(prefix="playthrough-batch-selftest-")
         self.addCleanup(temporary.cleanup)
@@ -82,6 +97,23 @@ class PlaythroughBatchSelfTest(unittest.TestCase):
         popen.assert_called_once()
         self.assertEqual(receipt["ordinary_save"]["status"], "staged")
         self.assertEqual(receipt["status"], "launch_error")
+
+    def test_checkpoint_copies_preserve_save_page_order(self):
+        other = self.source.with_name("save0012.dat")
+        other.write_bytes(self.content)
+        older = 1_700_000_000_000_000_000
+        newer = older + 60_000_000_000
+        os.utime(self.source, ns=(older, older))
+        os.utime(other, ns=(newer, newer))
+
+        def spawn(command, **kwargs):
+            self.assertEqual((self.profile / "save0000.dat").stat().st_mtime_ns, older)
+            self.assertEqual((self.profile / "save0012.dat").stat().st_mtime_ns, newer)
+            raise OSError("synthetic launch failure")
+
+        with patch.object(batch.subprocess, "Popen", side_effect=spawn) as popen:
+            self.run_case(checkpoint_files={"save0012.dat": other, "save0000.dat": self.source})
+        popen.assert_called_once()
 
     def test_existing_profile_is_not_modified(self):
         self.profile.mkdir()
@@ -202,6 +234,29 @@ class PlaythroughBatchSelfTest(unittest.TestCase):
         self.assertEqual(result["status"], "launch_error")
         self.assertNotEqual(result["attempt_key"], key)
 
+    def test_reuse_completed_frame_run_requires_full_frames_and_evidence(self):
+        old = self.root / "playthrough" / "2026-11" / "20261124_old_playthrough"
+        old.mkdir(parents=True)
+        for name in ("20.events.log", "20.host.log", "20.0012.png"):
+            (old / name).touch()
+        key = "b" * 64
+        receipt = {
+            "index": 20, "attempt_key": key, "status": "visual_review_required", "seconds": 12,
+            "command": [str(self.player), str(self.game), str(old / "20"), "12"],
+            "output": str(old), "captures": ["20.0012.png"],
+            "stdout": str(old / "20.events.log"), "stderr": str(old / "20.host.log"),
+            "exit_code": 0, "last_frame": 12,
+        }
+        path = old / "20.json"
+        batch.write_json(path, receipt)
+        self.assertIn((20, key), batch.load_attempt_history(old.parents[1], [20]))
+        (old / "20.0012.png").unlink()
+        self.assertNotIn((20, key), batch.load_attempt_history(old.parents[1], [20]))
+        (old / "20.0012.png").touch()
+        path.unlink()
+        batch.write_json(path, {**receipt, "last_frame": 11})
+        self.assertNotIn((20, key), batch.load_attempt_history(old.parents[1], [20]))
+
     def test_missing_game_does_not_interrupt_next_case(self):
         cases = [(1, {"root": "games/missing"}, {}), (2, self.game_entry, {})]
         args = SimpleNamespace(jobs=1, frames=12, timeout=30, stall_seconds=10,
@@ -232,6 +287,75 @@ class PlaythroughBatchSelfTest(unittest.TestCase):
         result = json.loads((self.output / "01.json").read_text(encoding="utf-8"))
         self.assertEqual(result["status"], "launch_error")
 
+    def test_strict_batch_rejects_engine_errors_and_missed_inputs(self):
+        args = SimpleNamespace(jobs=1, frames=12, timeout=30, stall_seconds=10,
+                               reserve_ram_gib=1, ram_per_job_gib=1,
+                               reserve_disk_gib=1, disk_per_job_gib=1, admission_wait_seconds=0)
+        cases = [(1, self.game_entry, {})]
+        with patch.object(batch, "available_ram_bytes", return_value=8 * batch.GIB), \
+                patch.object(batch.shutil, "disk_usage", return_value=SimpleNamespace(free=8 * batch.GIB)), \
+                patch.object(batch, "run_case") as run_case, redirect_stdout(io.StringIO()):
+            for status, exit_code, first_error, expected in [
+                ("visual_review_required", 0, None, 0),
+                ("input_missed", 0, None, 1),
+                ("engine_error", 1, {"frame": 9}, 1),
+            ]:
+                with self.subTest(status=status):
+                    run_case.return_value = {"index": 1, "status": status, "seconds": 1,
+                                             "exit_code": exit_code, "first_engine_error": first_error}
+                    self.assertEqual(batch.run_batch(cases, self.player, self.output, args, {}, strict=True), expected)
+
+    def test_fes_window_checks_require_a_snapshot_and_exact_names(self):
+        host = self.output / "replay.host.log"
+        host.write_text(
+            'frame 12: wait scene=- windows(owner,name,wait_key,driver)='
+            '[(6, "flow", false, Some(("EX_WAIT", false, None))), (32, "cgview", false, None)] '
+            'body_wait_shell(window,owner)=None\n'
+            'frame 24: wait scene=- windows(owner,name,wait_key,driver)='
+            '[(6, "flow", false, None)] body_wait_shell(window,owner)=None\n',
+            encoding="utf-8",
+        )
+        checks = batch.check_fes_windows(host, {12: ["flow", "cgview"], 24: ["cgview"], 30: []})
+        self.assertEqual([row["passed"] for row in checks], [True, False, False])
+        self.assertEqual(checks[1]["actual"], ["flow"])
+
+    def test_replay_event_must_match_inside_the_declared_frame_range(self):
+        events = self.output / "replay.events.log"
+        events.write_text("frame=15 logic-frame sound_load bgm02.ogg\n", encoding="utf-8")
+        checks = [{"from": 15, "through": 17, "contains": "sound_load bgm02.ogg"},
+                  {"from": 16, "through": 17, "contains": "sound_load bgm02.ogg"}]
+        self.assertEqual([row["matched_frame"] for row in batch.check_replay_events(events, checks)], [15, None])
+
+    def test_replay_pixel_checks_only_compare_the_requested_crop(self):
+        from PIL import Image
+
+        prefix = self.output / "09"
+        with Image.new("RGB", (10, 10)) as image:
+            image.save(self.output / "09.0015.png")
+            image.putpixel((6, 6), (255, 0, 0))
+            image.save(self.output / "09.0016.png")
+        checks = [
+            {"before": 15, "after": 16, "bounds": [0, 0, 5, 5], "expect": "same"},
+            {"before": 15, "after": 16, "bounds": [5, 5, 10, 10], "expect": "changed"},
+            {"before": 15, "after": 16, "bounds": [5, 5, 10, 10], "expect": "same"},
+        ]
+        self.assertEqual([row["passed"] for row in batch.check_replay_pixels(prefix, checks)], [True, True, False])
+
+    def test_exit_click_can_arrive_on_second_tick(self):
+        host = self.output / "replay.host.log"
+        host.write_text(
+            "frame 11: pointer [0, 0], routes []\n"
+            "frame 12: pointer [0, 0], routes [InputRouteReceipt { frame: 12, key: 0, group: 0, "
+            "raw_mask: 2, pressed: 1, repeated: false, region: 35, receiver: 33, response: 0, "
+            "physical: [RoutedPhysicalButton { source: Mouse, code: 1 }] }]\n"
+            "frame 18: game requested normal exit\n",
+            encoding="utf-8",
+        )
+        result = {"index": 11, "status": "unexpected_exit", "stderr": str(host),
+                  "captures": ["11.0008.png", "11.0018.png"]}
+        spec = buttons.ButtonCase("exit-yes", 8, 10, 35, [], expectation="exit")
+        self.assertEqual(buttons.evaluate_button(result, spec)["status"], "normal_exit")
+
     def test_batch_rechecks_resources_with_an_active_case(self):
         args = SimpleNamespace(jobs=2, frames=12, timeout=30, stall_seconds=10,
                                reserve_ram_gib=1, ram_per_job_gib=1,
@@ -250,7 +374,7 @@ class PlaythroughBatchSelfTest(unittest.TestCase):
                 first.set_result({"index": 1, "status": "checkpoint_reached", "seconds": 2})
             return set(active), set()
 
-        with patch.object(batch, "available_ram_bytes", side_effect=[4 * batch.GIB, 2 * batch.GIB, 4 * batch.GIB]), \
+        with patch.object(batch, "available_ram_bytes", side_effect=[4 * batch.GIB, batch.GIB, 2 * batch.GIB]), \
                 patch.object(batch, "ThreadPoolExecutor") as pool, \
                 patch.object(batch.shutil, "disk_usage", return_value=SimpleNamespace(free=8 * batch.GIB)), \
                 patch.object(batch, "wait", side_effect=wait_for_cases) as wait_cases, \
@@ -452,6 +576,34 @@ class PlaythroughBatchSelfTest(unittest.TestCase):
         self.assertEqual(progress.verified_ending, {"id": "BAD_02", "card_frame": 20,
                                                     "clear_verified_frame": 40, "log_line": 4})
 
+    def test_campaign_prioritizes_shared_blockers(self):
+        games = {index: {"root": f"games/{index}"} for index in range(5)}
+        cases = [(index, game, {}) for index, game in games.items()]
+        with BatchProgress(self.output / "progress.json") as ledger:
+            ledger.sync_inventory(games, games)
+            for index, signature in ((1, "single"), (2, "shared"), (4, "shared")):
+                row = ledger.rows[games[index]["root"]]
+                row.update(status="blocked", blocker_signature=signature)
+            ordered = ledger.prioritize_blockers(cases)
+        self.assertEqual([index for index, _, _ in ordered], [2, 4, 1, 0, 3])
+
+    def test_campaign_keeps_resumable_checkpoint_after_engine_error(self):
+        game_id = self.game_entry["root"]
+        checkpoint = {"scene": "saved_scene", "record": 100, "resume_save": str(self.source)}
+        receipt = self.output / "20.json"
+        observed = {"scene": "earlier_scene", "record": 30}
+        ledger_path = self.output / "progress.json"
+        with BatchProgress(ledger_path) as ledger:
+            ledger.sync_inventory({20: self.game_entry}, [20])
+            ledger.rows[game_id]["last_checkpoint"] = checkpoint
+            ledger.start(game_id, receipt)
+            ledger.finish(game_id, {"status": "engine_error", "last_story_position": observed}, receipt)
+        with BatchProgress(ledger_path) as ledger:
+            row = ledger.rows[game_id]
+            self.assertEqual(row["status"], "blocked")
+            self.assertEqual(row["last_checkpoint"], checkpoint)
+            self.assertEqual(row["last_observed_position"]["scene"], "earlier_scene")
+
     def test_campaign_skips_a_verified_game_with_archived_evidence(self):
         cache = self.root / "playthrough"
         run = cache / "2026-11" / "verified_playthrough"
@@ -479,6 +631,32 @@ class PlaythroughBatchSelfTest(unittest.TestCase):
         events.write_bytes(ending_log)
         card.unlink()
         self.assertEqual(batch.find_cleared_cases(same_inventory, [1], cache), {})
+
+    def test_campaign_skips_a_reviewed_frame_run_with_intact_evidence(self):
+        cache = self.root / "playthrough"
+        run = cache / "2026-11" / "reviewed_playthrough"
+        case = run / "01"
+        (case / "01.profile").mkdir(parents=True)
+        for name in ("01.host.log", "01.0020.png", "01.0040.png", "01.profile/savegen.dat",
+                     "01.cold.events.log", "01.cold.host.log"):
+            (case / name).write_text(name, encoding="ascii")
+        (case / "01.events.log").write_bytes(b"frame=40 logic-frame headless tick\nreplay_status=frame_limit\n")
+        batch.write_json(run / "build_identity.json", self.save["consumer"])
+        ending = {"id": "first_ending", "card_frame": 20, "clear_verified_frame": 40, "card": "01.0020.png"}
+        receipt = {"index": 1, "game": str(self.game), "status": "ending_verified", "ending": ending,
+                   "exit_code": 0, "replay_status": "frame_limit", "last_frame": 40}
+        receipt_path = run / "01.json"
+        batch.write_json(receipt_path, receipt)
+        inventory = [{}, self.game_entry]
+        self.assertEqual(batch.find_cleared_cases(inventory, [1], cache), {})
+
+        ending["postrun_evidence"] = batch.postrun_ending_evidence(case, 1, ending)
+        receipt_path.unlink()
+        batch.write_json(receipt_path, receipt)
+        self.assertEqual(batch.find_cleared_cases(inventory, [1], cache)[1]["status"], "skipped_cleared")
+
+        (case / "01.profile/savegen.dat").write_bytes(b"changed")
+        self.assertEqual(batch.find_cleared_cases(inventory, [1], cache), {})
 
 
 if __name__ == "__main__":

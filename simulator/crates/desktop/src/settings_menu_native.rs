@@ -105,8 +105,10 @@ pub(super) struct SettingsMenuState {
     effects: Option<HostEffectSettings>,
     effects_applied: bool,
     general: bool,
+    plugin_page_start: Option<usize>,
     camouflage_title: Option<String>,
     pending_menu: Option<HostGameMenu>,
+    menu_info: Option<HostMenuConfirmation>,
     installed_menu: Option<HostGameMenu>,
     confirmation: Option<HostMenuConfirmation>,
     system_volume: Option<(u64, String)>,
@@ -436,14 +438,14 @@ impl HeadlessPlayer {
         self.set_host_joypad_enabled(edit.words[480]);
         Ok(())
     }
-    fn original_ui_resources(&self) -> Result<UiResources> {
+    pub(super) fn original_ui_resources(&self) -> Result<UiResources> {
         let binary = self.scan.engine.primary_executable.as_ref()
             .context("settings/menu receiver needs the original PE UI resources")?;
         if binary.relative_path.is_absolute() || binary.relative_path.components().any(|part|
             !matches!(part, std::path::Component::Normal(_))) { bail!("UI source escapes game root"); }
         UiResources::read(&self.scan.root.join(&binary.relative_path))
     }
-    fn resolve_ui_label(&self, text: &[u16]) -> String {
+    pub(super) fn resolve_ui_label(&self, text: &[u16]) -> String {
         String::from_utf16_lossy(&self.resolve_language_text(text))
     }
     fn next_ui_id(&mut self) -> Result<u64> {
@@ -451,10 +453,11 @@ impl HeadlessPlayer {
         state.next_id = state.next_id.checked_add(1).context("host UI identities exhausted")?;
         Ok(state.next_id)
     }
-    pub(super) fn prepare_effect_settings(&mut self) -> Result<()> {
+    pub(super) fn prepare_effect_settings(&mut self) -> Result<bool> {
         self.data_services.window_control.ui.general = false;
+        self.data_services.window_control.ui.plugin_page_start = None;
         self.with_host(|host| { host.ensure_configuration_state()?; host.ensure_fes_settings() })?;
-        let (effects, automatic, window, startup_drag, simple_alpha, alpha_only) = self.with_host(|host| {
+        let (effects, automatic, window, startup_drag, simple_alpha, alpha_only, allow_mode, system_config) = self.with_host(|host| {
             let startup = host.read_legacy_sound_xml("startup.xml")?;
             let enabled = |name| startup.as_ref().and_then(|xml|
                 super::xml_integer(xml, name)).unwrap_or(1) != 0;
@@ -462,11 +465,29 @@ impl HeadlessPlayer {
             let flag = |name, default| startup.as_ref().and_then(|xml| super::xml_integer(xml, name)).unwrap_or(default) != 0;
             Ok((enabled("document/CONFIG_B/eff"), flag("document/CONFIG_B/autoselect", 0),
                 enabled("document/CONFIG_B/wnd"), flag("document/GAME/enabledrag", 1),
-                flag("document/CONFIG_B/smp_wndalpha", 0), flag("document/CONFIG_B/wnd_alpha", 1)))
+                flag("document/CONFIG_B/smp_wndalpha", 0), flag("document/CONFIG_B/wnd_alpha", 1),
+                enabled("document/CONFIG_B/mode"), flag("document/CONFIG_B/sysconfig", 0)))
         })?;
         let source = self.original_ui_resources()?;
         let detailed = self.data_services.configuration.platform_value("CONFIG/type").unwrap_or(0) != 0;
         let mut pages = Vec::new();
+        if allow_mode && let Ok((title, controls)) = source.dialog(0x41d)
+            && let Some(options) = [1148, 1149].into_iter().map(|command| {
+                controls.iter().find(|(id, _)| *id == command)
+                    .map(|(_, text)| self.resolve_ui_label(text))
+                    .filter(|text| !text.is_empty())
+            }).collect::<Option<Vec<_>>>()
+        {
+            pages.push(HostSettingsPage {
+                resource: 0x41d, title: self.resolve_ui_label(&title), reset_label: String::new(),
+                controls: vec![HostSettingControl {
+                    command: 1148, label: String::new(), kind: HostSettingKind::Choice(options),
+                    value: u32::from(detailed), default: 0, hidden: false, disabled: false,
+                    enabled_by: None, reset_changes_value: false,
+                }],
+                input: None, font: None, sound: None,
+            });
+        }
         if detailed {
             if let Some(page) = self.prepare_input_settings_page(&source)? { pages.push(page); }
         }
@@ -624,7 +645,22 @@ impl HeadlessPlayer {
                     value: match self.data_services.fes_settings.auto_select { value @ 0..=2 => value, _ => 0 }, default: 0,
                     hidden: false, disabled: false, enabled_by: None, reset_changes_value: false }] });
         }
-        if pages.is_empty() { bail!("457: all recovered settings pages are disabled; other configured pages still lack receivers"); }
+        if system_config && source.dialog(0x42a).is_ok_and(|(_, controls)| controls.iter().any(|(id, _)| *id == 1324)) {
+            match self.prepare_configuration_plugin_pages() {
+                Ok(plugin_pages) => {
+                    self.data_services.window_control.ui.plugin_page_start = Some(pages.len());
+                    pages.extend(plugin_pages);
+                }
+                Err(error) => self.events.push(LogicEvent { frame: self.state.clock.frame,
+                    kind: "settings-page-unavailable".into(), detail: format!("457 system configuration: {error:#}") }),
+            }
+        }
+        if pages.is_empty() {
+            self.events.push(LogicEvent { frame: self.state.clock.frame, kind: "settings-page-unavailable".into(),
+                detail: "457: no configured settings pages are available".into() });
+            self.data_services.window_control.ui.effects = None;
+            return Ok(false);
+        }
         let title = pages[0].title.clone();
         let request = HostEffectSettings { id: self.next_ui_id()?, title, pages };
         self.events.push(LogicEvent { frame: self.state.clock.frame,
@@ -633,7 +669,7 @@ impl HeadlessPlayer {
                 request.pages.iter().map(|page| page.resource).collect::<Vec<_>>()) });
         self.data_services.window_control.ui.effects = Some(request);
         self.data_services.window_control.ui.effects_applied = false;
-        Ok(())
+        Ok(true)
     }
     pub fn host_effect_settings(&self) -> Result<HostEffectSettings> {
         self.require_window_request(HostWindowRequest::Settings)?;
@@ -669,25 +705,22 @@ impl HeadlessPlayer {
                 bail!("sound Reset has no original default snapshot");
             }
         }
-        for (page, values) in snapshot.pages.iter().zip(values) {
+        let plugin_page_start = self.data_services.window_control.ui.plugin_page_start;
+        let general = self.data_services.window_control.ui.general;
+        let engine_page_count = plugin_page_start.unwrap_or(snapshot.pages.len());
+        for (page, values) in snapshot.pages.iter().zip(values).take(engine_page_count) {
             if page.input.is_some() { self.apply_input_settings_page(values)?; }
-        }
-        if self.data_services.window_control.ui.general {
-            self.apply_configuration_plugin_settings(&snapshot.pages, values)?;
-            if let Some(snapshot) = &mut self.data_services.window_control.ui.effects {
-                for (page, values) in snapshot.pages.iter_mut().zip(values) {
-                    for (control, &value) in page.controls.iter_mut().zip(&values.words) { control.value = value; }
-                }
-            }
-            self.data_services.window_control.ui.effects_applied = true;
-            return Ok(());
         }
         // The host only submits an edited page. Reset/click-back-to-the-same
         // value still sets the original edit dirty marker and is saved after
         // close; an unmodified OK never submits this operation.
-        self.with_host(|host| {
+        if engine_page_count != 0 { self.with_host(|host| {
             host.ensure_fes_settings()?;
-            for (page, values) in snapshot.pages.iter().zip(values) {
+            for (page, values) in snapshot.pages.iter().zip(values).take(engine_page_count) {
+                if page.resource == 0x41d {
+                    host.data_services.configuration.set_settings_mode(values.words[0]);
+                    continue;
+                }
                 if page.input.is_some() { continue; }
                 if let Some(font) = &page.font {
                     let words = &values.words;
@@ -770,7 +803,15 @@ impl HeadlessPlayer {
             }
             host.data_services.language.system_settings_dirty = 1;
             Ok(())
-        })?;
+        })?; }
+        if let Some(start) = plugin_page_start {
+            let plugin_pages = &snapshot.pages[start..];
+            let plugin_edits = &values[start..];
+            if general || plugin_pages.iter().zip(plugin_edits).any(|(page, edit)| edit.reset ||
+                page.controls.iter().zip(&edit.words).any(|(control, &word)| control.value != word)) {
+                self.apply_configuration_plugin_settings(plugin_pages, plugin_edits, general)?;
+            }
+        }
         if let Some(snapshot) = &mut self.data_services.window_control.ui.effects {
             for (page, values) in snapshot.pages.iter_mut().zip(values) {
                 for (control, &value) in page.controls.iter_mut().zip(&values.words) { control.value = value; }
@@ -812,6 +853,7 @@ impl HeadlessPlayer {
         self.data_services.window_control.ui.effects_applied = false;
         self.data_services.window_control.ui.input_defaults = None;
         self.data_services.window_control.ui.general = false;
+        self.data_services.window_control.ui.plugin_page_start = None;
         Ok(())
     }
     pub(super) fn prepare_game_menu(&mut self) -> Result<()> {
@@ -967,6 +1009,36 @@ impl HeadlessPlayer {
         }
         Ok(())
     }
+
+    pub(super) fn prepare_fes_menu_info(&mut self, command: u32) -> Result<()> {
+        let executable = self.scan.engine.primary_executable.as_ref()
+            .map(|binary| binary.relative_path.display().to_string()).unwrap_or_default();
+        let version = self.original_ui_resources().and_then(|source| source.file_version()).ok();
+        let mut message = version.map_or_else(|| executable.clone(), |version| format!("{executable}\n{version}"));
+        let title = if command == 30 { "Version" } else { "System information" };
+        if command != 30 {
+            let [width, height] = self.logical_size();
+            message.push_str(&format!("\n{} {}\n{width} × {height}", std::env::consts::OS, std::env::consts::ARCH));
+            if command == 32 {
+                message.push_str(&format!("\nCatSystem2 {:?}\n{}", self.scan.engine.variant, self.scan.engine.signature));
+            }
+        }
+        let id = self.next_ui_id()?;
+        self.data_services.window_control.ui.menu_info = Some(HostMenuConfirmation { id, title: title.into(), message });
+        Ok(())
+    }
+
+    pub fn host_fes_menu_info(&self) -> Result<HostMenuConfirmation> {
+        self.require_window_request(HostWindowRequest::MenuInfo)?;
+        self.data_services.window_control.ui.menu_info.clone().context("menu information has no snapshot")
+    }
+
+    pub fn complete_host_fes_menu_info(&mut self, id: u64) -> Result<()> {
+        if self.host_fes_menu_info()?.id != id { bail!("stale menu information identity"); }
+        self.finish_window_ui_request(HostWindowRequest::MenuInfo)?;
+        self.data_services.window_control.ui.menu_info = None;
+        Ok(())
+    }
     /// Shared little-endian payload used by the Android UI thread. Only owned
     /// strings and values cross threads, never a Rust object or VM reference.
     pub fn host_window_ui_payload(&self) -> Result<Vec<u8>> {
@@ -983,7 +1055,10 @@ impl HeadlessPlayer {
             }
         }
         let mut out = Vec::new();
-        if let Ok((id, title)) = self.host_system_volume_request() {
+        if let Ok(request) = self.host_fes_menu_info() {
+            word(&mut out, 7); out.extend_from_slice(&request.id.to_le_bytes());
+            text(&mut out, &request.title); text(&mut out, &request.message);
+        } else if let Ok((id, title)) = self.host_system_volume_request() {
             word(&mut out, 6); out.extend_from_slice(&id.to_le_bytes()); text(&mut out, &title);
         } else if let Ok(request) = self.host_menu_confirmation() {
             word(&mut out, 5); out.extend_from_slice(&request.id.to_le_bytes());

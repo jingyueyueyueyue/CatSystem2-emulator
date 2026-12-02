@@ -909,6 +909,18 @@ impl CanvasReadback for TestCanvasReadback {
 }
 
 #[test]
+fn capture_bmp_propagates_device_readback_failure() {
+    let source = std::sync::Arc::new(TestCanvasReadback { rgba: vec![], calls: 0.into() });
+    let mut canvas = Canvas::new(1, 1).unwrap();
+    canvas.set_deferred_device_pixels(source);
+    assert!(matches!(cs2_renderer::encode_capture_bmp(&canvas), Err(RendererError::DeviceReadbackFailed)));
+
+    canvas.clear(Color::rgb(10, 20, 30));
+    let bmp = cs2_renderer::encode_capture_bmp(&canvas).unwrap();
+    assert_eq!(&bmp[54..58], &[30, 20, 10, 0]);
+}
+
+#[test]
 fn deferred_device_pixels_materialize_once_and_clear_skips_readback() {
     use std::sync::{Arc, atomic::Ordering};
 
@@ -935,4 +947,27 @@ fn deferred_device_pixels_materialize_once_and_clear_skips_readback() {
     assert_eq!(source.calls.load(Ordering::Relaxed), 1);
     assert_eq!(canvas.pixels(), [9, 10, 11, 12]);
     assert_eq!(canvas.pixels().as_ptr(), allocation);
+}
+
+#[test]
+fn frame_snapshot_keeps_cpu_and_device_pixels_independent() {
+    use std::sync::{Arc, atomic::Ordering};
+
+    let mut canvas = Canvas::from_rgba8(1, 1, vec![1, 2, 3, 4]).unwrap();
+    let snapshot = canvas.share_snapshot();
+    assert_eq!(snapshot.pixels().as_ptr(), canvas.pixels().as_ptr());
+    canvas.pixels_mut().copy_from_slice(&[5, 6, 7, 8]);
+    assert_eq!(snapshot.pixels(), [1, 2, 3, 4]);
+
+    let source = Arc::new(TestCanvasReadback {
+        rgba: vec![20, 40, 60, 80],
+        calls: 0.into(),
+    });
+    canvas.set_deferred_device_pixels(source.clone());
+    let snapshot = canvas.share_snapshot();
+    canvas.clear(Color::rgba(9, 10, 11, 12));
+    assert_eq!(source.calls.load(Ordering::Relaxed), 0);
+    assert_eq!(snapshot.pixels(), [20, 40, 60, 80]);
+    assert_eq!(canvas.pixels(), [9, 10, 11, 12]);
+    assert_eq!(source.calls.load(Ordering::Relaxed), 1);
 }

@@ -2,11 +2,12 @@
 //! Recovered from Yukikoi 63de0e14: 2d87e0 -> 2bed60 -> 28d390.
 //! This is not the clear/append history-import protocol of ordinary1034.
 use super::*;
-use cs2_formats::{CstFile, CstlTable};
-use crate::cst_context_native::decode_cst_dialogue;
+use cs2_formats::CstlTable;
+use cs2_script::CstDocument;
+use crate::cst_context_native::repair_routed_scene_text;
 
 struct Scene {
-    document: CstFile,
+    document: CstDocument,
     localization: Option<CstlTable>,
     encoding: ScriptTextEncoding,
 }
@@ -40,8 +41,20 @@ pub(crate) fn apply(
         let handle = bank.log.as_ref().unwrap().handle;
         let main = language_argument(host, command.parameters.get(2), driver, shared)?;
         let subtitle = language_argument(host, command.parameters.get(3), driver, shared)?;
-        if subtitle.is_some() {
-            bail!("LOGSTRING remake subtitle requires the original independent subtitle row surfaces; history is unchanged");
+        let unavailable = if subtitle.is_some() {
+            Some("independent subtitle row surfaces are unavailable")
+        } else if main.as_deref().is_some_and(|name| {
+            let (bytes, _, errors) = encoding_rs::SHIFT_JIS.encode(name);
+            errors || bytes.len() >= 64 || bytes.contains(&0)
+        }) {
+            Some("language name exceeds its CP932 buffer")
+        } else {
+            None
+        };
+        if let Some(reason) = unavailable {
+            host.data_services.note_text_decode(host.events, host.frame,
+                format!("LOGSTRING remake skipped offset={:#x}: {reason}", command.offset));
+            continue;
         }
         if handle == 0 { continue; }
         remake_backlog(host, handle, main.as_deref())?;
@@ -64,14 +77,7 @@ fn language_argument(
     let value = driver.evaluate_parameter(source, 0, shared)? as u32;
     // The original lookup uses the configured wide prefix, then CP932, not a
     // CSTL table index. Invalid (also -1) is a null language, with no fallback.
-    let Some(name) = host.data_services.language.platform.declared_cstl_name(value)? else {
-        return Ok(None);
-    };
-    let (bytes, _, errors) = encoding_rs::SHIFT_JIS.encode(&name);
-    if errors || bytes.len() >= 64 || bytes.contains(&0) {
-        bail!("LOGSTRING remake language name cannot fit its original CP932 name buffer");
-    }
-    Ok(Some(name))
+    host.data_services.language.platform.declared_cstl_name(value)
 }
 
 fn remake_backlog(host: &mut LoggingHost<'_>, handle: u32, language: Option<&str>) -> Result<()> {
@@ -101,7 +107,12 @@ fn remake_backlog(host: &mut LoggingHost<'_>, handle: u32, language: Option<&str
                         .context("LOGSTRING remake segment has no retained source")?;
                     scenes.insert(source, load_scene(host, source_name)?);
                 }
-                read_input(&scenes[&source], input as usize, language)?
+                read_input_with_recovery(&scenes[&source], input as usize, language, |record, codec, bad_at| {
+                    host.data_services.note_text_decode(host.events, host.frame, format!(
+                        "LOGSTRING remake source={:?} input={input} record={record} codec={codec:?} bad_at={bad_at}",
+                        sources.get(source as usize).map(|name| String::from_utf8_lossy(name)),
+                    ));
+                })?
             } else {
                 // Null main clears the existing main row. No scene-language
                 // index or current global language is substituted for it.
@@ -123,20 +134,28 @@ fn load_scene(host: &LoggingHost<'_>, source: &[u8]) -> Result<Scene> {
     let (resolved, resource) = host.cst_resource_with_source(b"scene", source)?
         .context("LOGSTRING remake source CST is unavailable; retained history is unchanged")?;
     let encoding = host.cst_scene_encoding_override(&resource).unwrap_or(host.text_encoding);
-    let document = CstFile::parse(&resource.bytes).context("LOGSTRING remake source CST is malformed")?;
+    let mut document = CstDocument::parse(&resource.bytes).context("LOGSTRING remake source CST is malformed")?;
+    repair_routed_scene_text(host.resources, &resource, &mut document);
     let mut adjacent = resolved;
     if let Some(dot) = adjacent.rfind('.').filter(|&dot|
         adjacent[..dot].rfind(['/', '\\']).is_none_or(|slash| slash < dot)) {
         adjacent.truncate(dot);
     }
     adjacent.push_str(".cstl");
-    let localization = host.backlog_read(&adjacent, false)?
-        .map(|bytes| CstlTable::parse_prefix(&bytes).map(|(table, _)| table))
-        .transpose().context("LOGSTRING remake adjacent CSTL is malformed")?;
+    let localization = if host.resources.game_language() == cs2_runtime::resource_router::GameLanguage::Automatic {
+        host.cst_read_localization(&adjacent)?.map(|(_, table)| table)
+    } else {
+        host.backlog_read(&adjacent, false)?
+            .map(|bytes| CstlTable::parse_prefix(&bytes).map(|(table, _)| table))
+            .transpose().context("LOGSTRING remake adjacent CSTL is malformed")?
+    };
     Ok(Scene { document, localization, encoding })
 }
 
-fn read_input(scene: &Scene, input: usize, language: &str) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+fn read_input_with_recovery(
+    scene: &Scene, input: usize, language: &str,
+    mut warn: impl FnMut(usize, ScriptTextEncoding, usize),
+) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
     let Some(range) = scene.document.inputs.get(input) else { return Ok((Vec::new(), None)) };
     // A missing binding uses base CST; an existing binding with empty/missing
     // name, message or fragment stays empty. Do not use choice-menu fallback.
@@ -145,29 +164,45 @@ fn read_input(scene: &Scene, input: usize, language: &str) -> Result<(Vec<u8>, O
     let mut text = Vec::new();
     let mut name = None;
     let mut fragment = 0;
-    for record in &scene.document.records[range.clone()] {
-        let bytes = match record.kind {
+    for (ordinal, record) in scene.document.records[range.clone()].iter().enumerate() {
+        let mut base_utf8 = || {
+            let (text, bad_at) = scene.encoding.decode_message(crate::trim_nul(&record.text));
+            if let Some(bad_at) = bad_at { warn(ordinal, scene.encoding, bad_at); }
+            text
+        };
+        let mut value = match record.kind {
             0x20 => {
-                let bytes = if let Some(table) = bound {
-                    table.segment(language, input, fragment).unwrap_or("").as_bytes().to_vec()
-                } else { base_utf8(&record.text, scene.encoding)? };
+                let value = if let Some(table) = bound {
+                    table.segment(language, input, fragment).unwrap_or("").to_owned()
+                } else { base_utf8() };
                 fragment += 1;
-                bytes
+                value
             }
             0x21 => {
-                let bytes = if let Some(table) = bound {
-                    table.message(language, input).map_or("", |message| &message.name).as_bytes().to_vec()
-                } else { base_utf8(&record.text, scene.encoding)? };
-                check_record(&bytes)?;
-                name = Some(bytes);
-                continue;
+                if let Some(table) = bound {
+                    table.message(language, input).map_or("", |message| &message.name).to_owned()
+                } else { base_utf8() }
             }
             _ => continue,
         };
-        check_record(&bytes)?;
+        if let Some(offset) = value.find('\0') {
+            warn(ordinal, ScriptTextEncoding::Utf8, offset);
+            value = value.replace('\0', "\u{fffd}");
+        }
+        const RECORD_LIMIT: usize = 2048;
+        if value.len() >= RECORD_LIMIT {
+            let keep = value.floor_char_boundary(RECORD_LIMIT - 1 - '\u{fffd}'.len_utf8());
+            warn(ordinal, ScriptTextEncoding::Utf8, keep);
+            value.truncate(keep);
+            value.push('\u{fffd}');
+        }
+        if record.kind == 0x21 {
+            name = Some(value.into_bytes());
+            continue;
+        }
         // The actual body drops repeated leading literal \\r from each
         // message, then concatenates. It neither rewraps nor changes line ids.
-        let mut bytes = bytes.as_slice();
+        let mut bytes = value.as_bytes();
         while bytes.starts_with(b"\\r") { bytes = &bytes[2..]; }
         if text.len().checked_add(bytes.len()).is_none_or(|n| n > MAX_TEXT_BYTES) {
             bail!("LOGSTRING remade input exceeds 64 MiB");
@@ -177,27 +212,18 @@ fn read_input(scene: &Scene, input: usize, language: &str) -> Result<(Vec<u8>, O
     Ok((text, name))
 }
 
-fn check_record(bytes: &[u8]) -> Result<()> {
-    if bytes.len() >= 2048 || bytes.contains(&0) {
-        bail!("LOGSTRING remake record exceeds its original UTF-8 buffer or contains a zero byte");
-    }
-    Ok(())
-}
-
-fn base_utf8(bytes: &[u8], codec: ScriptTextEncoding) -> Result<Vec<u8>> {
-    Ok(decode_cst_dialogue(bytes, codec).context("LOGSTRING remake base CST")?.into_owned().into_bytes())
+#[cfg(test)]
+fn read_input(scene: &Scene, input: usize, language: &str) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+    read_input_with_recovery(scene, input, language, |_, _, _| {})
 }
 
 #[test]
 fn log_remake_keeps_declared_base_codec_and_bound_utf8_overrides() {
-    use cs2_formats::{CstLengthInfo, CstRecord, CstVariant, CstlMessage};
+    use cs2_formats::CstlMessage;
+    use cs2_script::CstRecord;
 
     let mut scene = Scene {
-        document: CstFile {
-            variant: CstVariant::Uncompressed,
-            length: CstLengthInfo { declared: 0, actual: 0 },
-            script_length: CstLengthInfo { declared: 0, actual: 0 },
-            diagnostics: Vec::new(),
+        document: CstDocument {
             records: vec![
                 CstRecord { kind: 0x21, text: b"\xc2\xa9".to_vec() },
                 CstRecord { kind: 0x20, text: b"\\r\xc2\xa9".to_vec() },
@@ -223,7 +249,19 @@ fn log_remake_keeps_declared_base_codec_and_bound_utf8_overrides() {
             ("\u{65e5}".as_bytes().to_vec(), Some(Vec::new())));
     }
     scene.document.records[1].text = b"\x81".to_vec();
-    assert!(read_input(&scene, 0, "unbound").is_err());
+    assert_eq!(read_input(&scene, 0, "unbound").unwrap().0, "\u{fffd}!".as_bytes());
+
+    let table = scene.localization.as_mut().unwrap();
+    table.messages[0][0].name = "A\0B".into();
+    table.messages[0][0].content = "\u{65e5}".repeat(800);
+    let mut warnings = Vec::new();
+    let (row, name) = read_input_with_recovery(&scene, 0, "bound", |record, codec, offset| {
+        warnings.push((record, codec, offset));
+    }).unwrap();
+    let row = std::str::from_utf8(&row).unwrap();
+    assert_eq!(name.unwrap(), "A\u{fffd}B".as_bytes());
+    assert_eq!(row, format!("{}\u{fffd}", "\u{65e5}".repeat(681)));
+    assert_eq!(warnings, [(0, ScriptTextEncoding::Utf8, 1), (1, ScriptTextEncoding::Utf8, 2043)]);
 }
 
 #[test]

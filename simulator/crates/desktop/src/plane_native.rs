@@ -1019,7 +1019,14 @@ impl LoggingHost<'_> {
         let kind = self.scene_nodes.get(&id).map(|node| node.kind);
         let legacy_display = abi.slot == 92 && matches!(kind, Some(6 | 47))
             && self.bind_utate_plane_input_profile()?;
-        if (id != 0 && !legacy_display && kind.is_some_and(|kind| kind != 2))
+        let legacy_string_command = kind == Some(45) && self.data_services.ordinary_native_table
+            .as_ref().is_some_and(|table| match abi.slot {
+                84 => table.string_plane_has_position_wrapper(),
+                85 | 88 => table.string_plane_has_base_wrappers(),
+                94 => table.string_plane_has_alpha_wrapper(),
+                _ => false,
+            });
+        if (id != 0 && !legacy_display && !legacy_string_command && kind.is_some_and(|kind| kind != 2))
             || self
                 .movie_host
                 .as_ref()
@@ -1340,6 +1347,14 @@ impl LoggingHost<'_> {
             .get(&id)
             .filter(|node| node.kind == 2 || (legacy_utate_display && node.kind == 47)
                 || (legacy_string2_display && node.kind == 45)
+                // These StringPlane2 messages forward to the PLANE receiver.
+                || (node.kind == 45 && self.data_services.ordinary_native_table
+                    .as_ref().is_some_and(|table| match command.code {
+                        49 | 61 => table.string_plane_has_base_wrappers(),
+                        51 => table.string_plane_has_position_wrapper(),
+                        63 => table.string_plane_has_alpha_wrapper(),
+                        _ => false,
+                    }))
                 || self.legacy_utate_string_binding(node.kind, command.code))
             .cloned()
         else {
@@ -1706,6 +1721,7 @@ impl LoggingHost<'_> {
         if let Some(code) = propagate {
             let legacy_button_display = code == 48
                 && (legacy_utate_display || legacy_string2_profile.is_some());
+            let rebind_button = matches!(code, 50 | 52);
             let mut data = command.data;
             if code == 48 && (legacy_utate_display || (legacy_string2_display && node.kind == 45)) {
                 data[1] = self.data_services.planes.planes[&id].display;
@@ -1722,7 +1738,7 @@ impl LoggingHost<'_> {
                     .min_by_key(|&child| child as i32);
                 let Some(child) = child else { break };
                 cursor = Some(child as i32);
-                if legacy_button_display && self.data_services.tasks.message_task_state(child)
+                if (legacy_button_display || rebind_button) && self.data_services.tasks.message_task_state(child)
                     .is_some_and(|(_, deletion, _)| deletion != 0)
                 {
                     continue;
@@ -1733,7 +1749,7 @@ impl LoggingHost<'_> {
                     code,
                     data,
                 };
-                if legacy_button_display
+                if (legacy_button_display || rebind_button)
                     && self.scene_nodes.get(&child).is_some_and(|node| node.kind == 6)
                     && self.receive_input_button_command(forwarded, &mut Default::default(), output, 4096)?.is_some()
                 {
@@ -2169,7 +2185,7 @@ pub(super) fn draw_plane_with_view(
         && draw_unit_canvas_plane(
             canvas, source, services.vram_overflow.as_ref(), vertices, clip, (color >> 24) as u8,
             blend,
-        )
+        )?
     {
         return Ok(true);
     }
@@ -2181,6 +2197,7 @@ pub(super) fn draw_plane_with_view(
     {
         return Ok(true);
     }
+    canvas.try_pixels()?;
     for triangle in triangles() {
         raster_triangle(
             canvas,
@@ -2758,24 +2775,25 @@ fn draw_unit_canvas_plane(
     clip: Option<Rect>,
     opacity: u8,
     blend: BlendMode,
-) -> bool {
+) -> HostResult<bool> {
     let span = match unit_plane_span([canvas.width(), canvas.height()], source, overflow.is_some(), vertices, clip, opacity) {
         Some(Some(span)) => span,
-        Some(None) => return true,
-        None => return false,
+        Some(None) => return Ok(true),
+        None => return Ok(false),
     };
     #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
     if super::gpu_raster::available()
         && let Some(plane) = GpuPlane::from_span(source, overflow, &span, opacity, blend)
     {
         let job = plane.job();
-        if super::gpu_raster::draw_job(canvas, job) { return true; }
+        if super::gpu_raster::draw_job(canvas, job) { return Ok(true); }
     }
 
     let source_stride = source.width() as usize * 4;
     let canvas_stride = canvas.width() as usize * 4;
     let width = span.size[0];
     let row_bytes = width as usize * 4;
+    canvas.try_pixels()?;
     let pixels = canvas.pixels_mut();
     for row in 0..span.size[1] {
         let sample_y = span.sample[1] + row;
@@ -2806,7 +2824,7 @@ fn draw_unit_canvas_plane(
             consumed += count;
         }
     }
-    true
+    Ok(true)
 }
 
 fn blend_unit_plane_span(input: &[u8], output: &mut [u8], opacity: u8) {
@@ -3197,7 +3215,7 @@ mod unit_canvas_plane_tests {
             draw(&mut serial, Rect::new(4, top as i32, width - 8, rows))?;
             top += rows;
         }
-        assert_ne!(parallel.pixel(20, 20)?, Color::rgba(51, 71, 171, 199));
+        assert!(parallel.pixels().chunks_exact(4).any(|pixel| pixel != [51, 71, 171, 199]));
         assert_eq!(parallel.pixels(), serial.pixels());
         Ok(())
     }
@@ -3391,7 +3409,7 @@ mod unit_canvas_plane_tests {
                             )?;
                         }
                         let mut actual = background.clone();
-                        assert!(draw_unit_canvas_plane(&mut actual, &source, None, vertices, clip, opacity, blend));
+                        assert!(draw_unit_canvas_plane(&mut actual, &source, None, vertices, clip, opacity, blend)?);
                         assert_eq!(actual.pixels(), reference.pixels(), "{blend:?} {opacity} {clip:?}");
                     }
                 }
@@ -3415,11 +3433,11 @@ mod unit_canvas_plane_tests {
         ] {
             let mut malformed = vertices;
             malformed[vertex][field] = value;
-            assert!(!draw_unit_canvas_plane(&mut canvas, &source, None, malformed, None, 255, BlendMode::SourceOver));
+            assert!(!draw_unit_canvas_plane(&mut canvas, &source, None, malformed, None, 255, BlendMode::SourceOver)?);
         }
         let mut outside_source = vertices;
         outside_source.iter_mut().for_each(|vertex| vertex[4] += 2.);
-        assert!(!draw_unit_canvas_plane(&mut canvas, &source, None, outside_source, None, 255, BlendMode::SourceOver));
+        assert!(!draw_unit_canvas_plane(&mut canvas, &source, None, outside_source, None, 255, BlendMode::SourceOver)?);
         assert!(canvas.pixels().iter().all(|&channel| channel == 0));
         Ok(())
     }

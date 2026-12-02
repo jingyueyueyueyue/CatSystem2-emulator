@@ -32,6 +32,15 @@ pub struct HostPerfDetails {
     sample_lists: bool,
     gpu_output: GpuOutputSample,
     emote_gpu: EmoteGpuSample,
+    emote_scene: EmoteSceneSample,
+    emote_fallbacks: BTreeMap<&'static str, usize>,
+    fast_forward_state: Option<bool>,
+    #[cfg(windows)]
+    movie_scale: Option<(bool, Duration)>,
+    warmup_notes: Vec<String>,
+    audio_async_notes: Vec<String>,
+    visual_notes: Vec<(&'static str, String)>,
+    visual_dropped: usize,
 }
 
 struct Capture(Option<HostPerfDetails>);
@@ -53,8 +62,48 @@ impl HostPerfDetails {
 
     pub fn rows(mut self, session: u64, frame: u64, call: u64) -> String {
         let mut rows = String::new();
+        let mut text_summary = self.text_summary.row(session, frame, call, self.text.len());
+        let text_reserve = text_summary.as_ref().map_or(0, |row| {
+            row.len() + " detail_wire_dropped=\n".len() + MAX_TEXT.ilog10() as usize + 1
+        });
+        if !self.visual_notes.is_empty() {
+            let mut progress = String::new();
+            let mut dropped = self.visual_dropped;
+            for (kind, note) in &self.visual_notes {
+                let row = format!("{kind} session={session} frame={frame} call={call} {note}\n");
+                if progress.len() + row.len() <= 2600 { progress.push_str(&row); }
+                else { dropped += 1; }
+            }
+            let coverage = format!("visual_coverage session={session} frame={frame} call={call} kept={} dropped={dropped}",
+                self.visual_notes.len() + self.visual_dropped - dropped);
+            append_row_reserving(&mut rows, &coverage, text_reserve);
+            append_row_reserving(&mut rows, progress.trim_end(), text_reserve);
+        }
         if let Some(row) = self.gpu_output.row(session, frame, call) {
-            let _ = append_row(&mut rows, &row);
+            let _ = append_row_reserving(&mut rows, &row, text_reserve);
+        }
+        for (reason, count) in self.emote_fallbacks {
+            let row = format!("emote_fallback session={session} frame={frame} call={call} reason={reason} count={count}");
+            append_row_reserving(&mut rows, &row, text_reserve);
+        }
+        if let Some(active) = self.fast_forward_state {
+            let row = format!("fast_forward_state session={session} frame={frame} call={call} active={active}");
+            append_row_reserving(&mut rows, &row, text_reserve);
+        }
+        #[cfg(windows)]
+        if let Some((reused, elapsed)) = self.movie_scale {
+            let row = format!("movie_scale session={session} frame={frame} call={call} reused={} elapsed_us={}",
+                u8::from(reused), elapsed.as_micros());
+            append_row_reserving(&mut rows, &row, text_reserve);
+        }
+        let scene = self.emote_scene;
+        if scene.updated + scene.held + scene.static_held != 0 {
+            let row = format!(
+                "emote_scene session={session} frame={frame} call={call} updated={} held={} static_held={} stale={} max_lag={} max_age_us={}",
+                scene.updated, scene.held, scene.static_held, scene.stale, scene.max_lag,
+                scene.max_age.as_micros(),
+            );
+            append_row_reserving(&mut rows, &row, text_reserve);
         }
         if self.emote_gpu.poses != 0 {
             let sample = self.emote_gpu;
@@ -67,13 +116,16 @@ impl HostPerfDetails {
                 sample.sync_waits, sample.sync_poses, sample.span_hits, sample.span_misses, sample.span_cache_peak_bytes,
                 sample.parallel_wall.as_micros(), sample.parallel_join.as_micros(), sample.parallel_copy_bytes,
             );
-            append_row(&mut rows, &row);
+            append_row_reserving(&mut rows, &row, text_reserve);
         }
-        let mut text_summary = self.text_summary.row(session, frame, call, self.text.len());
-        // Preserve the aggregate and coverage counters even if detailed rows fill the batch.
-        let text_reserve = text_summary.as_ref().map_or(0, |row| {
-            row.len() + " detail_wire_dropped=\n".len() + MAX_TEXT.ilog10() as usize + 1
-        });
+        for note in &self.warmup_notes {
+            append_row_reserving(&mut rows,
+                &format!("resource_warmup session={session} frame={frame} call={call} {note}"), text_reserve);
+        }
+        for note in &self.audio_async_notes {
+            append_row_reserving(&mut rows,
+                &format!("audio_async session={session} frame={frame} call={call} {note}"), text_reserve);
+        }
         self.tasks.sort_by_key(|sample| std::cmp::Reverse(sample.us));
         self.lists.sort_by_key(|sample| std::cmp::Reverse(sample.us));
         for task in &self.tasks {
@@ -165,6 +217,52 @@ impl HostPerfDetails {
     }
 }
 
+// Portable notes travel through the existing host profile wire; the platform
+// bridge owns logcat output. Keep both row count and message length bounded.
+pub(super) fn enabled() -> bool {
+    DETAIL.with_borrow(Option::is_some)
+}
+
+pub(super) fn visual_note(kind: &'static str, note: String) {
+    DETAIL.with_borrow_mut(|slot| {
+        if let Some(detail) = slot {
+            if detail.visual_notes.len() < 12 && note.len() <= 640 {
+                detail.visual_notes.push((kind, note));
+            } else { detail.visual_dropped += 1; }
+        }
+    });
+}
+
+#[test]
+fn visual_progress_wire_reports_truncation_and_stays_bounded() {
+    let (_, details) = HostPerfDetails::capture(false, || {
+        for _ in 0..30 { visual_note("visual_pose", "x".repeat(600)); }
+    });
+    let rows = details.rows(91, 1, 1);
+    assert!(rows.starts_with("visual_coverage session=91"));
+    assert!(!rows.contains("dropped=0"));
+    assert!(rows.len() < MAX_WIRE_BYTES);
+    assert!(!rows.contains('\0'));
+}
+
+pub(super) fn resource_warmup_note(note: &str) {
+    DETAIL.with_borrow_mut(|slot| {
+        if let Some(detail) = slot && detail.warmup_notes.len() < 4 {
+            detail.warmup_notes.push(note.chars().take(192)
+                .map(|character| if character.is_control() { ' ' } else { character }).collect());
+        }
+    });
+}
+
+pub(super) fn audio_async_note(note: &str) {
+    DETAIL.with_borrow_mut(|slot| {
+        if let Some(detail) = slot && detail.audio_async_notes.len() < 8 {
+            detail.audio_async_notes.push(note.chars().take(192)
+                .map(|character| if character.is_control() { ' ' } else { character }).collect());
+        }
+    });
+}
+
 // Report issued transfer bytes, including failed submissions, with elapsed
 // CPU wall time for the synchronous wait and copy.
 #[derive(Default)]
@@ -201,6 +299,57 @@ struct EmoteGpuSample {
     parallel_wall: Duration,
     parallel_join: Duration,
     parallel_copy_bytes: usize,
+}
+
+#[derive(Default)]
+struct EmoteSceneSample {
+    updated: usize,
+    held: usize,
+    static_held: usize,
+    stale: usize,
+    max_lag: u64,
+    max_age: Duration,
+}
+
+#[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
+pub(super) fn emote_fallback(reason: &'static str) {
+    DETAIL.with_borrow_mut(|slot| {
+        if let Some(detail) = slot { *detail.emote_fallbacks.entry(reason).or_default() += 1; }
+    });
+}
+
+pub(super) fn fast_forward_state(active: bool) {
+    DETAIL.with_borrow_mut(|slot| {
+        if let Some(detail) = slot { detail.fast_forward_state = Some(active); }
+    });
+}
+
+#[cfg(windows)]
+pub(super) fn movie_scale(reused: bool, elapsed: Duration) {
+    DETAIL.with_borrow_mut(|slot| {
+        if let Some(detail) = slot {
+            detail.movie_scale = Some((reused, elapsed));
+        }
+    });
+}
+
+#[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
+pub(super) fn emote_scene_pose(updated: bool, changing: bool, tick_lag: u64, age: Duration) {
+    DETAIL.with_borrow_mut(|slot| {
+        let Some(detail) = slot else { return };
+        let sample = &mut detail.emote_scene;
+        if updated {
+            sample.updated += 1;
+        } else if changing {
+            sample.held += 1;
+        } else {
+            sample.static_held += 1;
+            return;
+        }
+        sample.stale += usize::from(tick_lag > 2 || age > Duration::from_millis(50));
+        sample.max_lag = sample.max_lag.max(tick_lag);
+        sample.max_age = sample.max_age.max(age);
+    });
 }
 
 #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
@@ -327,6 +476,15 @@ pub(super) fn emote_gpu_pose(
             for (total, elapsed) in sample.elapsed.iter_mut().zip(elapsed) {
                 *total += elapsed;
             }
+        }
+    });
+}
+
+#[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
+pub(super) fn emote_gpu_encode_elapsed(elapsed: Duration) {
+    DETAIL.with_borrow_mut(|slot| {
+        if let Some(detail) = slot {
+            detail.emote_gpu.elapsed[2] += elapsed;
         }
     });
 }

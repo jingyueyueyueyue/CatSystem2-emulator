@@ -9,7 +9,7 @@ use cs2_script::{
 
 use super::fes_driver::{
     FesChildKind, FesDriverEffect, FesDriverInput, FesDriverTarget, FesDriverWait,
-    FesMediaNotificationScope, FesNamedBlockCall, FesScriptDriver, FesSendCallback,
+    FesMediaNotificationScope, FesNamedBlockCall, FesScriptDriver, FesSendCallback, FesSystemReturns,
 };
 use super::native_tasks::NativeSubtreeContinuation;
 use super::{
@@ -22,7 +22,6 @@ pub(crate) mod state;
 
 const MAX_FES_BYTES: usize = 64 * 1024 * 1024;
 const SYNC_BUDGET: usize = 4096;
-const LEGACY_SHARED_SLOTS: usize = 1024;
 const REBELLIONS_MESSAGE_FES_SIZE: usize = 3943;
 const REBELLIONS_MESSAGE_FES_SHA256: &str =
     "4ff3b5efdad654cb1d581f1cde55cd46fdfa4a6918471377e69779d1f5535022";
@@ -50,38 +49,90 @@ pub(super) const NEWTON_MESSAGE_FES: (u64, &str) =
 const NEWTON_CINEMA_FES: (u64, &str) =
     (3030, "707cf6541aff274d25f7bfc1647ab9518013dd279fce50a9bc0f7bcc8deddd09");
 
-pub(super) fn startup_shared_slots(scan: &cs2_runtime::GameScan, entry: Option<&str>) -> usize {
-    super::discover_shared_slots(&scan.resources)
-        .or_else(|| verified_shared_slot_default(scan, entry))
-        .unwrap_or(512)
-}
-
-fn verified_shared_slot_default(scan: &cs2_runtime::GameScan, entry: Option<&str>) -> Option<usize> {
-    const PACKED: &str = "35ec21bcfcee0f324206e945eef1c082e35fd8af594ea0e738a46cd941f5b3f3";
-    const COMPANION: &str = "d158c8915d4982c82badc631b4f92e1f140b246df5929ff2d9924d242c66765c";
-    const PRODUCER: &str = "3294c9b35ec41e6ce157444a637d9529a0cd9876bdfbc126733e8ddc397b76cf";
-
-    let sha256 = super::particle_plugin_digest::sha256;
-    if !scan.engine.engine_binaries.iter().any(|binary| {
-        binary.relative_path == std::path::Path::new("cs2.exe") && binary.sha256 == PACKED
-    }) {
-        return None;
-    }
-    let companion = scan.resources.files().iter().find(|file| {
-        file.relative_path == std::path::Path::new("cs2_cn.exe") && file.size == 3_842_048
-    })?;
-    let companion = std::fs::read(scan.resources.root().join(&companion.relative_path)).ok()?;
-    if sha256(&companion) != COMPANION {
-        return None;
-    }
-    let producer = super::read_entry_with_fallback(&scan.resources, entry?).ok()?;
-    (sha256(&producer) == PRODUCER).then_some(LEGACY_SHARED_SLOTS)
-}
-
 #[cfg(test)]
 mod shared_variable_tests {
     use super::*;
     use cs2_script::expression::eval_expression;
+
+    #[test]
+    fn fes_background_button_controls_and_named_block_redraw() -> anyhow::Result<()> {
+        use cs2_runtime::TaskCommand;
+
+        let root = std::env::temp_dir().join(format!("cs2-fes-button-controls-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
+        std::fs::create_dir(&root)?;
+        let result = HeadlessPlayer::open_with_save_root(&root, root.join("profile"));
+        std::fs::remove_dir(&root)?;
+        let mut player = result?;
+        player.with_host(|host| {
+            let owner = host.current_task_id;
+            let mut offset = 0;
+            let mut section = |header: &[u8], lines: &[&[u8]]| FesSection {
+                header: header.to_vec(),
+                lines: lines.iter().map(|line| {
+                    let result = FesLine { offset, bytes: line.to_vec() };
+                    offset += line.len() + 1;
+                    result
+                }).collect(),
+            };
+            let document = FesDocument { sections: vec![
+                section(b"START", &[b"force_redraw", b"wait 100"]),
+                section(b"SET_RAW", &[b"sendbtn -7"]),
+                section(b"REDRAW", &[b"force_redraw"]),
+                section(b"CLEAR_RAW", &[b"sendbtn 0"]),
+                section(b"DEFAULT_RAW", &[b"sendbtn"]),
+                section(b"DELETE", &[b"deletebgbutton"]),
+            ] };
+            host.begin_direct_fes_entry(owner, document, SharedExternalStorage::default())?;
+            assert!(host.advance_direct_fes_entry(owner, 0, 4096)?);
+            let store = &host.data_services.tasks.fes;
+            let list = store.slots[&owner].object.as_ref().unwrap().list.as_ref().unwrap().task;
+            let background = store.platform.auxiliary_button(owner).unwrap();
+            assert!(store.runtime(owner).unwrap().driver.as_ref().unwrap().force_redraw_pending);
+            assert!(store.platform.lists[&list].submit);
+            assert!(host.call_fes_named_block(owner, owner, 0, b"SET_RAW", None, 4096)?);
+            let store = &host.data_services.tasks.fes;
+            let state = &store.platform.lists[&list];
+            assert!(state.submit && !state.force && state.enabled);
+            assert!(!store.runtime(owner).unwrap().driver.as_ref().unwrap().force_redraw_pending);
+
+            host.data_services.tasks.fes.platform.lists.get_mut(&list).unwrap().submit = false;
+            assert!(host.call_fes_named_block(owner, owner, 0, b"REDRAW", None, 4096)?);
+            let state = &host.data_services.tasks.fes.platform.lists[&list];
+            assert!(!state.submit && !state.force && state.enabled);
+            host.data_services.tasks.fes.platform.lists.get_mut(&list).unwrap().submit = true;
+
+            let other = host.create_task_object(6, owner, b"regular button", b"")?;
+            crate::fes_task_platform::register_region(host, other, 1, [1, 1, 2, 2], true)?;
+            let selected = |host: &LoggingHost<'_>, id| {
+                host.input_task.regions.iter().find(|region| region.id() == id).unwrap().words[7]
+            };
+            let button_event = |code| TaskCommand {
+                target: owner as i32, sender: background as i32, code, data: [background, 0, 0],
+            };
+            assert_eq!(host.receive_fes_button_owner(button_event(9), 4096)?, Some(true));
+            assert_eq!(selected(host, background), -7i32 as u32);
+            host.input_task.regions.iter_mut().find(|region| region.id() == other).unwrap().words[7] = 13;
+            assert!(host.call_fes_named_block(owner, owner, 0, b"CLEAR_RAW", None, 4096)?);
+            assert_eq!(host.receive_fes_button_owner(button_event(10), 4096)?, Some(true));
+            assert_eq!(selected(host, background), 0);
+            assert_eq!(selected(host, other), 13);
+            assert!(host.call_fes_named_block(owner, owner, 0, b"DEFAULT_RAW", None, 4096)?);
+            assert_eq!(host.receive_fes_button_owner(button_event(9), 4096)?, Some(true));
+            assert_eq!(selected(host, background), 1);
+            assert_eq!(selected(host, other), 0);
+
+            assert!(host.call_fes_named_block(owner, owner, 0, b"DELETE", None, 4096)?);
+            assert!(host.advance_direct_fes_entry(owner, 0, 4096)?);
+            assert!(host.data_services.tasks.fes.platform.auxiliary_button(owner).is_none());
+            assert!(!host.input_task.regions.iter().any(|region| region.id() == background));
+            assert!(host.input_task.regions.iter().any(|region| region.id() == other));
+            assert!(host.call_fes_named_block(owner, owner, 0, b"DELETE", None, 4096)?);
+            assert!(host.advance_direct_fes_entry(owner, 0, 4096)?);
+            assert!(host.data_services.tasks.fes.platform.auxiliary_button(owner).is_none());
+            Ok(())
+        })
+    }
 
     #[test]
     fn fes_start_uses_callers_high_shared_slot_without_widening_other_banks() -> anyhow::Result<()> {
@@ -95,7 +146,7 @@ mod shared_variable_tests {
 
         player.with_host(|host| {
             let caller = host.current_task_id;
-            host.task_values_native(209, &(LEGACY_SHARED_SLOTS as u32).to_le_bytes())?;
+            host.task_values_native(209, &1024u32.to_le_bytes())?;
             let parent = host.create_task_object(0, caller, b"parent", b"")?;
             host.current_task_id = parent;
             host.task_values_native(209, &512u32.to_le_bytes())?;
@@ -125,6 +176,165 @@ pub(super) fn fes_button_media_hook(
     host: &mut LoggingHost<'_>, owner: u32, budget: usize,
 ) -> Result<bool> {
     host.refresh_fes_button_media(owner, budget)
+}
+
+#[cfg(test)]
+mod async_invocation_tests {
+    use super::*;
+    use crate::{SoundChannelState, sound_async};
+    use cs2_runtime::{AudioChannel, AudioRequest, AudioStart, TaskCommand};
+    use cs2_script::{KcsProgram, Operand};
+    use std::time::{Duration, Instant};
+
+    fn sound_completion(host: &mut LoggingHost<'_>, view: &FesTaskView,
+        _: &mut FesRuntime, _: &mut FesScriptDriver) -> anyhow::Result<bool>
+    {
+        Ok(host.poll_task_audio_start(view.id)? != Some(NativeReturn::Retry))
+    }
+
+    fn fixture(mode: u32) -> (std::path::PathBuf, HeadlessPlayer, u32, u32,
+        std::sync::mpsc::Sender<cs2_runtime::RuntimeResult<()>>)
+    {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let directory = std::env::temp_dir().join(format!("cs2-fes-invoke-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let mut player = HeadlessPlayer::open_with_save_root(&directory, directory.join("profile")).unwrap();
+        let root = player.current_task_id;
+        let (target, sibling) = player.with_host(|host| {
+            let target = host.create_task_object(34, root, b"audio FES", b"")?;
+            let sibling = host.create_task_object(0, root, b"sibling", b"")?;
+            let list = host.create_task_object(15, root, b"audio list", b"")?;
+            host.initialize_fes_image_list(list, 16, 16)?;
+            let document = FesDocument { sections: [b"START".as_slice(), b"MES_CHANGECONFIG".as_slice()]
+                .into_iter().enumerate().map(|(offset, header)| FesSection { header: header.to_vec(),
+                    lines: vec![FesLine { offset, bytes: b"wait 1".to_vec() }] }).collect() };
+            host.with_fes_task(target, |host, object| {
+                object.initialize(host)?;
+                object.bind_list(host, list)?;
+                object.runtime = Some(object.new_runtime(document)?);
+                assert!(object.prepare_script(host, 4096)?);
+                object.prepared = true;
+                object.loaded = true;
+                object.auxiliary_prepared = true;
+                Ok(())
+            })?;
+            host.data_services.tasks.fes.platform.finish_extension = Some(sound_completion);
+            Ok((target, sibling))
+        }).unwrap();
+        let mut code = Vec::new();
+        if mode == 0 || mode == 3 {
+            for (opcode, values) in [(0x25, vec![target]), (0x2b, vec![448, 4])] {
+                code.push(opcode);
+                for value in values { let operand = Operand::immediate(value);
+                    code.push(operand.flags.bits()); code.extend_from_slice(&operand.payload.to_le_bytes()); }
+            }
+        }
+        code.push(0x3b);
+        let vm = Vm::from_program(KcsProgram::from_code(&code, vec![0; 256], 64).unwrap()).unwrap();
+        player.data_services.tasks.register_external_task(root, 0, &player.data_services.language.languages).unwrap();
+        player.vm = Some(vm);
+        let (completion, gate) = std::sync::mpsc::channel();
+        let AudioStart::Pending(ticket) = player.audio_host.begin_test_pending_start(AudioRequest {
+            channel: AudioChannel::SoundEffect, resource: "fes.ogg".into(), volume: 1., pan: 0., looped: false,
+        }, gate).unwrap() else { panic!("gated audio required"); };
+        player.sound_channels.insert(6, SoundChannelState { resource: Some("fes.ogg".into()),
+            pending_start: Some(sound_async::PendingSoundStart { started: Instant::now(), owner: target,
+                index: 157, value: 1, configured: Some(AudioChannel::SoundEffect), transition: None,
+                operation: sound_async::Operation::Start(ticket) }), ..Default::default() });
+        if mode == 1 {
+            player.with_host(|host| Ok(host.queue_task_command_buffers(TaskCommand {
+                target: target as i32, sender: root as i32, code: 339, data: [0; 3],
+            }, &crate::native_tasks::OwnedTaskBuffers::default(), &mut 0)?)).unwrap();
+        } else if mode == 2 || mode == 3 { player.data_services.language.system_settings_dirty = 1; }
+        (directory, player, target, sibling, completion)
+    }
+
+    fn exercise(mode: u32) {
+        let (directory, mut player, target, sibling, completion) = fixture(mode);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut frames = 0;
+        while Instant::now() < deadline {
+            assert!(player.advance_host_frame_with_retries(4096).unwrap(), "waiting FES invocation must not retain the whole frame");
+            assert!(player.sound_channels[&6].pending_start.is_some());
+            if mode == 0 || mode == 3 {
+                assert_eq!(player.vm.as_ref().unwrap().instruction_pointer, 6);
+                assert!(player.with_host(|host| Ok(host.task_waits_for_audio(host.current_task_id))).unwrap());
+            }
+            if mode == 2 {
+                assert!(player.data_services.tasks.pending_root_dispatch().is_none());
+                assert!(player.root_dispatch_waits_for_audio().unwrap());
+            }
+            frames += 1;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(frames > 5);
+        assert_eq!(u64::from(player.with_host(|host| Ok(host.data_services.tasks.task_clock(sibling).unwrap().current)).unwrap()),
+            player.state.clock.elapsed_ticks);
+        completion.send(Ok(())).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            player.advance_host_frame_with_retries(4096).unwrap();
+            if player.sound_channels[&6].pending_start.is_none()
+                && !player.data_services.tasks.fes.has_synchronous_calls()
+                && (!matches!(mode, 2 | 3) || player.data_services.language.system_settings_dirty == 0) { break; }
+            std::thread::yield_now();
+        }
+        assert!(player.sound_channels[&6].pending_start.is_none());
+        assert!(!player.data_services.tasks.fes.has_synchronous_calls());
+        if mode == 0 || mode == 3 { assert!(player.vm.as_ref().unwrap().instruction_pointer > 6); }
+        if mode == 1 { assert!(player.with_host(|host| Ok(host.update_task_command_buffers(target, 4096)?)).unwrap()); }
+        if mode == 2 || mode == 3 { assert_eq!(player.data_services.language.system_settings_dirty, 0); }
+        drop(player);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test] fn async_synchronous_fes_start_keeps_sibling_frames_for_500ms() { exercise(0); }
+    #[test] fn async_queued_fes_start_keeps_sibling_frames_for_500ms() { exercise(1); }
+    #[test] fn async_direct_fes_configuration_keeps_sibling_frames_for_500ms() { exercise(2); }
+    #[test] fn async_same_caller_configuration_waits_for_its_distinct_fes_start() { exercise(3); }
+
+    #[test]
+    fn async_ancestor_deletion_waits_for_its_callers_external_fes_completion() {
+        let (directory, mut player, target, _, completion) = fixture(0);
+        let root = player.current_task_id;
+        let (ancestor, caller) = player.with_host(|host| {
+            let ancestor = host.create_task_object(0, root, b"deleted ancestor", b"")?;
+            let caller = host.create_task_object(0, ancestor, b"in flight caller", b"")?;
+            Ok((ancestor, caller))
+        }).unwrap();
+        player.task_vms.insert(caller, player.vm.take().unwrap());
+        player.vm = Some(Vm::from_program(KcsProgram::from_code(&[0x3b], vec![0; 64], 32).unwrap()).unwrap());
+        assert!(player.advance_host_frame_with_retries(4096).unwrap());
+        assert!(player.with_host(|host| Ok(host.task_waits_for_audio(caller))).unwrap());
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            let done = player.with_host(|host| Ok(host.receive_task_command(TaskCommand {
+                target: ancestor as i32, sender: root as i32, code: 3, data: [0; 3],
+            }, &mut cs2_runtime::TaskCommandBuffers::default(), &mut 0, 4096)?.unwrap().done)).unwrap();
+            assert!(!done);
+            assert!(player.task_parents.contains_key(&caller));
+            assert!(player.advance_host_frame_with_retries(4096).unwrap());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        completion.send(Ok(())).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            player.advance_host_frame_with_retries(4096).unwrap();
+            let done = player.with_host(|host| Ok(host.receive_task_command(TaskCommand {
+                target: ancestor as i32, sender: root as i32, code: 3, data: [0; 3],
+            }, &mut cs2_runtime::TaskCommandBuffers::default(), &mut 0, 4096)?.is_none_or(|outcome| outcome.done))).unwrap();
+            if done { break; }
+            std::thread::yield_now();
+        }
+        player.advance_host_frame_with_retries(4096).unwrap();
+        assert!(!player.task_parents.contains_key(&ancestor));
+        assert!(!player.task_parents.contains_key(&caller));
+        assert!(player.task_parents.contains_key(&target));
+        assert!(!player.data_services.tasks.fes.has_synchronous_calls());
+        assert!(player.sound_channels[&6].pending_start.is_none());
+        drop(player);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 }
 
 pub(super) fn fes_button_named_hook(
@@ -221,6 +431,12 @@ struct ActiveFesSend {
 #[derive(Clone, cs2_runtime::graph_serde::Serialize, cs2_runtime::graph_serde::Deserialize)]
 #[serde(crate = "cs2_runtime::graph_serde")]
 struct FesSlot {
+    #[serde(skip)]
+    sync_caller: Option<u32>,
+    #[serde(skip)]
+    sync_operation: Option<u32>,
+    #[serde(skip)]
+    sync_waiters: BTreeSet<u32>,
     object: Option<FesTask>,
     inputs: VecDeque<FesDriverInput>,
     context_initialized: bool,
@@ -374,6 +590,45 @@ struct ChildCreation {
 }
 
 impl FesTaskStore {
+    pub(super) fn trace_visual_progress(&self, tasks: &super::native_tasks::NativeTaskStore) -> (usize, usize) {
+        let mut kept = 0;
+        for (&id, slot) in &self.slots {
+            let Some(object) = &slot.object else { continue };
+            if !object.loaded || kept == 2 { continue; }
+            let task_now = tasks.task_clock(id).map(|clock| clock.current);
+            let (scope, effective) = if let Some(value) = &object.lower_notification { ("lower", Some(value.now)) }
+                else if let Some(value) = &object.system { ("system", Some(value.now)) }
+                else if object.invocation_now.is_some() { ("invocation", object.invocation_now) }
+                else if object.start_now.is_some() { ("start", object.start_now) }
+                else if object.load_now.is_some() { ("load", object.load_now) }
+                else { ("task", task_now) };
+            let driver = object.runtime.as_ref().and_then(|runtime| runtime.driver.as_ref());
+            let wait = match driver.and_then(|driver| driver.waiting()) {
+                Some(super::fes_driver::FesDriverWait::Frames { .. }) => "frames".into(),
+                Some(super::fes_driver::FesDriverWait::Frame { .. }) => "frame".into(),
+                Some(super::fes_driver::FesDriverWait::Control { kind, .. }) => super::visual_progress::token(kind),
+                None => "none".into(),
+            };
+            let block = driver.map_or_else(|| "na".into(), |driver| super::visual_progress::token(driver.interpreter.current_block()));
+            super::perf_detail::visual_note("visual_fes", format!(
+                "task={id} task_now={} effective_now={} scope={scope} media_now={} button_now={} paused={} wait={wait} block={block} pc={} pending_effect={} sync_caller={}",
+                super::visual_progress::optional(task_now), super::visual_progress::optional(effective),
+                super::visual_progress::optional(object.media_frame),
+                super::visual_progress::optional(object.button_refresh.as_ref().map(|refresh| refresh.now)),
+                object.paused, driver.map_or(0, |driver| driver.interpreter.position().1),
+                u8::from(object.pending_effect.is_some()), super::visual_progress::optional(slot.sync_caller)));
+            kept += 1;
+        }
+        (self.slots.len(), kept)
+    }
+
+    pub(crate) fn has_synchronous_calls(&self) -> bool {
+        self.slots.values().any(|slot| slot.sync_caller.is_some() || !slot.sync_waiters.is_empty())
+    }
+    pub(super) fn synchronous_callers(&self, id: u32) -> Vec<u32> {
+        self.slots.get(&id).map_or_else(Vec::new, |slot|
+            slot.sync_caller.into_iter().chain(slot.sync_waiters.iter().copied()).collect())
+    }
     pub(super) fn set_hooks(&mut self, hooks: FesTaskHooks) {
         self.hooks = hooks;
     }
@@ -428,6 +683,9 @@ impl FesTaskStore {
                     button_refresh: None,
                     lower_notification: None,
                 }),
+                sync_caller: None,
+                sync_operation: None,
+                sync_waiters: BTreeSet::new(),
                 inputs: VecDeque::new(),
                 context_initialized: false,
                 named_dwords: BTreeMap::new(),
@@ -540,6 +798,23 @@ impl FesTaskStore {
         })
     }
 
+    pub(super) fn story_drive_diagnostic(&self, id: u32) -> Option<String> {
+        let slot = self.slots.get(&id)?;
+        let task = slot.object.as_ref()?;
+        let driver = task.runtime.as_ref()?.driver.as_ref()?;
+        let system = task.system.as_ref().map(|system| {
+            (system.key, String::from_utf8_lossy(&system.block), system.now)
+        });
+        Some(format!(
+            "sync_caller={:?} sync_operation={:?} queued_input={} invocation_now={:?} media_frame={:?} \
+             boundary={:?} boundary_notice={} pending_effect={:?} system={system:?} \
+             button_refresh={} lower_notification={} media_statement={} media_result={}",
+            slot.sync_caller, slot.sync_operation, slot.inputs.len(), task.invocation_now, task.media_frame,
+            task.boundary, task.boundary_notice, task.pending_effect, task.button_refresh.is_some(),
+            task.lower_notification.is_some(), driver.media_statement_pending(), driver.media_statement_result_ready(),
+        ))
+    }
+
     pub(super) fn external_binding(&self, id: u32) -> Option<SharedExternalStorage> {
         self.slots
             .get(&id)?
@@ -550,6 +825,7 @@ impl FesTaskStore {
 
     /// Called only after prepare_fes_task_release completed.
     pub(super) fn release(&mut self, id: u32) {
+        for slot in self.slots.values_mut() { slot.sync_waiters.remove(&id); }
         self.platform.remove_task(id);
         self.slots.remove(&id);
     }
@@ -598,21 +874,46 @@ impl HeadlessPlayer {
 }
 
 impl LoggingHost<'_> {
+    pub(super) fn apply_fes_external_variable(
+        &mut self, owner: u32, driver: &mut FesScriptDriver, effect: &FesDriverEffect,
+        shared: &mut ExpressionState,
+    ) -> anyhow::Result<bool> {
+        let FesDriverEffect::Command(command) = effect else { return Ok(false); };
+        let Some(verb @ (b"getexvar" | b"setexvar")) = command.parameters.first().map(Vec::as_slice)
+        else { return Ok(false); };
+        let Some(name) = command.parameters.get(1).map(|name| nul(name)) else { return Ok(true); };
+        let operand = command.parameters.get(2);
+        if verb == b"getexvar" && operand.is_none() { return Ok(true); }
+        let value = operand.map(|source| driver.evaluate_parameter(source, command.context.current, shared))
+            .transpose()?.unwrap_or_default();
+        let slot = self.data_services.tasks.fes.slots.get_mut(&owner)
+            .ok_or_else(|| native_state_error("FES external variable has no owner"))?;
+        if verb == b"setexvar" {
+            slot.named_dwords.insert(name.to_vec(), value as u32);
+        } else if let Some(destination) = shared.shared.get_mut(value as usize) {
+            *destination = slot.named_dwords.get(name).copied().unwrap_or(0) as i32;
+        }
+        Ok(true)
+    }
+
     pub(super) fn fes_control_native(
         &mut self, index: u32, args: &[u8], vm: &Vm,
     ) -> Result<NativeReturn> {
         let target = read_u32(args, 0)?;
-        cs2_runtime::native_task_profile::exact_task_native_profile(
-            self.data_services.native_profile.map_or("", |profile| profile.pe_sha256))
-            .and_then(|profile| profile.fes_control)
-            .ok_or_else(|| native_state_error("FES control wrapper needs its fixed PE descriptor"))?;
+        let command = match index {
+            450 => 0,
+            666 => 1,
+            _ => return Err(cs2_script::ScriptError::UnimplementedNativeCall { index }),
+        };
+        self.data_services.ordinary_native_table.as_ref()
+            .and_then(|table| table.fes_control_wrappers()[command])
+            .or_else(|| self.data_services.startup_companion_natives.as_ref()
+                .and_then(|companion| companion.fes_control_wrappers[command]))
+            .ok_or_else(|| native_state_error("unrecognized FES control wrapper"))?;
         if index == 450 {
             let name = expand_kcs_format(vm, &vm.read_string(read_u32(args, 4)?)?, 0)?;
             return self.select_fes_entry(target, nul(&name))
                 .map(|found| NativeReturn::Value(u32::from(found)));
-        }
-        if index != 666 {
-            return Err(cs2_script::ScriptError::UnimplementedNativeCall { index });
         }
         if self.fes_target(target)?
             && self.data_services.tasks.fes.context_initialized(target)
@@ -660,7 +961,7 @@ impl LoggingHost<'_> {
             slot.button_media_request = ButtonMediaRequest::Requested;
             return Ok(false);
         }
-        let done = self.with_fes_task(owner, |host, object| object.refresh_button_media(host, budget))?;
+        let done = self.with_synchronous_fes_task(owner, self.current_task_id, 0x10000, |host, object| object.refresh_button_media(host, budget))?;
         if done {
             self.data_services.tasks.fes.slots.get_mut(&owner).unwrap().button_media_request =
                 ButtonMediaRequest::Idle;
@@ -729,7 +1030,7 @@ impl LoggingHost<'_> {
             });
             return Ok(false);
         }
-        let done = self.with_fes_task(owner, |host, object|
+        let done = self.with_synchronous_fes_task(owner, self.current_task_id, 0x10001, |host, object|
             object.notify_lower_input(host, notification.command, event, budget))?;
         if done {
             self.data_services.tasks.fes.slots.get_mut(&owner).unwrap()
@@ -1056,10 +1357,10 @@ impl LoggingHost<'_> {
                     return Err(native_state_error("FES 338 filename exceeds 259 bytes"));
                 }
                 let resolved = String::from_utf8(cp932_to_utf8(name)).expect("CP932 emits UTF-8");
-                self.with_fes_task(id, |host, object|
+                self.with_synchronous_fes_task(id, self.current_task_id, 338, |host, object|
                     object.load(host, name, &[resolved], budget))?
             }
-            339 => self.with_fes_task(id, |host, object| object.start(host, budget))?,
+            339 => self.with_synchronous_fes_task(id, self.current_task_id, 339, |host, object| object.start(host, budget))?,
             343 => {
                 let name = nul(buffers.data1.as_deref()
                     .ok_or_else(|| native_state_error("FES 343 requires a block name buffer"))?);
@@ -1081,7 +1382,7 @@ impl LoggingHost<'_> {
                 let bank = object.as_ref().map_or(0, |object| object.bank as u32);
                 self.call_fes_named_block(id, command.sender as u32, bank, name, object, budget)?
             }
-            348 => self.with_fes_task(id, |host, object|
+            348 => self.with_synchronous_fes_task(id, self.current_task_id, 348, |host, object|
                 object.set_paused(host, command.data[1], budget))?,
             342 | 346 | 347 | 349 | 350 | 357 | 358 => {
                 let request = match command.code {
@@ -1190,7 +1491,7 @@ impl LoggingHost<'_> {
             send.requested = Some(call);
             return Ok(false);
         }
-        self.with_fes_task(id, |host, task|
+        self.with_synchronous_fes_task(id, caller, 343, |host, task|
             task.system_command_with_context(host, 343, bank, name, object, budget))
     }
 
@@ -1219,7 +1520,7 @@ impl LoggingHost<'_> {
                     return Ok(NativeReturn::Continue);
                 }
                 self.bind_fes_shared_values(target, self.current_task_id)?;
-                self.with_fes_task(target, |host, object| {
+                self.with_synchronous_fes_task(target, self.current_task_id, 338, |host, object| {
                     object.initialize(host)?;
                     object.load(host, name, &names, SYNC_BUDGET)
                 })?
@@ -1228,7 +1529,7 @@ impl LoggingHost<'_> {
                 if !self.fes_target(target)? {
                     return Ok(NativeReturn::Continue);
                 }
-                self.with_fes_task(target, |host, object| object.start(host, SYNC_BUDGET))?
+                self.with_synchronous_fes_task(target, self.current_task_id, 339, |host, object| object.start(host, SYNC_BUDGET))?
             }
             449 => {
                 let list = read_u32(args, 4)?;
@@ -1278,7 +1579,7 @@ impl LoggingHost<'_> {
         if !self.fes_target(id)? {
             return Ok(true);
         }
-        self.with_fes_task(id, |host, object| {
+        self.with_synchronous_fes_task(id, self.current_task_id, 19, |host, object| {
             object.system_command(host, 19, 0, b"MES_CHANGECONFIG", budget)
         })
     }
@@ -1289,7 +1590,7 @@ impl LoggingHost<'_> {
         if !self.fes_target(id)? {
             return Ok(NativeReturn::Continue);
         }
-        let done = self.with_fes_task(id, |host, object| {
+        let done = self.with_synchronous_fes_task(id, self.current_task_id, 348, |host, object| {
             object.set_paused(host, value, SYNC_BUDGET)
         })?;
         Ok(if done {
@@ -1382,6 +1683,29 @@ impl LoggingHost<'_> {
             self.release_task_values(previous);
         }
         Ok(())
+    }
+
+    fn with_synchronous_fes_task(
+        &mut self, id: u32, caller: u32, operation: u32,
+        call: impl FnOnce(&mut Self, &mut FesTask) -> Result<bool>,
+    ) -> Result<bool> {
+        let slot = self.data_services.tasks.fes.slots.get_mut(&id)
+            .ok_or_else(|| native_state_error("synchronous FES owner is absent"))?;
+        if slot.sync_caller.is_some_and(|owner| owner != caller || slot.sync_operation != Some(operation)) {
+            slot.sync_waiters.insert(caller);
+            return Ok(false);
+        }
+        slot.sync_waiters.remove(&caller);
+        slot.sync_caller = Some(caller);
+        slot.sync_operation = Some(operation);
+        let result = self.with_fes_task(id, call);
+        if !matches!(result, Ok(false)) {
+            if let Some(slot) = self.data_services.tasks.fes.slots.get_mut(&id) {
+                slot.sync_caller = None;
+                slot.sync_operation = None;
+            }
+        }
+        result
     }
 
     fn with_fes_task<T>(
@@ -1487,6 +1811,19 @@ impl LoggingHost<'_> {
 }
 
 impl FesTask {
+    /// Nested input/media work belongs to the invocation that is already
+    /// updating these same banks, even when asynchronous I/O advances the
+    /// physical task clock before the nested scope is entered.
+    fn retained_media_now(&self, host: &LoggingHost<'_>) -> u32 {
+        self.lower_notification.as_ref().map(|notification| notification.now)
+            .or_else(|| self.system.as_ref().map(|system| system.now))
+            .or(self.invocation_now)
+            .or(self.start_now)
+            .or(self.load_now)
+            .unwrap_or_else(|| host.data_services.tasks.task_clock(self.id)
+                .map_or(0, |clock| clock.elapsed()))
+    }
+
     /// The sender waits for this exact input handler, while an already
     /// suspended scene/system handler keeps its own queues and pending host
     /// effect. Both operate on the same interpreter, locals and named bank.
@@ -1513,9 +1850,7 @@ impl FesTask {
         } else {
             self.lower_notification = Some(LowerNotification {
                 request: LowerNotificationRequest { command, input: input.clone(), complete: false },
-                now: self.system.as_ref().map(|system| system.now)
-                    .unwrap_or_else(|| host.data_services.tasks.task_clock(self.id)
-                        .map_or(0, |clock| clock.elapsed())),
+                now: self.retained_media_now(host),
                 entered: false, notifications: None, pending_effect: None,
             });
         }
@@ -1595,9 +1930,7 @@ impl FesTask {
             {
                 return Ok(false);
             }
-            let now = self.system.as_ref().map(|system| system.now)
-                .unwrap_or_else(|| host.data_services.tasks.task_clock(self.id)
-                .map_or(0, |clock| clock.elapsed()));
+            let now = self.retained_media_now(host);
             self.button_refresh = Some(ButtonMediaRefresh {
                 now, motion_advanced: false, media_advanced: false,
                 pending_effect: None, notifications: None,
@@ -1785,20 +2118,21 @@ impl FesTask {
         let system = self.system.as_ref().unwrap();
         let now = system.now;
         let context_free = system.object.is_none() && system.input.is_none();
-        let daydream_mes_push = key == 343 && value == 0 && context_free && block == b"MES_PUSH"
-            && host.css_task_sha() == Some(super::story_trace::DAYDREAM_PE)
-            && self.verified_bounded_message_driver(host, &mut driver, block);
-        if daydream_mes_push {
-            guard_daydream_mes_push(&mut driver.interpreter.program);
-        }
-        // A nested SETBUTTON return belongs to the notification that called it.
-        let bounded_block = (daydream_mes_push
+        let message_push = key == 343 && value == 0 && context_free && block == b"MES_PUSH"
+            && guard_message_push(&mut driver.interpreter.program);
+        let returns = if self.hatsumira_message_returns(host, &mut driver, key, value, block, context_free) {
+            Some(FesSystemReturns::NestedCalls(block))
+        } else if message_push
             || (message_button_notification(key, value, block, context_free)
             && (self.verified_bounded_message_driver(host, &mut driver, block)
                 || self.verified_newton_message_driver(host, &mut driver)))
             || (neko_message_notification(key, value, block, context_free)
-                && self.verified_neko_message_driver(host, &mut driver)))
-            .then_some(block);
+                && self.verified_neko_message_driver(host, &mut driver))
+        {
+            Some(FesSystemReturns::ButtonBlocks(block))
+        } else {
+            None
+        };
         let result = (|| {
             self.apply_data_commands(host, &mut driver);
             if !self.system.as_ref().unwrap().entered {
@@ -1856,6 +2190,9 @@ impl FesTask {
                         }
                         self.system.as_mut().unwrap().media_done = true;
                     }
+                    if key == 343 {
+                        self.finish_named_block_redraw(host, &mut driver)?;
+                    }
                     if key == 19 {
                         self.finish_configuration(host)?;
                     }
@@ -1866,9 +2203,7 @@ impl FesTask {
                     Some(effect) => effect,
                     None => with_expression(host, |_, shared| {
                         let _detail = super::perf_detail::SlowTask::new(self.id, || 34, "fes_interpreter");
-                        driver.advance_system_notification(
-                            now as u64, shared, budget - iteration, bounded_block,
-                        )
+                        driver.advance_system_notification(now as u64, shared, budget - iteration, returns)
                     })
                     .map_err(|error| host.fes_task_error(self.id, error))?,
                 };
@@ -1982,7 +2317,8 @@ impl FesTask {
         Ok(())
     }
 
-    fn new_runtime(&self, document: FesDocument) -> Result<FesRuntime> {
+    fn new_runtime(&self, mut document: FesDocument) -> Result<FesRuntime> {
+        recover_position_anchors(&mut document);
         let mut driver = FesScriptDriver::new(&document)
             .map_err(|error| native_state_error_owned(format!("FES program initialization failed: {error:#}")))?;
         driver.set_task_id(self.id);
@@ -2151,34 +2487,7 @@ impl FesTask {
         candidate: &cs2_runtime::ResourceCandidate,
         bytes: &[u8],
     ) -> Result<FesRuntime> {
-        let mut document = parse_document(bytes)?;
-        if candidate.name.eq_ignore_ascii_case("saveload.fes")
-            && bytes.len() == 3583
-            && super::particle_plugin_digest::sha256(bytes)
-                == "4554ea15abb1c4d41525f5a017359d95b502ab88db0909c1d20313ee1bee36a8"
-        {
-            // The original no-data block closes its save/load condition
-            // twice. Keep the else branch attached so Load disables empty slots.
-            for section in document.sections.iter_mut().filter(|section| section.header == b"SETDATA_NODATA") {
-                section.lines.retain(|line| line.offset != 0x270d || line.bytes != b"endif");
-            }
-        }
-        if candidate.name.eq_ignore_ascii_case("title.fes")
-            && bytes.len() == 3041
-            && super::particle_plugin_digest::sha256(bytes)
-                == "d905d8308cbb70adfa06f9de47a7c13fc2bfe6bd0018e76a0f6e08ea2620099b"
-            && is_rebellions_fes_game(host.resources)
-        {
-            // The two-button layout contains an extra '1' after the y anchor.
-            for section in document.sections.iter_mut().filter(|section| section.header == b"SETBTN00") {
-                if let Some(line) = section.lines.iter_mut()
-                    .find(|line| line.offset == 0x1e4a && line.bytes == b"btn_1i[0] pos @+90 @1")
-                {
-                    line.bytes.pop();
-                }
-            }
-        }
-        let mut runtime = self.new_runtime(document)?;
+        let mut runtime = self.new_runtime(parse_document(bytes)?)?;
         let driver = runtime.driver.as_mut().unwrap();
         driver.set_island_gbk_fes_source(is_island_gbk_fes_source(host.resources, candidate));
         driver.set_rebellions_message_fes_source(is_rebellions_message_fes_source(host.resources, bytes));
@@ -2188,6 +2497,19 @@ impl FesTask {
         driver.newton_message_fes_source = Some(is_newton_message_fes_source(host, candidate, bytes));
         driver.sudden_message_fes_source = Some(super::fes_task_platform::is_sudden_message_fes(bytes));
         Ok(runtime)
+    }
+
+    fn hatsumira_message_returns(
+        &self, host: &LoggingHost<'_>, driver: &mut FesScriptDriver,
+        key: u32, bank: u32, block: &[u8], context_free: bool,
+    ) -> bool {
+        // MES_SHOW initializes the buttons and MES_DRAW calls STRDRAW.
+        // Both must unwind their helpers before returning to WAIT_USER.
+        host.css_task_sha() == Some(super::story_trace::story_trace_12::PE)
+            && context_free && bank == 0
+            && ((key == 343 && block.starts_with(b"MES_"))
+                || (key == 19 && block == b"MES_CHANGECONFIG"))
+            && self.verified_bounded_message_driver(host, driver, block)
     }
 
     fn verified_bounded_message_driver(
@@ -2212,11 +2534,7 @@ impl FesTask {
                 if program == driver.interpreter.program {
                     return true;
                 }
-                if host.css_task_sha() == Some(super::story_trace::DAYDREAM_PE) {
-                    guard_daydream_mes_push(&mut program);
-                    return program == driver.interpreter.program;
-                }
-                false
+                guard_message_push(&mut program) && program == driver.interpreter.program
             });
         driver.bounded_message_fes_source = Some(verified);
         verified
@@ -2508,7 +2826,7 @@ impl FesTask {
                 }
                 Ok(EffectResult::Boundary) => {
                     if !finishing_boundary && matches!(effect, FesDriverEffect::Waiting { .. }) {
-                        driver.finish_left_input_frame();
+                        driver.finish_click_input_frame();
                     }
                     self.refresh_child_status(host, driver);
                     let finish = (|| {
@@ -2659,6 +2977,7 @@ impl FesTask {
                     Ok(EffectResult::Pending)
                 } else {
                     let (message, parent, receipt) = (*message, *parent, call.clone());
+                    self.finish_named_block_redraw(host, driver)?;
                     self.deliver_fes_send(host, driver, effect, message, parent, Some(receipt))
                 }
             }
@@ -2671,6 +2990,28 @@ impl FesTask {
                 .map_err(|error| host.fes_task_error(self.id, error))?;
         }
         result
+    }
+
+    fn finish_named_block_redraw(
+        &self,
+        host: &mut LoggingHost<'_>,
+        driver: &mut FesScriptDriver,
+    ) -> Result<()> {
+        if !driver.force_redraw_pending || self.paused != 0 {
+            return Ok(());
+        }
+        // The named block has already updated its layers. Republish a visible
+        // list without changing the submission switch owned by list commands
+        // and transitions. A hidden list keeps its updated offscreen pixels.
+        if let Some(binding) = &self.list
+            && host.data_services.tasks.fes.platform.lists.get(&binding.task)
+                .is_some_and(|list| list.enabled && list.submit)
+        {
+            super::fes_task_platform::compose_list(host, binding.task, true)
+                .map_err(|error| host.fes_task_error(self.id, error))?;
+        }
+        driver.force_redraw_pending = false;
+        Ok(())
     }
 
     fn deliver_fes_send(
@@ -2732,14 +3073,22 @@ impl FesTask {
         now: u32,
         budget: usize,
     ) -> Result<bool> {
-        let bounded_block = (neko_message_notification(343, call.bank, &call.name, call.object.is_none())
-            && self.verified_neko_message_driver(host, driver)).then_some(call.name.as_slice());
+        let context_free = call.object.is_none();
+        let returns = if self.hatsumira_message_returns(host, driver, 343, call.bank, &call.name, context_free) {
+            Some(FesSystemReturns::NestedCalls(&call.name))
+        } else {
+            ((call.bank == 0 && context_free && call.name == b"MES_PUSH"
+                && guard_message_push(&mut driver.interpreter.program))
+                || (neko_message_notification(343, call.bank, &call.name, context_free)
+                    && self.verified_neko_message_driver(host, driver)))
+                .then_some(FesSystemReturns::ButtonBlocks(&call.name))
+        };
         for iteration in 0..budget {
             let mut effect = match work.effect.take() {
                 Some(effect) => effect,
                 None if !driver.has_media_notification_work() => return Ok(true),
                 None => with_expression(host, |_, shared|
-                    driver.advance_system_notification(now as u64, shared, 1, bounded_block))
+                    driver.advance_system_notification(now as u64, shared, 1, returns))
                     .map_err(|error| host.fes_task_error(self.id, error))?,
             };
             sync_locals(host, self.id, driver);
@@ -2773,7 +3122,12 @@ impl FesTask {
             FesDriverEffect::MediaStatementReturned => Ok(EffectResult::Continue),
             FesDriverEffect::SharedStringWrite { destination, source } => {
                 let bytes = host.string_values.get(destination).map_or(&[][..], Vec::as_slice);
-                host.data_services.cst_text_origins.note_shared_string_write(*destination, *source, bytes);
+                let origins = &mut host.data_services.cst_text_origins;
+                if source.is_none() && driver.is_island_gbk_fes_source() {
+                    origins.set_shared_encoding(*destination, bytes, crate::ScriptTextEncoding::Gbk);
+                } else {
+                    origins.note_shared_string_write(*destination, *source, bytes);
+                }
                 Ok(EffectResult::Continue)
             }
             FesDriverEffect::ExecKcs { name, external } => {
@@ -2971,7 +3325,7 @@ impl FesTask {
                         pending.phase = ChildPhase::Complete;
                     } else {
                         let names = host.fes_resource_names(&pending.name)?;
-                        if !host.with_fes_task(id, |host, object| {
+                        if !host.with_synchronous_fes_task(id, host.current_task_id, 338, |host, object| {
                             object.load(host, &pending.name, &names, budget)
                         })? {
                             return Ok(false);
@@ -2980,7 +3334,7 @@ impl FesTask {
                     }
                 }
                 ChildPhase::Start => {
-                    if !host.with_fes_task(id, |host, object| object.start(host, budget))? {
+                    if !host.with_synchronous_fes_task(id, host.current_task_id, 339, |host, object| object.start(host, budget))? {
                         return Ok(false);
                     }
                     pending.phase = ChildPhase::Complete;
@@ -3112,16 +3466,100 @@ fn message_button_notification(key: u32, bank: u32, block: &[u8], context_free: 
     key == 343 && bank == 0 && context_free && matches!(block, b"MES_SHOW" | b"MES_SETSTATE")
 }
 
-fn guard_daydream_mes_push(program: &mut FesProgram) {
-    let Some(line) = program.blocks.iter_mut()
-        .find(|block| block.name == b"MES_PUSH")
-        .and_then(|block| block.lines.first_mut())
-    else { return; };
-    if line.offset == 0x2dcd && line.bytes == br"\(250+\0) = \1" {
-        // SETBUTTON refreshes banks 0 through 13 after this assignment.
-        // An invalid bank can still request the refresh without changing a slot.
-        line.bytes = br"if (\0>=0&&\0<=13) \(250+\0) = \1".to_vec();
+fn position_statement(line: &FesLine) -> Option<(&[u8], &[u8], &[u8])> {
+    let mut words = line.bytes.split(u8::is_ascii_whitespace).filter(|word| !word.is_empty());
+    let target = words.next()?;
+    if words.next()? != b"pos" { return None; }
+    let x = words.next()?;
+    let y = words.next()?;
+    words.next().is_none().then_some((target, x, y))
+}
+
+fn recover_position_anchors(document: &mut FesDocument) {
+    for section in &mut document.sections {
+        let corrections: Vec<_> = section.lines.windows(3).enumerate().filter_map(|(index, group)| {
+            let (first, x, b"@") = position_statement(&group[0])? else { return None; };
+            let (middle, middle_x, b"@1") = position_statement(&group[1])? else { return None; };
+            let (last, last_x, b"@") = position_statement(&group[2])? else { return None; };
+            if middle_x != x || last_x != x || first == middle || middle == last || first == last
+                || !matches!(x, [b'@', b'+' | b'-', digits @ ..]
+                    if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit))
+            {
+                return None;
+            }
+            // Another layout of the same three objects establishes the intended Y.
+            section.lines.windows(3).any(|alternate| {
+                let Some((target, alternate_x, y)) = position_statement(&alternate[0]) else {
+                    return false;
+                };
+                target == first && alternate_x != x && y == b"@"
+                    && position_statement(&alternate[1]) == Some((middle, alternate_x, b"@"))
+                    && position_statement(&alternate[2]) == Some((last, alternate_x, b"@"))
+            }).then_some(index + 1)
+        }).collect();
+        for index in corrections {
+            let bytes = &mut section.lines[index].bytes;
+            if let Some(end) = bytes.iter().rposition(|byte| !byte.is_ascii_whitespace()) {
+                bytes.remove(end);
+            }
+        }
     }
+}
+
+#[test]
+fn position_anchor_recovery_requires_a_matching_alternate_layout() -> anyhow::Result<()> {
+    let mut document = parse_document(
+        b"#LAYOUT\nbutton[0] pos @+180 @\nicon[0] pos @+180 @\nhelp[0] pos @+180 @\n\
+        button[0] pos @+90 @\nicon[0] pos @+90 @1\nhelp[0] pos @+90 @\n\
+        other pos @+90 @1\n",
+    )?;
+    recover_position_anchors(&mut document);
+    let lines = &document.sections[0].lines;
+    assert_eq!(lines[4].bytes, b"icon[0] pos @+90 @");
+    assert_eq!(lines[6].bytes, b"other pos @+90 @1");
+    Ok(())
+}
+
+fn guard_message_push(program: &mut FesProgram) -> bool {
+    let Some(set_button) = program.blocks.iter().find(|block| block.name == b"SETBUTTON") else {
+        return false;
+    };
+    // Mode and help updates can sit between the numbered refresh calls.
+    let mut banks = 0;
+    for (index, line) in set_button.lines.iter().enumerate() {
+        if line.bytes != b"call _SETBUTTON" {
+            continue;
+        }
+        if banks == 262 || index == 0
+            || set_button.lines[index - 1].bytes != format!(r"\0 = {banks}").as_bytes()
+        {
+            return false;
+        }
+        banks += 1;
+    }
+    if banks == 0
+        || !program.blocks.iter().any(|block| {
+            block.name == b"_SETBUTTON" && block.lines.iter().any(|line| matches!(line.bytes.as_slice(),
+                br"if (\(250+\0))" | br"if (((\(250+\0)==0)&&($538<0))||(\0==1))"))
+        })
+    {
+        return false;
+    }
+    let Some(push) = program.blocks.iter_mut().find(|block| block.name == b"MES_PUSH") else {
+        return false;
+    };
+    let [write, call] = push.lines.as_mut_slice() else { return false; };
+    if call.bytes != b"call SETBUTTON" {
+        return false;
+    }
+    // A bank outside the refresh table still calls the helpers.
+    let last_bank = banks - 1;
+    let guarded = format!(r"if (\0>=0&&\0<={last_bank}) \(250+\0) = \1").into_bytes();
+    if write.bytes == br"\(250+\0) = \1" {
+        write.bytes = guarded;
+        return true;
+    }
+    write.bytes == guarded
 }
 
 fn bounded_message_fes_identity(host: &LoggingHost<'_>) -> Option<(u64, &'static str)> {
@@ -3132,6 +3570,8 @@ fn bounded_message_fes_identity(host: &LoggingHost<'_>) -> Option<(u64, &'static
         DAYDREAM_MESSAGE_FES
     } else if host.css_task_sha() == Some(labyrinth::PE) {
         (labyrinth::MESWND.0 as u64, labyrinth::MESWND.1)
+    } else if host.css_task_sha() == Some(super::story_trace::story_trace_12::PE) {
+        (6047, super::story_trace::story_trace_12::MESWND)
     } else {
         return None;
     };
@@ -3192,26 +3632,102 @@ fn neko_message_notification_rejects_other_shapes() {
 }
 
 #[test]
-fn daydream_mes_push_keeps_refreshing_with_an_invalid_bank() -> anyhow::Result<()> {
+fn message_push_keeps_refreshing_with_an_invalid_bank() -> anyhow::Result<()> {
     use cs2_script::{FesInterpreter, FesStep};
 
-    let mut program = FesProgram::from_text(
-        b"#MES_PUSH\n\\(250+\\0) = \\1\ncall SETBUTTON\n#SETBUTTON\n$0 = 1\n",
-    )?;
-    program.blocks[0].lines[0].offset = 0x2dcd;
-    guard_daydream_mes_push(&mut program);
-
-    for (bank, expected) in [(0, 7), (13, 7), (-1, 0), (999, 0)] {
-        let mut interpreter = FesInterpreter::new(program.clone())?;
-        let mut state = ExpressionState::new(1);
-        assert!(interpreter.enter_block(b"MES_PUSH"));
-        interpreter.local_values_mut()[..2].copy_from_slice(&[bank, 7]);
-        assert_eq!(interpreter.run(&mut state, 24)?, FesStep::Event);
-        assert!(matches!(interpreter.pending(), Some(FesEvent::Frame)));
-        assert_eq!(state.shared[0], 1);
-        assert_eq!(interpreter.local_values()[250..264].iter().sum::<i32>(), expected);
+    for banks in [12, 14] {
+        let mut source = "#MES_PUSH\n\\(250+\\0) = \\1\ncall SETBUTTON\n#SETBUTTON\n".to_string();
+        for bank in 0..banks {
+            source.push_str(&format!("\\0 = {bank}\ncall _SETBUTTON\n"));
+        }
+        source.push_str("#_SETBUTTON\nif (\\(250+\\0)) $1 += 1\n$0 += 1\n");
+        let mut program = FesProgram::from_text(source.as_bytes())?;
+        assert!(!guard_message_push(&mut program));
+        source = source.replace("if (\\(250+\\0)) $1 += 1", "if (\\(250+\\0))\n$1 += 1\nendif");
+        let mut program = FesProgram::from_text(source.as_bytes())?;
+        assert!(guard_message_push(&mut program));
+        assert!(guard_message_push(&mut program));
+        for (bank, expected) in [(0, 7), (banks - 1, 7), (banks, 0), (-1, 0), (999, 0)] {
+            let mut interpreter = FesInterpreter::new(program.clone())?;
+            let mut state = ExpressionState::new(2);
+            assert!(interpreter.enter_block(b"MES_PUSH"));
+            interpreter.local_values_mut()[..2].copy_from_slice(&[bank, 7]);
+            assert_eq!(interpreter.run(&mut state, 256)?, FesStep::Event);
+            assert!(matches!(interpreter.pending(), Some(FesEvent::Frame)));
+            assert_eq!(state.shared, [banks, i32::from(expected != 0)]);
+            assert_eq!(interpreter.local_values()[250..265].iter().sum::<i32>(), expected);
+        }
     }
     Ok(())
+}
+
+#[test]
+#[ignore = "requires the installed Rebellions FES archive and an isolated profile"]
+fn message_push_reads_rebellions_button_banks() -> anyhow::Result<()> {
+    use cs2_script::{FesInterpreter, FesStep};
+
+    let game = std::env::var_os("CS2_REBELLIONS_TEST_GAME").expect("installed game root required");
+    let profile = std::env::var_os("CS2_SIDECAR9_PROFILE").expect("isolated profile required");
+    let save_root = std::path::Path::new(&profile).join("rebellions-message-push");
+    let mut player = HeadlessPlayer::open_with_save_root(game, save_root)?;
+    player.with_host(|host| {
+        for (name, offset) in [
+            (b"meswnd01.fes".as_slice(), 0x1d10),
+            (b"novelwnd01.fes", 0x1d26),
+            (b"novelwnd01m.fes", 0x1d26),
+        ] {
+            let candidate = host.fes_resource_names(name)?.iter()
+                .find_map(|name| host.resources.find(name)).expect("installed FES resource");
+            let bytes = host.resources.read_candidate(candidate)?;
+            let mut document = parse_document(&bytes)?;
+            document.sections.retain(|section| matches!(section.header.as_slice(),
+                b"MES_PUSH" | b"SETBUTTON" | b"_SETBUTTON"));
+            let mut program = FesProgram::from_document(&document)?;
+            let push = program.blocks.iter().find(|block| block.name == b"MES_PUSH").unwrap();
+            assert_eq!(push.lines[0].offset, offset);
+            assert_eq!(push.lines[0].bytes, br"\(250+\0) = \1");
+
+            let mut original = FesInterpreter::new(program.clone())?;
+            assert!(original.enter_block(b"MES_PUSH"));
+            original.local_values_mut()[..2].copy_from_slice(&[999, 7]);
+            let error = original.run(&mut ExpressionState::default(), 256).unwrap_err();
+            assert!(error.to_string().contains("domain=local access=write index=1249 capacity=512"));
+
+            assert!(guard_message_push(&mut program));
+            assert!(guard_message_push(&mut program));
+
+            for bank in [0, 12, 13, 999] {
+                let mut interpreter = FesInterpreter::new(program.clone())?;
+                assert!(interpreter.enter_block(b"MES_PUSH"));
+                assert_eq!(interpreter.local_values().len(), 512);
+                interpreter.local_values_mut()[..2].copy_from_slice(&[bank, 7]);
+                let mut state = ExpressionState::default();
+                state.shared[538] = -1;
+                let mut refreshed = Vec::new();
+                let mut finished = false;
+                for _ in 0..96 {
+                    assert_eq!(interpreter.run(&mut state, 256)?, FesStep::Event);
+                    match interpreter.pending().unwrap() {
+                        FesEvent::Command(line) if line.bytes == br"btn[\0] setid 1" => {
+                            refreshed.push(interpreter.local_values()[0]);
+                        }
+                        FesEvent::Command(_) => {}
+                        FesEvent::Frame => {
+                            finished = true;
+                            break;
+                        }
+                        event => panic!("unexpected MES_PUSH interpreter event: {event:?}"),
+                    }
+                    interpreter.resume();
+                }
+                assert!(finished);
+                assert_eq!(refreshed, (0..=12).collect::<Vec<_>>());
+                assert_eq!(interpreter.local_values()[250..264],
+                    std::array::from_fn::<_, 14, _>(|index| if index as i32 == bank && bank <= 12 { 7 } else { 0 }));
+            }
+        }
+        Ok(())
+    })
 }
 
 #[test]
@@ -3226,7 +3742,7 @@ fn message_button_notification_rejects_other_shapes() {
     assert!(!message_button_notification(343, 0, b"MES_ISDRAW", true));
 }
 
-fn parse_document(bytes: &[u8]) -> Result<FesDocument> {
+pub(super) fn parse_document(bytes: &[u8]) -> Result<FesDocument> {
     let _timing = measure_host_phase(HostPhase::ScriptParse);
     if bytes.len() > MAX_FES_BYTES {
         return Err(native_state_error("FES data exceeds 64 MiB"));

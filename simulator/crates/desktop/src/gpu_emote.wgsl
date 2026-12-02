@@ -20,7 +20,7 @@ struct Sample {
     error: vec4<f32>,
 }
 
-fn sample_atlas(base: vec2<i32>, offset: vec2<f32>, uncertainty: vec2<f32>) -> Sample {
+fn sample_atlas(atlas: texture_2d<u32>, base: vec2<i32>, offset: vec2<f32>, uncertainty: vec2<f32>) -> Sample {
     let last = vec2<i32>(textureDimensions(atlas)) - 1;
     let position = offset - 0.5;
     let integral = floor(position);
@@ -102,7 +102,7 @@ fn sprite(@builtin(global_invocation_id) id: vec3<u32>) {
         let offset = start + advance;
         let base = vec2<i32>(bitcast<i32>(command(i + 6u)), bitcast<i32>(command(i + 7u)));
         let uncertainty = (abs(start) + abs(advance) + abs(offset)) * 0.00000013 + 0.0000002;
-        var sample = sample_atlas(base, offset, uncertainty);
+        var sample = sample_atlas(atlas, base, offset, uncertainty);
         if bgra {
             sample = Sample(sample.color.bgra, sample.error.bgra);
         }
@@ -198,6 +198,17 @@ fn surface_expand(@builtin(global_invocation_id) id: vec3u) {
         pixel = fade_old[u32(source.y) * fade.old_size.x + u32(source.x)];
     }
     fade_output[id.y * fade.size.x + id.x] = pixel;
+}
+
+@compute @workgroup_size(8, 8)
+fn surface_tint(@builtin(global_invocation_id) id: vec3u) {
+    if any(id.xy >= fade.size) { return; }
+    let index = id.y * fade.size.x + id.x;
+    let shifts = vec4u(0u, 8u, 16u, 24u);
+    let channels = (vec4u(fade_old[index]) >> shifts) & vec4u(255u);
+    let tint = (vec4u(fade.weight) >> vec4u(16u, 8u, 0u, 24u)) & vec4u(255u);
+    let result = (channels * tint + vec4u(127u)) / vec4u(255u);
+    fade_output[index] = result.r | (result.g << 8u) | (result.b << 16u) | (result.a << 24u);
 }
 
 @compute @workgroup_size(8, 8)

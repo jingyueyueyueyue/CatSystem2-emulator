@@ -8,6 +8,12 @@ use cs2_renderer::{
 };
 use std::collections::BTreeMap;
 
+pub(super) struct ExclusiveMoviePixels {
+    source: std::sync::Weak<crate::movie::MovieFrame>,
+    rectangle: [i32; 4],
+    canvas: Canvas,
+}
+
 #[derive(Clone, Debug)]
 pub struct MoviePlaneProjection {
     pub center: [f32; 2],
@@ -39,11 +45,13 @@ impl MpegMovieHost {
     pub(super) fn draw_exclusive_movie(&mut self, canvas: &mut Canvas) -> Result<bool> {
         let surface = self.frame_surface();
         if !surface.displaying_movie() {
+            self.planes.exclusive_pixels = None;
             return Ok(false);
         }
-        canvas.clear(Color::rgb(0, 0, 0));
         self.planes.presentations.clear();
         let Some(snapshot) = self.exclusive_draw_snapshot()? else {
+            self.planes.exclusive_pixels = None;
+            canvas.clear(Color::BLACK);
             return Ok(true);
         };
         let crate::movie_plane::MovieDrawSnapshot {
@@ -53,24 +61,70 @@ impl MpegMovieHost {
             frame,
             rectangle,
         } = snapshot;
-        let [x, y, width, height] =
-            rectangle.unwrap_or([0, 0, canvas.width() as i32, canvas.height() as i32]);
-        if width > 0 && height > 0 {
+        let rectangle = rectangle.unwrap_or([0, 0, canvas.width() as i32, canvas.height() as i32]);
+        let [x, y, width, height] = rectangle;
+        if width <= 0 || height <= 0 {
+            self.planes.exclusive_pixels = None;
+            canvas.clear(Color::BLACK);
+            return Ok(true);
+        }
+
+        #[cfg(windows)]
+        let timing = crate::perf_detail::enabled().then(std::time::Instant::now);
+        let cached = self.planes.exclusive_pixels.as_ref().filter(|pixels| {
+            pixels.source.as_ptr() == std::sync::Arc::as_ptr(&frame)
+                && pixels.rectangle == rectangle
+                && pixels.canvas.dimensions() == canvas.dimensions()
+        });
+        #[cfg(windows)]
+        let reused = cached.is_some();
+        if let Some(pixels) = cached {
+            *canvas = pixels.canvas.clone();
+        } else {
+            self.planes.exclusive_pixels = None;
+            canvas.clear(Color::BLACK);
             let source = RgbaFrame::from_shared_rgba8(frame.width, frame.height, frame.rgba.clone())?;
             let mut options = ImageDrawOptions::new(Point::new(x, y));
             options.scale_x = width as f32 / frame.width as f32;
             options.scale_y = height as f32 / frame.height as f32;
             options.filter = ScaleFilter::Linear;
+            #[cfg(windows)]
+            let workers = {
+                static WORKERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                *WORKERS.get_or_init(|| {
+                    std::env::var("CS2_MOVIE_SCALE_WORKERS").ok()
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .unwrap_or(4).clamp(1, 4)
+                })
+            };
+            #[cfg(target_os = "android")]
+            let workers = {
+                static WORKERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                *WORKERS.get_or_init(|| {
+                    std::thread::available_parallelism().map_or(1, |count| count.get().min(4))
+                })
+            };
+            #[cfg(not(any(windows, target_os = "android")))]
+            let workers = 1;
             canvas
-                .draw_frame(&source, &options)
+                .draw_frame_with_workers(&source, &options, workers)
                 .context("compose native788 movie rectangle")?;
-            self.record_movie_presentation(MoviePresentation {
-                surface,
-                playback,
-                sequence,
-                time: frame.presentation_time,
+            self.planes.exclusive_pixels = Some(ExclusiveMoviePixels {
+                source: std::sync::Arc::downgrade(&frame),
+                rectangle,
+                canvas: canvas.share_snapshot(),
             });
         }
+        #[cfg(windows)]
+        if let Some(start) = timing {
+            crate::perf_detail::movie_scale(reused, start.elapsed());
+        }
+        self.record_movie_presentation(MoviePresentation {
+            surface,
+            playback,
+            sequence,
+            time: frame.presentation_time,
+        });
         Ok(true)
     }
 
@@ -457,7 +511,7 @@ struct Vertex {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_movie(
+pub(super) fn draw_movie(
     canvas: &mut Canvas,
     frame: &RgbaFrame,
     at: [f32; 3],
@@ -467,6 +521,8 @@ fn draw_movie(
     camera: &PlaneCamera,
     projection: &MoviePlaneProjection,
 ) -> Result<bool> {
+    #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
+    let _renderer = crate::gpu_raster::scene_renderer_scope("movie_plane_triangles");
     let local = [
         [at[0], at[1], at[2]],
         [at[0] + size[0], at[1], at[2]],
@@ -514,21 +570,44 @@ fn draw_movie(
         };
     }
     let color = argb(properties.color.unwrap_or(node.color));
-    let mut drew = false;
+    let mut triangles = Vec::new();
     for indexes in [[0, 1, 2], [2, 1, 3]] {
         let mut polygon = indexes.map(|index| vertices[index]).to_vec();
         polygon = clip_depth(&polygon, 0., true);
         polygon = clip_depth(&polygon, 1., false);
         for index in 1..polygon.len().saturating_sub(1) {
-            drew |= triangle(
-                canvas,
-                frame,
-                [polygon[0], polygon[index], polygon[index + 1]],
-                color,
-                properties.clip,
-                properties.blend,
-            )?;
+            triangles.push([polygon[0], polygon[index], polygon[index + 1]]);
         }
+    }
+    #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
+    {
+        use crate::gpu_raster::{SceneTriangle, SceneVertex};
+        let geometry: Vec<SceneTriangle> = triangles.iter().map(|vertices| vertices.map(|vertex| SceneVertex {
+            point: [vertex.p[0], vertex.p[1]], rhw: vertex.rhw, uv_over_w: vertex.uv_rhw,
+            color: [color.r, color.g, color.b, color.a].map(f64::from),
+        })).collect();
+        // Keep the existing positive reciprocal-W error, even when a GPU
+        // dispatch could otherwise produce a finite (but invalid) projection.
+        for vertices in &triangles {
+            if edge(vertices[0], vertices[1], vertices[2].p[0], vertices[2].p[1]) != 0.
+                && vertices.iter().any(|vertex| !vertex.rhw.is_finite() || vertex.rhw <= 0.) {
+                bail!("visible movie-plane triangle has a non-positive reciprocal W");
+            }
+        }
+        if crate::gpu_raster::draw_scene_triangles(canvas, &geometry, Some(frame),
+            properties.blend, properties.clip, true, false) {
+            let mut drew = false;
+            // A presentation receipt requires a covered pixel. Coverage-only
+            // traversal returns at its first pixel and never reads the canvas.
+            for vertices in triangles {
+                drew |= triangle_impl(canvas, frame, vertices, color, properties.clip, properties.blend, true)?;
+            }
+            return Ok(drew);
+        }
+    }
+    let mut drew = false;
+    for vertices in triangles {
+        drew |= triangle(canvas, frame, vertices, color, properties.clip, properties.blend)?;
     }
     Ok(drew)
 }
@@ -662,10 +741,17 @@ fn edge(a: Vertex, b: Vertex, x: f64, y: f64) -> f64 {
 fn triangle(
     canvas: &mut Canvas,
     frame: &RgbaFrame,
-    mut vertices: [Vertex; 3],
+    vertices: [Vertex; 3],
     color: Color,
     clip: Option<Rect>,
     mode: BlendMode,
+) -> Result<bool> {
+    triangle_impl(canvas, frame, vertices, color, clip, mode, false)
+}
+
+fn triangle_impl(
+    canvas: &mut Canvas, frame: &RgbaFrame, mut vertices: [Vertex; 3], color: Color,
+    clip: Option<Rect>, mode: BlendMode, coverage_only: bool,
 ) -> Result<bool> {
     let mut area = edge(vertices[0], vertices[1], vertices[2].p[0], vertices[2].p[1]);
     if area == 0. {
@@ -721,6 +807,7 @@ fn triangle(
             {
                 continue;
             }
+            if coverage_only { return Ok(true); }
             let weights = weights.map(|weight| weight / area);
             let rhw = (0..3)
                 .map(|index| vertices[index].rhw * weights[index])
@@ -766,4 +853,57 @@ fn sample(frame: &RgbaFrame, uv: [f64; 2]) -> [f64; 4] {
         (pixel(x0, y0, axis) * (1. - wx) + pixel(x1, y0, axis) * wx) * (1. - wy)
             + (pixel(x0, y1, axis) * (1. - wx) + pixel(x1, y1, axis) * wx) * wy
     })
+}
+
+#[cfg(test)]
+#[test]
+fn exclusive_movie_reuses_pixels_and_preserves_presentation() -> Result<()> {
+    use crate::movie::{MovieFrame, MovieFramePresenter};
+    use std::sync::Arc;
+
+    let mut host = MpegMovieHost::new(|_| unreachable!());
+    let surface = host.frame_surface();
+    let frame = Arc::new(MovieFrame {
+        width: 2,
+        height: 2,
+        presentation_time: 0.5,
+        rgba: Arc::from([16, 32, 64, 255, 32, 64, 128, 127, 64, 128, 192, 0, 128, 192, 255, 255]),
+    });
+    host.show_on_window();
+    surface.present(42, frame.clone())?;
+    host.set_display_rectangle([-1, 1, 6, 4])?;
+    let mut canvas = Canvas::new(8, 6)?;
+    assert!(host.draw_exclusive_movie(&mut canvas)?);
+    let first = canvas.share_snapshot();
+    let first_receipt = host.scene_movie_presentations().remove(0);
+    assert_eq!(first.pixel(7, 5)?, Color::BLACK);
+
+    canvas.clear(Color::WHITE);
+    assert!(host.draw_exclusive_movie(&mut canvas)?);
+    assert!(std::ptr::eq(canvas.pixels(), first.pixels()));
+    let repeated = host.scene_movie_presentations().remove(0);
+    assert_eq!((repeated.playback, repeated.sequence, repeated.time),
+        (first_receipt.playback, first_receipt.sequence, first_receipt.time));
+
+    host.set_display_rectangle([2, 0, 6, 4])?;
+    assert!(host.draw_exclusive_movie(&mut canvas)?);
+    assert_ne!(canvas, first);
+    assert_eq!(canvas.pixel(0, 1)?, Color::BLACK);
+
+    let next = Arc::new(MovieFrame {
+        presentation_time: 1.0,
+        rgba: Arc::from([255; 16]),
+        ..(*frame).clone()
+    });
+    surface.present(42, next)?;
+    assert!(host.draw_exclusive_movie(&mut canvas)?);
+    assert_eq!(canvas.pixel(2, 0)?, Color::WHITE);
+    let updated = host.scene_movie_presentations().remove(0);
+    assert!(updated.sequence > first_receipt.sequence);
+    assert_eq!(updated.time, 1.0);
+
+    host.release(42)?;
+    assert!(host.planes.exclusive_pixels.is_none());
+    assert!(!host.draw_exclusive_movie(&mut canvas)?);
+    Ok(())
 }

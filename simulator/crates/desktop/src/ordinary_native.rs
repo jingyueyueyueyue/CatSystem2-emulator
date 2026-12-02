@@ -11,7 +11,6 @@ use super::ordinary_pair_table::GroupPairs;
 
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_LIVE_IMAGE_BYTES: usize = 256 * 1024 * 1024;
-const TSUNABAN_PE_SHA256: &str = "72c9c1e7335a92bc2f1c731275a8da34d638d1730b9d5003fb6a8e85fe5b15c8";
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct OrdinaryNativeServices {
@@ -20,7 +19,7 @@ pub(super) struct OrdinaryNativeServices {
     image_bytes: usize,
     pair_tables: BTreeMap<u32, GroupPairs>,
     preloads: super::resource_preload::ResourcePreloads,
-    sequence_file_uses_image_category: bool,
+    pub(super) sequence_file_category: Option<&'static [u8]>,
     /// The documented baseline default. A configuration host may replace it;
     /// no game/version inference is made from a native number.
     pub(super) sequence_name_mode: u32,
@@ -34,10 +33,6 @@ pub(super) struct PreparedOrdinaryData {
 }
 
 impl OrdinaryNativeServices {
-    pub(super) fn identify(&mut self, pe_sha256: &str) {
-        self.sequence_file_uses_image_category = pe_sha256 == TSUNABAN_PE_SHA256;
-    }
-
     pub(crate) fn graph_unsupported_object_count(&self) -> usize {
         self.preloads.graph_request_count()
     }
@@ -319,11 +314,7 @@ impl OrdinaryNativeServices {
                 }
                 self.sequence(handle)?;
                 let name = resource_name(vm, read_u32(args, 4)?)?;
-                let category: &[u8] = if self.sequence_file_uses_image_category {
-                    b"image"
-                } else {
-                    b"config"
-                };
+                let category = self.sequence_file_category.unwrap_or(b"config");
                 if let Some(bytes) = self.read_resource(resources, category, &name)? {
                     self.sequence(handle)?.load_file(bytes)?;
                 }
@@ -371,10 +362,10 @@ impl OrdinaryNativeServices {
         self.preloads.cached_with_source(name)
     }
 
-    pub(super) fn take_preloaded_model(
-        &mut self, version: &cs2_runtime::emote::EmoteArchiveVersion,
-    ) -> Option<std::sync::Arc<cs2_runtime::emote::CpuMotionModel>> {
-        self.preloads.take_model(version)
+    pub(super) fn subscribe_preloaded_model(
+        &self, version: &cs2_runtime::emote::EmoteArchiveVersion,
+    ) -> Option<super::resource_preload::ModelSubscription> {
+        self.preloads.subscribe_model(version)
     }
 
     #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
@@ -384,7 +375,20 @@ impl OrdinaryNativeServices {
         }
     }
 
+    pub(super) fn drain_prefetch_notes(&mut self) -> Vec<String> { self.preloads.drain_notes() }
+
+    pub(super) fn set_fast_forward(&mut self, active: bool) { self.preloads.set_fast_forward(active); }
+
+    pub(super) fn update_prefetch(&mut self, resources: &ResourceIndex,
+        requests: &[super::resource_preload::AheadRequest], boundaries: &[&'static str]) {
+        self.preloads.update_prefetch(resources, requests, boundaries);
+    }
+
     pub(super) fn predecode_image(&mut self, bytes: &[u8]) { self.preloads.predecode_image(bytes); }
+
+    pub(super) fn image_predecode_snapshot(&self) -> Vec<(std::sync::Arc<[u8]>, cs2_renderer::RgbaFrame)> {
+        self.preloads.image_predecode_snapshot()
+    }
 
     pub(super) fn take_predecoded_image(&mut self, bytes: &[u8], id: u32) -> Option<cs2_renderer::RgbaFrame> {
         self.preloads.take_predecoded_image(bytes, id)

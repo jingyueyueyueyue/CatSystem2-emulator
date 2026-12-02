@@ -22,9 +22,7 @@ pub mod emote;
 pub mod effekseer;
 pub mod emocon;
 pub mod configuration;
-pub mod native_factory;
-pub mod native_task_profile;
-pub mod native_task_clock_profile;
+mod native_task_clock_profile;
 pub mod input_coordinates;
 pub mod calendar;
 mod native;
@@ -32,13 +30,14 @@ mod native_image_data;
 mod native_memory;
 mod native_sequence;
 mod pe_resources;
+pub mod particle_plugin_pe;
 mod resource;
 pub mod resource_router;
 mod save;
 mod scheduler;
 mod sha256;
 pub mod native_profile;
-pub mod native_context_profile;
+pub mod native_table;
 mod state;
 mod task;
 pub use task::snapshot::OrdinaryTaskSnapshot;
@@ -52,20 +51,22 @@ pub use fes::{
 };
 pub use fingerprint::{BinaryFingerprint, EngineFamily, EngineFingerprint, EngineVariant};
 pub use host::{
-    AudioChannel, AudioHost, AudioRequest, AudioState, InputEvent, InputHost, InputKey, InputState,
+    AudioChannel, AudioControl, AudioHost, AudioRequest, AudioStart, AudioState, InputEvent, InputHost, InputKey, InputState,
     MovieHost, MovieLoadResult, MovieRequest, PlaybackState, SaveHost,
 };
 pub use native::{NativeCallRegistry, NativeHandler};
 pub use native_image_data::native_image_metadata;
 pub use native_memory::{NativeMemoryCopyMode, native_copy_between_vms, native_copy_memory};
-pub use native_sequence::NativeSequence;
+pub use native_sequence::{GalleryEntry, NativeSequence};
 pub use resource::{
     ArchiveIndex, ArchiveLayout, ArchiveResourceEntry, ArchiveStatus, BoundedReader,
     ConfigCandidate, ConfigKind, DirectoryFile, MediaResourceReader, ResourceCache, ResourceCandidate, ResourceIndex,
     ResourceLease, ResourceLeaseId, ResourceLocation, ResourceReader, ScanDiagnostic,
     ScanDiagnosticLevel,
 };
-pub use save::{FileSaveStore, SaveKind, SaveRepository, write_private_file};
+pub use save::{
+    FileSaveStore, SaveKind, SaveRepository, write_private_file, write_private_file_with_modified_time,
+};
 pub use scheduler::{
     ObjectHandle, ObjectHandleTable, RuntimeTask, TaskId, TaskScheduler, TaskStatus,
 };
@@ -214,6 +215,36 @@ mod tests {
     }
 
     #[test]
+    fn reports_unavailable_list_members_and_keeps_available_resources() {
+        let temp = TempDirectory::new();
+        fs::write(temp.path.join("startup.xml"), br#"<?xml version="1.0" encoding="UTF-8"?>
+            <document><INT>
+            <int00><name>image</name><int>image.lst</int><ext>hg3</ext><dir>images</dir></int00>
+            </INT></document>"#).unwrap();
+        fs::write(temp.path.join("image.lst"),
+            b"images/part0.int\r\nimages/part1.int\r\nimages/part2.int\r\nimages/part3.int").unwrap();
+        fs::create_dir(temp.path.join("images")).unwrap();
+        fs::write(temp.path.join("images/loose.hg3"), b"loose").unwrap();
+        write_kif(&temp.path.join("part0.int"), b"one.hg3", b"first");
+        fs::write(temp.path.join("part2.int"), b"KIF\0").unwrap();
+        write_kif(&temp.path.join("part3.int"), b"two.hg3", b"last");
+
+        let mut index = ResourceIndex::scan(&temp.path).unwrap();
+        index.initialize_resource_router().unwrap();
+        let warnings: Vec<_> = index.diagnostics().iter()
+            .filter(|diagnostic| diagnostic.path == Path::new("image.lst"))
+            .map(|diagnostic| (diagnostic.level.clone(), diagnostic.message.as_str()))
+            .collect();
+        assert_eq!(warnings, [
+            (ScanDiagnosticLevel::Warning, "archive list: member \"part1.int\" is missing or unreadable"),
+            (ScanDiagnosticLevel::Warning, "archive list: member \"part2.int\" is missing or unreadable"),
+        ]);
+        assert_eq!(index.read_category(b"image", "one").unwrap(), b"first");
+        assert_eq!(index.read_category(b"image", "loose").unwrap(), b"loose");
+        assert_eq!(index.read_category(b"image", "two").unwrap(), b"last");
+    }
+
+    #[test]
     fn scans_directory_and_reads_kif_entries() {
         let temp = TempDirectory::new();
         let startup = br#"<?xml version="1.0" encoding="UTF-8"?><document><title>directory</title></document>"#;
@@ -283,6 +314,23 @@ mod tests {
             .insert("route".to_string(), RuntimeValue::I32(2));
         assert_serializable::<RuntimeState>();
         assert_deserializable::<RuntimeState>();
+    }
+
+    #[test]
+    fn game_executable_takes_precedence_over_configuration_tool() {
+        let temp = TempDirectory::new();
+        fs::write(temp.path.join("cs2conf.exe"), b"MZ config").unwrap();
+        fs::write(temp.path.join("cs2conf.dll"), b"MZ config DLL").unwrap();
+        let root = GameRoot::open(&temp.path).unwrap();
+        let original = root.scan().unwrap().engine;
+
+        fs::write(temp.path.join("UTATEMEGURI.exe"), b"MZ game").unwrap();
+        let current = root.scan().unwrap().engine;
+        assert_eq!(
+            current.primary_executable.unwrap().relative_path,
+            Path::new("UTATEMEGURI.exe")
+        );
+        assert_eq!(current.legacy_save_signature, Some(original.signature));
     }
 
     fn assert_serializable<T: Serialize>() {}

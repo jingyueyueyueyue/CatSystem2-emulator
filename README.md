@@ -20,15 +20,21 @@
 ### Android
 1. 安装 APK 后，在游戏库中选择存放本地游戏的文件夹（需授予文件访问权限）。
 2. 点击游戏封面或卡片即可开始游玩；长按条目可切换「自动 / 日语原文 / 本地汉化」语种模式。
+3. 游玩时按 Android 返回键打开「游戏控制」。选择「沉浸全屏」可隐藏状态栏和导航栏，也可在窗口模式下单独切换「隐藏状态栏」。
 
 ### Windows
 - **直接游玩**：使用构建好的 `cs2-player.exe` 打开游戏目录：
   ```powershell
   cs2-player.exe window "游戏目录路径"
   ```
+  游玩时按 F11 切换无边框全屏。
 - **手动构建**：
   - Windows：`python -B scripts/build/cs2_workspace.py build --integration`
   - Android：`python -B scripts/build/android_workspace.py build --integration`
+- **后台系统功能回归**：复用带 `build.json` 的 perf 集成回放器，交互和存档测试使用独立的回放档案。
+  ```powershell
+  python -B -X utf8 scripts/analysis/run_pc_system_features.py --player <story_replay.exe 的绝对路径> --jobs 2
+  ```
 
 ## 外挂汉化配置（`cs2-localization.json`）
 
@@ -42,6 +48,8 @@
 }
 ```
 
+自动模式优先读取清单内的封包，缺项时继续读取已安装的游戏资源和 `UPDATE` 封包。补丁可用 `font_family` 指定封包内的字族。若安装目录提供 UIF 替字字体及 `uif_config.json`，模拟器也可按其中的字族设置显示游戏自带的汉化。
+
 ## 项目目录
 
 | 目录 | 说明 |
@@ -51,6 +59,9 @@
 | `scripts/build/` | Windows 与 Android 构建脚本 |
 | `scripts/convert/` | 游戏资源与汉化补丁转换脚本 |
 | `scripts/analysis/` | PC 自动化回放测试、Android 性能分析与静态检查脚本 |
+| `archive/` | 按日期归档的临时检查产物、字体来源与构建日志 |
+| `localization/sengokux/` | 《战国恋姬 X》的模拟器汉化封包和加载清单 |
+| `localization/sengokuex1/` | 《战国恋姬 EX 壹 ～奥州的独眼龙篇～》的模拟器汉化封包、加载清单和分享压缩包 |
 
 ## 测试过的游戏
 

@@ -59,7 +59,7 @@ impl ListSurface {
         }
     }
 
-    pub(super) fn from_snapshot(s: &SurfaceSnapshot) -> Result<Self> {
+    pub(super) fn from_snapshot(s: &SurfaceSnapshot, memory: crate::fes_task_platform::ImageListMemory) -> Result<Self> {
         if s.tiles.len() > 1_000_000 || s.history.len() > 1_000_000
             || s.intermediate.len() > 1_000_000 {
             bail!("saved image-list tile/history count exceeds limit");
@@ -79,7 +79,7 @@ impl ListSurface {
         }).collect::<Result<_>>()?;
         let history = s.history.iter().map(|(key, h)| Ok((key.clone(), History {
             bounds: h.bounds.as_ref().map(unrect),
-            frame: crate::image_manager::restore_frame(&h.frame)?,
+            frame: crate::image_manager::restore_list_frame(&h.frame, memory)?,
             options: unoptions(&h.options)?, priority: h.priority, affine: h.options.affine,
         }))).collect::<Result<_>>()?;
         Ok(Self { size: s.size, tiles, history, intermediate: s.intermediate.iter()
@@ -471,7 +471,11 @@ fn compose_inner(
             None => {
                 let old = &host.image_handles[&handle];
                 if same_size {
-                    Canvas::from_rgba8(surface.size[0], surface.size[1], old.pixels().to_vec())?
+                    let source = old.pixels();
+                    let mut pixels = Vec::new();
+                    pixels.try_reserve_exact(source.len()).context("allocate image-list redraw buffer")?;
+                    pixels.extend_from_slice(source);
+                    Canvas::from_rgba8(surface.size[0], surface.size[1], pixels)?
                 } else {
                     let mut canvas = Canvas::new(surface.size[0], surface.size[1])?;
                     canvas.copy_frame(old, &ImageDrawOptions::new(Point::new(0, 0)))?;
@@ -560,22 +564,28 @@ fn compose_inner(
     Ok(())
 }
 
-/// List tiles are emitted in row order. Only skip reading the old image
-/// when the current clips form a complete and contiguous grid.
+/// Consecutive tile rows may overlap vertically. The current clips must
+/// still cover every output pixel before the old image can be discarded.
 fn covers_surface(areas: &[Rect], size: [u32; 2]) -> bool {
-    let (mut x, mut y, mut row_height) = (0, 0, 0);
+    let (mut x, mut covered_y, mut row_top, mut row_height) = (0, 0, 0, 0);
     for area in areas {
-        if x == 0 { row_height = area.height; }
-        if area.x != x as i32 || area.y != y as i32 || area.height != row_height {
+        if x == 0 {
+            if area.y < 0 || area.y as u32 > covered_y {
+                return false;
+            }
+            row_top = area.y;
+            row_height = area.height;
+        }
+        if area.x != x as i32 || area.y != row_top || area.height != row_height {
             return false;
         }
         x += area.width;
         if x == size[0] {
             x = 0;
-            y += row_height;
+            covered_y = covered_y.max(row_top as u32 + row_height);
         }
     }
-    x == 0 && y == size[1]
+    x == 0 && covered_y == size[1]
 }
 
 fn pixel_rows(width: u32, rect: Rect) -> impl Iterator<Item = std::ops::Range<usize>> {
@@ -672,6 +682,169 @@ fn draw_list_layers_fallback(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlapping_tile_rows_cover_the_list_without_gaps() -> Result<()> {
+        let size = [8, 6];
+        let surface = ListSurface::new(size, [4, 2])?;
+        let areas: Vec<_> = surface.tiles.iter().filter_map(|tile| tile.dirty).collect();
+        assert!(covers_surface(&areas, size));
+
+        let clipped: Vec<_> = areas.iter().filter_map(|area| {
+            intersection(*area, Rect::new(0, 0, 7, 6))
+        }).collect();
+        assert!(!covers_surface(&clipped, size));
+
+        let mut gap = areas;
+        gap[0].height = 1;
+        gap[1].height = 1;
+        assert!(!covers_surface(&gap, size));
+        Ok(())
+    }
+
+    #[test]
+    fn list_redraw_preserves_overlap_order_and_pixels_outside_the_clip() -> Result<()> {
+        let root = crate::tests::TempDir::new();
+        let mut player = crate::HeadlessPlayer::open_with_save_root(&root.0, root.0.join("profile"))?;
+        player.with_host(|host| {
+            let id = host.create_task_object(15, host.current_task_id, b"tile overlap", b"")?;
+            host.initialize_fes_image_list(id, 8, 6)?;
+            let list = host.data_services.tasks.fes.platform.lists.get_mut(&id).unwrap();
+            let handle = list.output;
+            let full = Rect::new(0, 0, 8, 6);
+            let seed = || RgbaFrame::from_rgba8(8, 6, [66, 92, 53, 255].repeat(48));
+            let red = RgbaFrame::from_rgba8(8, 6, [177, 35, 15, 182].repeat(48))?;
+            let blue = RgbaFrame::from_rgba8(8, 6, [3, 69, 121, 144].repeat(48))?;
+            let options = ImageDrawOptions::new(Point::new(0, 0));
+            for (priority, frame) in [(1, red), (2, blue)] {
+                list.layers.insert((id, priority.to_string()), Layer {
+                    frame, options: options.clone(), priority, affine: None,
+                });
+            }
+
+            for clip in [None, Some(Rect::new(0, 0, 7, 6))] {
+                host.replace_image_wrapper_pixels(handle, seed()?)?;
+                let mut surface = ListSurface::new([8, 6], [4, 2])?;
+                let areas: Vec<_> = surface.tiles.iter().filter_map(|tile| {
+                    intersection(tile.bounds, clip.unwrap_or(full))
+                }).collect();
+                let mut expected = Canvas::from_rgba8(8, 6, seed()?.pixels().to_vec())?;
+                for area in &areas {
+                    for range in pixel_rows(8, *area) {
+                        expected.pixels_mut()[range].fill(0);
+                    }
+                }
+                let list = &host.data_services.tasks.fes.platform.lists[&id];
+                for (key, layer) in &list.layers {
+                    let mut opaque = None;
+                    for area in &areas {
+                        let mut options = layer.options.clone();
+                        options.clip = Some(*area);
+                        super::super::draw_layer(host, id, &mut expected,
+                            key, &layer.frame, &options, None, &mut opaque)?;
+                    }
+                }
+                compose_inner(host, id, false, clip, &mut surface)?;
+                assert_eq!(host.image_handles[&handle].pixels(), expected.pixels());
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn remastered_image_list_initializes_and_composes_at_native_size() -> Result<()> {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+        let root = std::env::temp_dir().join(format!("cs2-list-large-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        let player = crate::HeadlessPlayer::open_with_save_root(&root, root.join("profile"));
+        std::fs::remove_dir(&root)?;
+        let mut player = player?;
+        player.with_host(|host| {
+            let id = host.create_task_object(15, host.current_task_id, b"imglist", b"")?;
+            let (width, height) = (5888, 4864);
+            let args = [id, width, height].map(u32::to_le_bytes).concat();
+            assert!(matches!(host.list_contract_native(256, &args)?, cs2_script::NativeReturn::Continue));
+            compose(host, id, true, None)?;
+
+            let handle = host.data_services.tasks.fes.platform.lists[&id].output;
+            let frame = &host.image_handles[&handle];
+            assert_eq!(frame.dimensions(), (width, height));
+            assert_eq!(frame.pixels().len(), 114_556_928);
+            assert_eq!(frame.pixel(5887, 4863)?, cs2_renderer::Color::TRANSPARENT);
+            assert!(host.initialize_fes_image_list(id, u32::MAX, height).is_err());
+            assert_eq!(host.data_services.tasks.fes.platform.lists[&id].output, handle);
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_open_samples_memory_for_lists_over_128_mib() -> Result<()> {
+        use crate::fes_task_platform::ImageListMemory;
+
+        let root = crate::tests::TempDir::new();
+        let mut player = crate::HeadlessPlayer::open_with_save_root(&root.0, root.0.join("profile"))?;
+        let bytes = 136 * 1024 * 1024;
+        if ImageListMemory::for_windows_host().limit() >= bytes {
+            player.with_host(|host| {
+                let id = host.create_task_object(15, host.current_task_id, b"windows", b"")?;
+                host.list_contract_native(256, &[id, 8192, 4352].map(u32::to_le_bytes).concat())?;
+                compose(host, id, true, None)?;
+                let handle = host.data_services.tasks.fes.platform.lists[&id].output;
+                assert_eq!(host.image_handles[&handle].pixels().len() as u64, bytes);
+                Ok(())
+            })?;
+        } else {
+            assert!(player.data_services.image_list_memory.limit() < bytes);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn android_memory_budget_allows_large_list_startup_resize_and_clear() -> Result<()> {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+        let root = std::env::temp_dir().join(format!("cs2-list-budget-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        let open = |bytes| crate::HeadlessPlayer::open_with_android_memory(
+            &root, root.join("profile"), cs2_runtime::resource_router::GameLanguage::Automatic, bytes,
+        );
+        let baseline = open(0);
+        let expanded = open(2 * 1024 * 1024 * 1024);
+        std::fs::remove_dir(&root)?;
+        let mut baseline = baseline?;
+        let mut expanded = expanded?;
+        let size = [8192, 4352]; // 136 MiB of RGBA8
+
+        baseline.with_host(|host| {
+            let id = host.create_task_object(15, host.current_task_id, b"baseline", b"")?;
+            let args = [id, size[0], size[1]].map(u32::to_le_bytes).concat();
+            assert!(host.list_contract_native(256, &args).is_err());
+            assert!(!host.data_services.tasks.fes.platform.lists.contains_key(&id));
+            Ok(())
+        })?;
+        expanded.with_host(|host| {
+            let id = host.create_task_object(15, host.current_task_id, b"expanded", b"")?;
+            let args = [id, size[0], size[1]].map(u32::to_le_bytes).concat();
+            host.list_contract_native(256, &args).context("initialize above 128 MiB")?;
+            compose(host, id, true, None).context("compose above 128 MiB")?;
+            let handle = host.data_services.tasks.fes.platform.lists[&id].output;
+            assert_eq!(host.image_handles[&handle].pixels().len(), 136 * 1024 * 1024);
+
+            let args = [id, size[0], size[1] + 128].map(u32::to_le_bytes).concat();
+            host.list_contract_native(663, &args).context("resize above 128 MiB")?;
+            host.list_contract_native(341, &id.to_le_bytes()).context("clear above 128 MiB")?;
+            let handle = host.data_services.tasks.fes.platform.lists[&id].output;
+            assert_eq!(host.image_handles[&handle].pixels().len(), 140 * 1024 * 1024);
+            assert_eq!(host.image_handles[&handle].pixel(8191, 4479)?, cs2_renderer::Color::TRANSPARENT);
+
+            // A failed native call leaves its route in place for the VM.
+            let second = host.create_task_object(15, host.current_task_id, b"second", b"")?;
+            let args = [second, size[0], size[1]].map(u32::to_le_bytes).concat();
+            assert!(host.list_contract_native(256, &args).is_err());
+            assert!(!host.data_services.tasks.fes.platform.lists.contains_key(&second));
+            Ok(())
+        })
+    }
 
     #[test]
     fn empty_list_clear_reuses_only_exclusive_full_storage() -> Result<()> {

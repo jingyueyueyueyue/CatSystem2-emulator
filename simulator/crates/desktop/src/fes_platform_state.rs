@@ -77,7 +77,10 @@ impl FesTaskPlatform {
 
     fn decode_checkpoint(bytes: &[u8]) -> Result<Self> {
         if let Some(bytes) = bytes.strip_prefix(TAG) {
-            if bytes.starts_with(&2u32.to_le_bytes()) {
+            // The graph codec stores the struct field count before its version.
+            let has_image_masks = bytes.get(..4) == Some(&3u32.to_le_bytes())
+                && bytes.get(4..8) == Some(&2u32.to_le_bytes());
+            if has_image_masks {
                 let saved: PlatformWithMasks<Self, BTreeMap<(u32, String), u8>> = decode_component(bytes)?;
                 let mut platform = saved.platform;
                 platform.image_masks = saved.image_masks;
@@ -206,7 +209,7 @@ impl FesTaskPlatform {
         Ok(())
     }
 
-    /// A narrow borrowed view of DRAW's existing 44-byte transition record.
+    /// A narrow borrowed view of DRAW or WIPE's retained transition record.
     /// C supplies these fields from the prepared DRAW store; no second DRAW
     /// state or transition pixels are serialized by the platform component.
     pub(crate) fn validate_draw_projection_link(
@@ -223,7 +226,7 @@ impl FesTaskPlatform {
         }
         if let Some(bytes) = parameters {
             let target = target.context("FES DRAW source record has no shared image list")?;
-            if bytes.len() != 44 || u32::from_le_bytes(bytes[16..20].try_into()?) != target.output {
+            if !matches!(bytes.len(), 44 | 56) || u32::from_le_bytes(bytes[16..20].try_into()?) != target.output {
                 bail!("FES DRAW new-image source differs from the canonical list output wrapper");
             }
         }

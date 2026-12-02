@@ -11,7 +11,7 @@ use cs2_runtime::message_object::{
     MessageCopy, MessageDefaults, MessageEncoding, MessageObject,
     MessagePlaneDisplay,
 };
-use cs2_script::{Expression, ExpressionState, FesEvent, FesObjectDefinition, FesObjectInitialization};
+use cs2_script::{Expression, ExpressionState, FesEvent, FesObjectDefinition, FesObjectInitialization, FesProgram};
 
 use super::cst_context_native::{CstBodySource, CstSourceProbe, CstTextOrigins, body_control_only, join_body_sources};
 use super::fes_driver::{
@@ -19,7 +19,7 @@ use super::fes_driver::{
 };
 use super::fes_tasks::FesTaskView;
 use super::perf_detail::{SlowTask, TextHostTimer, TextProjection, TextStage, TextTimer, TextWork};
-use super::story_trace::{story_trace_10 as djibril10, story_trace_15 as labyrinth15};
+use super::story_trace::{story_trace_10 as djibril10, story_trace_12 as hatsumira, story_trace_15 as labyrinth15};
 use super::{FesRuntime, HeadlessPlayer, LoggingHost, LogicEvent, ScriptTextEncoding, message_backend::DesktopMessageDevice};
 
 const MAX_TEXT_BYTES: usize = 64 * 1024 * 1024;
@@ -205,6 +205,7 @@ impl FesTextProjection {
         if super::gpu_raster::draw_image(canvas, &self.frame, &self.options) {
             return Ok(());
         }
+        canvas.try_pixels()?;
         canvas.draw_frame(&self.frame, &self.options)
     }
 
@@ -230,6 +231,20 @@ pub(super) fn is_text_kind(kind: &[u8]) -> bool {
 
 fn is_novel(kind: &[u8]) -> bool {
     kind.eq_ignore_ascii_case(b"NVSTRING") || kind.eq_ignore_ascii_case(b"NVSTRING8")
+}
+
+fn uses_paragraph_local_draw(program: &FesProgram, command: &FesDriverCommand) -> bool {
+    if command.context.block != b"MES_INSERT" || command.source != b"str insert" {
+        return false;
+    }
+    [
+        (b"MES_SETMARK".as_slice(), b"str apendmark".as_slice()),
+        (b"MES_DRAW".as_slice(), br"str draw \0".as_slice()),
+        (b"MES_ISDRAW".as_slice(), b"str isdraw".as_slice()),
+    ].iter().all(|(block, statement)| {
+        program.block(block).is_some_and(|block|
+            block.lines.iter().any(|line| line.bytes.trim_ascii() == *statement))
+    })
 }
 
 fn is_log(kind: &[u8]) -> bool {
@@ -272,6 +287,44 @@ impl Default for FesTextStore {
 }
 
 impl FesTextStore {
+    pub(super) fn trace_visual_progress(&self) -> (usize, usize) {
+        use cs2_runtime::message_object::{MessageAtomKind, MessageGlyphState};
+        let mut seen = 0;
+        let mut kept = 0;
+        // Prefer story/revealing banks over unrelated visible menu labels.
+        for tier in 0..3 {
+        for ((owner, name, index), bank) in &self.banks {
+            let visible = bank.projection.as_ref().is_some_and(|projection|
+                projection.options.visible && projection.options.opacity != 0);
+            if bank.log.is_some() || !(visible || bank.message.active() || bank.story_body.source.is_some()) { continue; }
+            let live = visible || bank.message.active();
+            let priority = if live && (bank.story_body.source.is_some() || bank.message.active()) { 0 }
+                else if live { 1 } else { 2 };
+            if priority != tier { continue; }
+            seen += 1;
+            if kept == 2 { continue; }
+            let mut counts = [0usize; 3];
+            if let Some(layout) = bank.message.layout() {
+                for (entry, state) in layout.entries.iter().zip(bank.message.glyph_states()) {
+                    if !entry.atom.and_then(|atom| bank.message.atoms().get(atom))
+                        .is_some_and(|atom| matches!(&atom.kind, MessageAtomKind::Glyph { .. })) { continue; }
+                    counts[match state { MessageGlyphState::Hidden => 0, MessageGlyphState::Revealing => 1,
+                        MessageGlyphState::Complete => 2 }] += 1;
+                }
+            }
+            let state = bank.message.render_state();
+            super::perf_detail::visual_note("visual_text", format!(
+                "task={owner} bank={index} name={} text_now={} playback_now={} source_epoch={} glyph_total={} hidden={} revealing={} complete={} remaining={} segment_remaining={} active={} visible={} prepared={} pending={} surface_generation={}",
+                super::visual_progress::token(name), super::visual_progress::optional(bank.last_frame), state.playback_time,
+                bank.story_body.source.map_or(0, |source| source.0), counts.iter().sum::<usize>(), counts[0], counts[1], counts[2],
+                bank.remaining, bank.remaining_segment, u8::from(bank.message.active()), u8::from(visible),
+                u8::from(bank.message.prepared()), bank.pending.len(), bank.message.surface_generation()));
+            kept += 1;
+        }
+        }
+        (seen, kept)
+    }
+
     pub(super) fn story_body_generation(&self, owner: u32) -> Option<StoryBodyGeneration> {
         let bank = self.banks.get(&(owner, b"str".to_vec(), 0))?;
         let (source_epoch, source_frame) = bank.story_body.source?;
@@ -548,8 +601,20 @@ impl FesTextStore {
             } else if matches!(column, b"STR" | b"TEXT") {
                 for key in &keys {
                     let bank = self.banks.get_mut(key).unwrap();
-                    let text = normalize_text(raw, bank.message.encoding(), false, encoding)?;
-                    bank.replace_with_codec(&text, host.data_services.newton_legacy_gbk)?;
+                    let unicode = bank.message.encoding() == MessageEncoding::Unicode;
+                    let codec = if !unicode && host.data_services.has_loose_gbk_text() {
+                        ScriptTextEncoding::Gbk
+                    } else if unicode && encoding == ScriptTextEncoding::Cp932 && std::str::from_utf8(raw).is_ok() {
+                        ScriptTextEncoding::Utf8
+                    } else { encoding };
+                    let (text, bad_at) = codec.decode_message(raw);
+                    if let Some(bad_at) = bad_at {
+                        host.data_services.note_text_decode(host.events, host.frame, format!(
+                            "FES initializer offset={:#x} bank={:?} codec={codec:?} bad_at={bad_at}",
+                            initializer.offset, String::from_utf8_lossy(name),
+                        ));
+                    }
+                    bank.replace_text(if unicode { text.as_bytes() } else { raw }, false, Some(&text))?;
                     bank.observe_story_source(key, host);
                 }
             } else if matches!(column, b"POS2" | b"SIZE2") {
@@ -640,6 +705,15 @@ impl FesTextStore {
         }
         let args = &command.parameters[2..];
         if log::command(self, &keys, command, driver, shared, host.backlogs, bank == Some(-1))? {
+            if verb == b"lineinfo" && host.data_services.story_trace {
+                let slot = optional_number(args, 1, 0, driver, shared)? as u32;
+                let source = shared.strings.get(&slot).map(|value| String::from_utf8_lossy(value));
+                host.events.push(crate::LogicEvent {
+                    frame: host.frame,
+                    kind: "backlog-lineinfo".into(),
+                    detail: format!("slot={slot} source={source:?}"),
+                });
+            }
             return Ok(true);
         }
         if self.banks[&keys[0]].log.is_some()
@@ -661,11 +735,33 @@ impl FesTextStore {
             .flatten();
         let mut yukikoi_input = None;
         match verb {
-            b"layout" => self.layout(&keys, command, driver, shared, defaults)?,
+            b"layout" => {
+                let hatsumira_font_layout = command.context.block == b"STRLAYOUT"
+                    && matches!(command.parameters.get(2).map(Vec::as_slice), Some(b"font" | b"fontind"))
+                    && host.css_task_sha() == Some(hatsumira::PE);
+                // The window can rerun STRLAYOUT while $5 still selects
+                // file fonts. In this script, "def" restores the default.
+                let reset_file_font = hatsumira_font_layout
+                    && command.offset == 0x4dd8
+                    && command.source == b"str layout fontind 1 def";
+                if hatsumira_font_layout && host.data_services.story_trace {
+                    host.events.push(LogicEvent {
+                        frame: host.frame,
+                        kind: "hatsumira-font-layout".into(),
+                        detail: format!(
+                            "owner={owner} offset={:#x} comparison={:?} command={:?} reset_file_font={reset_file_font}",
+                            command.offset, shared.shared.get(5), String::from_utf8_lossy(&command.source),
+                        ),
+                    });
+                }
+                self.layout(&keys, command, driver, shared, defaults, resource_encoding, host, reset_file_font)?;
+            }
             b"insert" if self.banks[&keys[0]].novel.is_some() => {
+                let paragraph_local_draw = driver.is_rebellions_message_fes_source()
+                    || uses_paragraph_local_draw(&driver.interpreter.program, command);
                 for key in &keys {
                     self.banks.get_mut(key).unwrap()
-                        .insert_novel_paragraph(driver.is_rebellions_message_fes_source());
+                        .insert_novel_paragraph(paragraph_local_draw);
                 }
             }
             b"name" => {
@@ -789,7 +885,7 @@ impl FesTextStore {
                                 raw.len(), record.source.len()),
                         });
                     }
-                    let legacy_gbk = host.data_services.newton_legacy_gbk
+                    let legacy_gbk = host.data_services.has_loose_gbk_text()
                         && record.message.encoding() == MessageEncoding::Cp932;
                     if let Some(SourcedText { text, .. }) = &decoded {
                         let bytes = if record.message.encoding() == MessageEncoding::Unicode {
@@ -804,12 +900,25 @@ impl FesTextStore {
                         continue;
                     }
                     let explicit_cp932 = verb == b"strsj";
-                    let text = normalize_text(raw, record.message.encoding(),
-                        explicit_cp932, resource_encoding)?;
+                    let unicode = record.message.encoding() == MessageEncoding::Unicode;
+                    let codec = if explicit_cp932 { ScriptTextEncoding::Cp932 }
+                        else if legacy_gbk { ScriptTextEncoding::Gbk }
+                        else if unicode && resource_encoding == ScriptTextEncoding::Cp932
+                            && std::str::from_utf8(raw).is_ok() { ScriptTextEncoding::Utf8 }
+                        else { resource_encoding };
+                    let (text, bad_at) = codec.decode_message(raw);
+                    if let Some(bad_at) = bad_at {
+                        host.data_services.note_text_decode(host.events, host.frame, format!(
+                            "FES block={:?} offset={:#x} bank={:?} codec={codec:?} bad_at={bad_at}",
+                            String::from_utf8_lossy(&command.context.block), command.offset,
+                            String::from_utf8_lossy(&key.1),
+                        ));
+                    }
+                    let bytes = if unicode { text.as_bytes() } else { raw };
                     if verb == b"apend" {
-                        record.append_body(&text, legacy_gbk)?;
+                        record.append_body_text(bytes, legacy_gbk, Some(&text))?;
                     } else {
-                        record.replace_with_codec(&text, legacy_gbk && !explicit_cp932)?;
+                        record.replace_text(bytes, false, Some(&text))?;
                     }
                     record.observe_story_text(key, host, keep_prefix, provenance.as_deref());
                 }
@@ -1133,6 +1242,11 @@ impl FesTextStore {
                 for key in &keys { self.banks.get_mut(key).unwrap().clip =
                     Some(Rect::new(values[0], values[1], values[2] as u32, values[3] as u32)); }
             }
+            b"mag" => {
+                // CS2 stores reveal wait scaling separately from pixel geometry;
+                // 0 and -1 disable artificial pacing rather than zeroing scale.
+                let _ = optional_number(args, 0, 100, driver, shared)?;
+            }
             _ => bail!("unsupported ordinary STRING command {:?}", String::from_utf8_lossy(verb)),
         }
         for key in &keys {
@@ -1201,6 +1315,7 @@ impl FesTextStore {
     fn layout(
         &mut self, keys: &[Key], command: &FesDriverCommand, driver: &mut FesScriptDriver,
         shared: &mut ExpressionState, defaults: &MessageDefaults,
+        resource_encoding: ScriptTextEncoding, host: &mut LoggingHost<'_>, reset_file_font: bool,
     ) -> Result<()> {
         let Some(verb) = command.parameters.get(2).map(Vec::as_slice) else { return Ok(()) };
         let args = &command.parameters[3..];
@@ -1249,18 +1364,22 @@ impl FesTextStore {
             return Ok(());
         }
         if matches!(verb, b"font" | b"fontind") {
-            let backend = if verb == b"fontind" {
+            let backend = if verb == b"fontind" && !reset_file_font {
                 optional_number(args, 0, 0, driver, shared)? as u32
             } else { 0 };
-            let count = if verb == b"fontind" { 4 } else { 3 };
-            let name = raw_after_spaces(&command.source, count).unwrap_or_default();
+            let name = if reset_file_font {
+                b"".as_slice()
+            } else {
+                let count = if verb == b"fontind" { 4 } else { 3 };
+                raw_after_spaces(&command.source, count).unwrap_or_default()
+            };
             for key in keys {
                 let record = self.banks.get_mut(key).unwrap();
                 let font = if name.is_empty() { defaults.font_name.clone() }
                     else if verb == b"font" && record.message.encoding() == MessageEncoding::Unicode {
                         unicode_layout_font(name)?
                     } else {
-                        std::str::from_utf8(name).context("STRING layout font must be UTF-8")?
+                        decode_layout_font(name, resource_encoding, command.offset, host)
                             .encode_utf16().collect()
                     };
                 put_font(&mut record.configuration, record.message.encoding(), &font)?;
@@ -1463,8 +1582,8 @@ impl TextBank {
         let novel = self.novel.as_mut().unwrap();
         novel.insert_pending = true;
         if paragraph_local_draw {
-            // Rebellions starts a new native message paragraph on insert.
-            // Our shared layout keeps earlier paragraphs in the same surface.
+            // The legacy NOVEL adapter starts a new local draw range on
+            // insert. The shared layout keeps earlier paragraphs in one surface.
             novel.preceding_markers = self.pending.iter().fold(
                 self.message.separator_offsets().len() as u32,
                 |count, request| match request {
@@ -1528,11 +1647,11 @@ impl TextBank {
             if newline { text.push('\n'); }
             if !speaker_raw.is_empty() {
                 if let Some(speaker) = speaker_decoded { text.push_str(speaker); }
-                else { text.push_str(&decode_text(speaker_raw, codec)?); }
+                else { text.push_str(&codec.decode_message(speaker_raw).0); }
                 text.push('\n');
             }
             if let Some(body) = decoded { text.push_str(body); }
-            else { text.push_str(&decode_text(bytes, codec)?); }
+            else { text.push_str(&codec.decode_message(bytes).0); }
             Some(text)
         } else { None };
         self.append_text(&paragraph, legacy_gbk, text.as_deref())?;
@@ -1697,6 +1816,59 @@ fn fes_text_name_only_updates_novel_speaker() {
 }
 
 #[test]
+fn hatsumira_font_reset_uses_configured_face_after_temporary_file_font() -> Result<()> {
+    use cs2_runtime::message_object::MessageConfiguration;
+    use cs2_script::{FesDocument, FesExecutionContext};
+
+    let root = std::env::temp_dir().join(format!("cs2-hatsumira-font-{}", std::process::id()));
+    std::fs::create_dir(&root)?;
+    let player = HeadlessPlayer::open_with_save_root(&root, root.join("profile"));
+    std::fs::remove_dir(&root)?;
+    let mut player = player?;
+    let document = FesDocument { sections: Vec::new() };
+    let mut runtime = FesRuntime::new(document.clone());
+    let mut driver = FesScriptDriver::new(&document)?;
+    let mut store = FesTextStore::default();
+    let mut defaults = defaults();
+    defaults.font_name = "Fixture default".encode_utf16().collect();
+    let key = (13, b"str".to_vec(), 0);
+    store.create(13, &FesObjectDefinition {
+        offset: 0, name: key.1.clone(), kind: b"STRING".to_vec(), bank_expression: None, banks: 1,
+    }, &defaults, &mut DesktopMessageDevice::default())?;
+    let mut shared = ExpressionState::new(6);
+    shared.shared[5] = -10;
+
+    player.with_host(|host| {
+        for (profile, file, backend, face) in [
+            (hatsumira::PE, "nemukemedium.ttf", 1, "nemukemedium.ttf"),
+            (hatsumira::PE, "def", 0, "Fixture default"),
+            ("different-game", "def", 1, "def"),
+        ] {
+            host.data_services.css_task_pe_sha256 = Some(profile);
+            let source = format!("str layout fontind 1 {file}").into_bytes();
+            let command = FesDriverCommand {
+                offset: 0x4dd8,
+                parameters: source.split(|&byte| byte == b' ').map(<[u8]>::to_vec).collect(),
+                source,
+                context: FesExecutionContext {
+                    block: b"STRLAYOUT".to_vec(), position: 0, local: Vec::new(), current: 0,
+                },
+                object_event: None,
+            };
+            assert!(store.command(13, &command, &mut driver, &mut shared, &defaults,
+                ScriptTextEncoding::Cp932, &mut runtime, host)?);
+            let configuration = MessageConfiguration::from_bytes(
+                &store.banks[&key].configuration, MessageEncoding::Cp932,
+            )?;
+            assert_eq!(configuration.font_backend(), backend);
+            assert_eq!(String::from_utf16(&configuration.font_name())?, face);
+            assert_eq!(shared.shared[5], -10);
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn legacy_fes_text_uses_selected_gbk_and_keeps_separator() {
     let defaults = defaults();
     let mut device = DesktopMessageDevice::default();
@@ -1710,12 +1882,16 @@ fn legacy_fes_text_uses_selected_gbk_and_keeps_separator() {
     message.clear();
 
     let raw = b"\xb7\xc7\xff\xd5\xe2";
-    assert!(message.append(raw).is_err());
+    message.append(raw).unwrap();
+    assert!(message.source().contains('\u{fffd}'));
+    message.clear();
     message.append_legacy_gbk(raw).unwrap();
     assert_eq!(message.source(), "\u{975e}\u{ffff}\u{8fd9}");
     assert_eq!(message.raw_appends(), &[raw.to_vec()]);
-    assert!(message.append_legacy_gbk(b"\x81").is_err());
-    assert_eq!(message.source(), "\u{975e}\u{ffff}\u{8fd9}");
+    message.append_legacy_gbk(b"\x81").unwrap();
+    assert_eq!(message.source(), "\u{975e}\u{ffff}\u{8fd9}\u{fffd}");
+    assert!(message.append_legacy_gbk(b"embedded\0zero").is_err());
+    assert_eq!(message.raw_appends().last().unwrap(), b"\x81");
 }
 
 /// None means this service has made no change. Install in the extra_effect
@@ -1844,14 +2020,16 @@ pub(super) fn update_owner(
         host.data_services.message_device.load_fonts(host.resources);
     }
     let data = &mut *host.data_services;
+    let loose_gbk = data.has_loose_gbk_text();
     let next_surface = &mut data.fes_text.next_surface;
+    let mut warnings = Vec::new();
     for ((owner, name, index), bank) in &mut data.fes_text.banks {
         if *owner != view.id { continue; }
         if bank.log.is_some() {
             let _stage = TextHostTimer::new(TextStage::History);
             let _detail = SlowTask::new(view.id, || 34, "fes_text_log").named(name, None).code(*index);
             log::update(bank, next_surface, &mut data.message_device, view, runtime, name, *index,
-                host.backlogs, host.resources, data.newton_legacy_gbk)?;
+                host.backlogs, host.resources, loose_gbk, |detail| warnings.push(detail))?;
         } else {
             let observed = bank.story_body.source.is_some();
             let forced = observed && bank.skip && !bank.story_body.eden_layout_skip_pending;
@@ -1866,6 +2044,9 @@ pub(super) fn update_owner(
                 bank.observe_story_reveal(host.frame, naturally_updated, start_requested, &data.message_device);
             }
         }
+    }
+    for detail in warnings {
+        data.note_text_decode(host.events, host.frame, detail);
     }
     if view.list.is_some() {
         let scene_text: Vec<_> = host.data_services.fes_text.banks.iter()
@@ -1952,9 +2133,10 @@ fn render_bank_with_surface(
     let mut restore_completed_plane = false;
     if bank.dirty {
         let _stage = TextTimer::new(TextStage::Configure);
+        // A layout broadcast (such as choice focus changing the text color)
+        // can reach a completed bank without an accompanying draw command.
         let completed_plane = allocate_surface
-            && bank.novel.is_none()
-            && has_scene_projection(bank)
+            && uses_canvas_atlas(bank)
             && bank.visible
             && !bank.message.active()
             && bank.remaining == 0
@@ -1995,8 +2177,17 @@ fn render_bank_with_surface(
                 bank.message.prepare(scale, device)?;
                 bank.message.advance_display(0, MessageCopy::Full, device)?;
             }
-            TextRequest::Append(bytes) => bank.message.append(&bytes)?,
-            TextRequest::AppendLegacyGbk(bytes) => bank.message.append_legacy_gbk(&bytes)?,
+            TextRequest::Append(bytes) => {
+                let codec = match bank.message.encoding() {
+                    MessageEncoding::Cp932 => ScriptTextEncoding::Cp932,
+                    MessageEncoding::Unicode => ScriptTextEncoding::Utf8,
+                };
+                bank.message.append_decoded(&bytes, &codec.decode_message(&bytes).0)?;
+            }
+            TextRequest::AppendLegacyGbk(bytes) => {
+                let codec = ScriptTextEncoding::Gbk;
+                bank.message.append_decoded(&bytes, &codec.decode_message(&bytes).0)?;
+            }
             TextRequest::AppendDecoded { bytes, text } => bank.message.append_decoded(&bytes, &text)?,
             TextRequest::Separator => bank.message.append_separator()?,
         }
@@ -2113,6 +2304,102 @@ fn render_bank_with_surface(
     });
 
     Ok(())
+}
+
+#[test]
+#[cfg(windows)]
+fn fes_completed_choice_labels_survive_layout_broadcasts() -> Result<()> {
+    let mut store = FesTextStore::default();
+    let mut device = DesktopMessageDevice::default();
+    let windows = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:/Windows".into()));
+    device.bind_font("Arial", &std::fs::read(windows.join("Fonts/arial.ttf"))?, 0)?;
+    let mut defaults = defaults();
+    defaults.font_name = "Arial".encode_utf16().collect();
+    let mut runtime = FesRuntime::new(cs2_script::FesDocument { sections: Vec::new() });
+    runtime.planes.insert("panel".into(), super::FesPlaneLayer {
+        size: [180, 80], visible: true, ..Default::default()
+    });
+    let mut view = FesTaskView { id: 39, parent: 0, context: Vec::new(),
+        list: Some(super::fes_tasks::FesListBinding { task: 1, clip: [0, 0, 180, 80], offset: [0, 0] }),
+        now: 1, paused: 0 };
+    store.create(view.id, &FesObjectDefinition {
+        offset: 0, name: b"label".to_vec(), kind: b"STRING8".to_vec(), bank_expression: None, banks: 2,
+    }, &defaults, &mut device)?;
+    let has_ink = |bank: &TextBank| bank.projection.as_ref().is_some_and(|projection|
+        projection.frame.pixels().chunks_exact(4).any(|pixel| pixel[3] != 0));
+
+    for (index, label) in [(0, b"First".as_slice()), (1, b"Second")] {
+        let bank = store.banks.get_mut(&(view.id, b"label".to_vec(), index)).unwrap();
+        bank.set_size([180, 30])?;
+        bank.parent_plane = Some("panel".into());
+        bank.visible = true;
+        set(&mut bank.configuration, 0x10, 0xffff_ffff);
+        set(&mut bank.configuration, 0x74, 0);
+        set(&mut bank.configuration, 0x78, 0);
+        bank.replace(label)?;
+        bank.draw = Some(u32::MAX);
+        render_bank(&mut device, &view, &runtime, bank, b"label", index)?;
+        assert_eq!(bank.remaining, 0);
+        assert!(has_ink(bank));
+    }
+
+    view.now += 1;
+    let first = store.banks.get_mut(&(view.id, b"label".to_vec(), 0)).unwrap();
+    first.dirty = true;
+    set(&mut first.configuration, 0x10, 0xffff_e2b0);
+    first.replace(b"First")?;
+    first.draw = Some(u32::MAX);
+    render_bank(&mut device, &view, &runtime, first, b"label", 0)?;
+    assert!(has_ink(first));
+
+    let second = store.banks.get_mut(&(view.id, b"label".to_vec(), 1)).unwrap();
+    let generation = second.message.surface_generation();
+    second.dirty = true;
+    render_bank(&mut device, &view, &runtime, second, b"label", 1)?;
+    assert!(has_ink(second));
+    assert_eq!(second.message.surface_generation(), generation);
+
+    view.now += 1;
+    second.dirty = true;
+    set(&mut second.configuration, 0x10, 0xffb0_e2ff);
+    render_bank(&mut device, &view, &runtime, second, b"label", 1)?;
+    assert!(has_ink(second));
+    assert!(second.message.surface_generation() > generation);
+    assert_eq!(second.remaining, 0);
+    Ok(())
+}
+
+#[test]
+#[cfg(windows)]
+fn visual_progress_counts_real_fes_glyphs_without_newline_controls() {
+    let mut store = FesTextStore::default();
+    let mut device = DesktopMessageDevice::default();
+    let windows = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:/Windows".into()));
+    let bytes = std::fs::read(windows.join("Fonts/arial.ttf")).unwrap();
+    device.bind_font("Arial", &bytes, 0).unwrap();
+    let mut defaults = defaults();
+    defaults.font_name = "Arial".encode_utf16().collect();
+    store.create(39, &FesObjectDefinition {
+        offset: 0, name: b"str".to_vec(), kind: b"STRING".to_vec(), bank_expression: None, banks: 1,
+    }, &defaults, &mut device).unwrap();
+    let bank = store.banks.get_mut(&(39, b"str".to_vec(), 0)).unwrap();
+    bank.set_size([180, 80]).unwrap();
+    bank.visible = true;
+    bank.story_body.note_source(1);
+    bank.append(b"A\nB", false).unwrap();
+    bank.draw = Some(u32::MAX);
+    let runtime = FesRuntime::new(cs2_script::FesDocument { sections: Vec::new() });
+    let view = FesTaskView { id: 39, parent: 0, context: Vec::new(),
+        list: Some(super::fes_tasks::FesListBinding { task: 1, clip: [0, 0, 180, 80], offset: [0, 0] }),
+        now: 19, paused: 0 };
+    render_bank(&mut device, &view, &runtime, bank, b"str", 0).unwrap();
+    let before = bank.message.clone();
+    let (_, details) = super::perf_detail::HostPerfDetails::capture(false, || store.trace_visual_progress());
+    let rows = details.rows(91, 1, 1);
+    assert!(rows.contains("visual_text session=91"), "{rows}");
+    assert!(rows.contains("glyph_total=2"), "{rows}");
+    assert!(rows.contains("text_now=19"), "{rows}");
+    assert_eq!(store.banks[&(39, b"str".to_vec(), 0)].message, before, "tracing cannot advance reveal state");
 }
 
 #[test]
@@ -2372,12 +2659,14 @@ fn decode_text(bytes: &[u8], codec: ScriptTextEncoding) -> Result<String> {
     if codec == ScriptTextEncoding::Utf8 {
         return Ok(std::str::from_utf8(bytes)?.to_owned());
     }
-    let decoder = if codec == ScriptTextEncoding::Gbk { encoding_rs::GBK } else { encoding_rs::SHIFT_JIS };
     let mut result = String::new();
     for (index, part) in bytes.split(|&byte| byte == 0xff).enumerate() {
         if index != 0 { result.push('\u{ffff}'); }
-        let decoded = decoder.decode_without_bom_handling_and_without_replacement(part)
-            .with_context(|| format!("invalid {codec:?} FES text from declared source"))?;
+        let decoded = if codec == ScriptTextEncoding::Gbk {
+            encoding_rs::GBK.decode_without_bom_handling_and_without_replacement(part)
+        } else {
+            cs2_runtime::message_object::decode_cp932_display(part)
+        }.with_context(|| format!("invalid {codec:?} FES text from declared source"))?;
         result.push_str(&decoded);
     }
     Ok(result)
@@ -2464,7 +2753,7 @@ fn sourced_text(
     let origins = &host.data_services.cst_text_origins;
     let trace = host.data_services.story_trace;
     let mut variables = Vec::new();
-    let mut failure = None;
+    let mut failures = Vec::new();
     let decoded = decode_sourced_text_with_failure(
         template, raw, literal, host.text_encoding, driver.is_island_gbk_fes_source(),
         |id| {
@@ -2473,11 +2762,18 @@ fn sourced_text(
             if trace && let Some(codec) = codec && !variables.contains(&codec) {
                 variables.push(codec);
             }
-            (bytes, codec)
+            (bytes, codec, origins.shared_display(id, bytes))
         },
-        |part| failure = Some(part),
+        |part| failures.push(part.diagnostic_detail()),
+        true,
     );
-    if let Some(part) = failure && eden_diagnostic_fes(host, driver) == Some(true) {
+    for part in &failures {
+        host.data_services.note_text_decode(host.events, host.frame, format!(
+            "FES block={:?} offset={:#x} {part}",
+            String::from_utf8_lossy(block), command.offset,
+        ));
+    }
+    if let Some(part) = failures.first() && eden_diagnostic_fes(host, driver) == Some(true) {
         let resolved_cst = match host.cst_resource_with_source(b"scene", b"BLAOP1_END.cst") {
             Ok(Some((_, resource))) if resource.bytes.len() == 26298
                 && super::particle_plugin_digest::sha256(&resource.bytes)
@@ -2489,8 +2785,8 @@ fn sourced_text(
         host.events.push(LogicEvent {
             frame: host.frame,
             kind: "fes-text-eden-decode-error".into(),
-            detail: format!("task={owner} resource=meswnd.fes block={} offset={:#x} resolved_cst={resolved_cst} {}",
-                String::from_utf8_lossy(block), command.offset, part.diagnostic_detail()),
+            detail: format!("task={owner} resource=meswnd.fes block={} offset={:#x} resolved_cst={resolved_cst} {part}",
+                String::from_utf8_lossy(block), command.offset),
         });
     }
     Ok(decoded?.map(|text| SourcedText { text, literal, variables }))
@@ -2518,6 +2814,7 @@ struct SourcedPart<'a> {
     bytes: &'a [u8],
     codec: ScriptTextEncoding,
     variable: Option<(u32, bool)>,
+    display: Option<&'a str>,
 }
 
 impl SourcedPart<'_> {
@@ -2567,16 +2864,20 @@ pub(super) fn decode_sourced_text<'a>(
     default_variable_codec: ScriptTextEncoding, sourced: bool,
     variable: impl FnMut(u32) -> (&'a [u8], Option<ScriptTextEncoding>),
 ) -> Result<Option<String>> {
-    decode_sourced_text_with_failure(template, expected, literal, default_variable_codec, sourced, variable, |_| {})
+    let mut variable = variable;
+    decode_sourced_text_with_failure(template, expected, literal, default_variable_codec, sourced, |id| {
+        let (bytes, codec) = variable(id);
+        (bytes, codec, None)
+    }, |_| {}, false)
 }
 
 fn decode_sourced_text_with_failure<'a>(
     mut template: &'a [u8], expected: &[u8], literal: ScriptTextEncoding,
     default_variable_codec: ScriptTextEncoding, mut sourced: bool,
-    mut variable: impl FnMut(u32) -> (&'a [u8], Option<ScriptTextEncoding>),
-    mut on_failure: impl FnMut(SourcedPart<'a>),
+    mut variable: impl FnMut(u32) -> (&'a [u8], Option<ScriptTextEncoding>, Option<&'a str>),
+    mut on_failure: impl FnMut(SourcedPart<'a>), recover: bool,
 ) -> Result<Option<String>> {
-    let literal_part = |bytes: &'a [u8]| SourcedPart { bytes, codec: literal, variable: None };
+    let literal_part = |bytes: &'a [u8]| SourcedPart { bytes, codec: literal, variable: None, display: None };
     let mut parts = Vec::new();
     while let Some(start) = template.windows(4).position(|part| part == b"$str") {
         let digits = &template[start + 4..];
@@ -2590,10 +2891,10 @@ fn decode_sourced_text_with_failure<'a>(
         let id = digits[..count].iter().fold(0u32, |id, byte| {
             id.wrapping_mul(10).wrapping_add(u32::from(*byte - b'0'))
         });
-        let (bytes, codec) = variable(id);
-        sourced |= codec.is_some();
+        let (bytes, codec, display) = variable(id);
+        sourced |= codec.is_some() || display.is_some();
         parts.push(SourcedPart {
-            bytes, codec: codec.unwrap_or(default_variable_codec), variable: Some((id, codec.is_some())),
+            bytes, codec: codec.unwrap_or(default_variable_codec), variable: Some((id, codec.is_some())), display,
         });
         template = &digits[count + usize::from(digits.get(count) == Some(&b';'))..];
     }
@@ -2603,15 +2904,59 @@ fn decode_sourced_text_with_failure<'a>(
     }
     let mut text = String::new();
     for part in parts {
-        match decode_text(part.bytes, part.codec) {
+        if let Some(display) = part.display {
+            text.push_str(display);
+            continue;
+        }
+        let decoded = decode_text(part.bytes, part.codec).or_else(|error| {
+            // A FES template can mix UTF-8 literals with sourced variables.
+            // Keep valid legacy text and the legacy separator conversion above.
+            if part.variable.is_none() && part.codec != ScriptTextEncoding::Utf8
+                && let Ok(text) = std::str::from_utf8(part.bytes)
+            {
+                return Ok(text.to_owned());
+            }
+            Err(error)
+        });
+        match decoded {
             Ok(decoded) => text.push_str(&decoded),
             Err(error) => {
+                if !recover {
+                    on_failure(part);
+                    return Err(error);
+                }
+                text.push_str(&part.codec.decode_message(part.bytes).0);
                 on_failure(part);
-                return Err(error);
             }
         }
     }
     Ok(Some(text))
+}
+
+#[test]
+fn fes_sourced_speaker_recovers_utf8_literals_around_the_name() -> Result<()> {
+    let cp932 = ScriptTextEncoding::Cp932;
+    let utf8 = ScriptTextEncoding::Utf8;
+    let template = b"\xe3\x80\x90$str1001\xe3\x80\x91";
+    for (name, codec, expected) in [
+        ("\u{7531}\u{7f8e}\u{5b50}".as_bytes(), utf8, "\u{3010}\u{7531}\u{7f8e}\u{5b50}\u{3011}"),
+        (b"\x82\xa0".as_slice(), cp932, "\u{3010}\u{3042}\u{3011}"),
+    ] {
+        let raw = [b"\xe3\x80\x90".as_slice(), name, b"\xe3\x80\x91"].concat();
+        let text = decode_sourced_text(template, &raw, cp932, cp932, false, |id| {
+            assert_eq!(id, 1001);
+            (name, Some(codec))
+        })?;
+        assert_eq!(text.as_deref(), Some(expected));
+    }
+
+    let template = b"\x81\x40$str1000;\xe3\x80\x80\xff";
+    let raw = b"\x81\x40A\xe3\x80\x80\xff";
+    let text = decode_sourced_text(template, raw, cp932, cp932, false, |_| (b"A", Some(utf8)))?;
+    assert_eq!(text.as_deref(), Some("\u{3000}A\u{7e32}\u{80}\u{ffff}"));
+    assert!(decode_sourced_text(b"$str1000", b"\xe3\x80\x90", cp932, cp932, false,
+        |_| (b"\xe3\x80\x90", Some(cp932))).is_err());
+    Ok(())
 }
 
 #[test]
@@ -2622,15 +2967,34 @@ fn fes_sourced_failure_reports_only_the_rejected_segment() {
         b"\x81\x79$str1000;$str1001;\x81\x7a", b"\x81\x79A\xff\xec\xcdB\x81\x7a",
         cp932, cp932, false,
         |id| match id {
-            1000 => (b"A\xff\xec\xcd", None),
-            1001 => (b"B", Some(cp932)),
+            1000 => (b"A\xff\xec\xcd", None, None),
+            1001 => (b"B", Some(cp932), None),
             _ => unreachable!(),
         },
-        |part| details.push(part.diagnostic_detail()),
+        |part| details.push(part.diagnostic_detail()), false,
     );
     assert_eq!(result.unwrap_err().to_string(), "invalid Cp932 FES text from declared source");
     assert_eq!(details, ["source=shared-default variable=1000 codec=Cp932 bytes=4 bad_at=2"]);
     assert_eq!(malformed_text_offset(&[vec![b'A'; 512], vec![0x81]].concat(), cp932), Some(512));
+}
+
+#[test]
+fn fes_sourced_cp932_keeps_legacy_placeholder_and_raw_append() -> Result<()> {
+    let cp932 = ScriptTextEncoding::Cp932;
+    let raw = b"\\cd\x81\x75\x81\x01\x81\x01\x81\x76";
+    let decoded = decode_sourced_text(b"$str1000", raw, cp932, cp932, false,
+        |_| (raw, Some(cp932)))?.unwrap();
+    assert_eq!(decoded, "\\cd\u{300c}\u{30fb}\u{30fb}\u{300d}");
+    let mut device = DesktopMessageDevice::default();
+    let mut message = MessageObject::new(-1, MessageEncoding::Cp932);
+    let configuration = initial_configuration(MessageEncoding::Cp932, &defaults(), 0)?;
+    message.reconfigure(&configuration, None, &mut device)?;
+    message.append_decoded(raw, &decoded)?;
+    assert_eq!(message.source(), decoded);
+    assert_eq!(message.raw_appends(), &[raw.to_vec()]);
+    assert!(decode_sourced_text(b"$str1000", raw, cp932, cp932, false,
+        |_| (raw, Some(ScriptTextEncoding::Gbk))).is_err());
+    Ok(())
 }
 
 #[test]
@@ -2742,13 +3106,40 @@ fn unicode_layout_font(mut raw: &[u8]) -> Result<Vec<u16>> {
     }
     Ok(font)
 }
+fn decode_layout_font(
+    name: &[u8],
+    resource_encoding: ScriptTextEncoding,
+    offset: usize,
+    host: &mut LoggingHost<'_>,
+) -> String {
+    if let Ok(text) = std::str::from_utf8(name) {
+        return text.to_owned();
+    }
+    if let Some(text) = resource_encoding.decode_strict(name) {
+        return text.into_owned();
+    }
+    if resource_encoding != ScriptTextEncoding::Cp932
+        && let Some(text) = ScriptTextEncoding::Cp932.decode_strict(name)
+    {
+        return text.into_owned();
+    }
+    let (text, bad_at) = resource_encoding.decode_message(name);
+    if let Some(bad_at) = bad_at {
+        host.data_services.note_text_decode(
+            host.events,
+            host.frame,
+            format!("STRING layout font offset={offset:#x} encoding={resource_encoding:?} bad_at={bad_at}"),
+        );
+    }
+    text
+}
 fn normalize_text(raw: &[u8], encoding: MessageEncoding, sjis: bool, resource: ScriptTextEncoding) -> Result<Vec<u8>> {
     if sjis {
         if encoding == MessageEncoding::Cp932 {
             return Ok(raw.to_vec());
         }
-        let (text, _, errors) = encoding_rs::SHIFT_JIS.decode(raw);
-        if errors { bail!("STRING strsj input is invalid CP932"); }
+        let text = cs2_runtime::message_object::decode_cp932_display(raw)
+            .context("STRING strsj input is invalid CP932")?;
         return Ok(text.as_bytes().to_vec());
     }
     if encoding == MessageEncoding::Unicode {
@@ -2757,9 +3148,28 @@ fn normalize_text(raw: &[u8], encoding: MessageEncoding, sjis: bool, resource: S
                 .context("STRING8 text has invalid GBK resource bytes")?;
             return Ok(text.as_bytes().to_vec());
         }
-        std::str::from_utf8(raw).context("STRING8 source is not valid UTF-8")?;
+        if let Err(error) = std::str::from_utf8(raw) {
+            if resource == ScriptTextEncoding::Cp932
+                && let Some(text) = cs2_runtime::message_object::decode_cp932_display(raw)
+            {
+                return Ok(text.into_owned().into_bytes());
+            }
+            return Err(error).context("STRING8 source is not valid UTF-8");
+        }
     }
     Ok(raw.to_vec())
+}
+
+#[test]
+fn fes_unicode_input_accepts_legacy_text_from_cp932_resources() -> Result<()> {
+    let message = MessageEncoding::Unicode;
+    let cp932 = ScriptTextEncoding::Cp932;
+    let legacy = b"\x81\x75\x82\xa0\x81\x76";
+    assert_eq!(normalize_text(legacy, message, false, cp932)?, "\u{300c}\u{3042}\u{300d}".as_bytes());
+    assert_eq!(normalize_text(b"\xc2\xa9", message, false, cp932)?, b"\xc2\xa9");
+    assert!(normalize_text(legacy, message, false, ScriptTextEncoding::Utf8).is_err());
+    assert!(normalize_text(b"\x81", message, false, cp932).is_err());
+    Ok(())
 }
 
 #[test]

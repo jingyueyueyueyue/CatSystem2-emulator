@@ -9,6 +9,8 @@ pub mod message;
 pub mod scene;
 mod vm_snapshot;
 mod vm_identity;
+mod lookahead;
+pub use lookahead::StaticNativeCall;
 mod sha256;
 pub use sha256::sha256;
 pub use vm_snapshot::{VmExecutionSnapshot, VmSnapshotGroup};
@@ -37,7 +39,7 @@ pub use scene::{
 
 use flate2::{Decompress, FlushDecompress, Status};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     ops::Range,
     sync::{Arc, OnceLock, RwLock, RwLockReadGuard},
 };
@@ -338,7 +340,15 @@ pub struct KcsProgram {
     pub data: Vec<u8>,
     pub instructions: Vec<Instruction>,
     pub stack_size: usize,
-    boundaries: BTreeSet<usize>,
+    instruction_pages: Vec<InstructionPage>,
+}
+
+const INSTRUCTION_PAGE_BYTES: usize = u64::BITS as usize;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct InstructionPage {
+    starts: u64,
+    first: u32,
 }
 
 impl KcsProgram {
@@ -467,13 +477,27 @@ impl KcsProgram {
     }
 
     fn from_code_with_header(
-        code: Vec<u8>,
+        mut code: Vec<u8>,
         data: Vec<u8>,
         stack_size: usize,
         header: KcsHeader,
     ) -> Result<Self> {
-        let (instructions, boundaries) = decode_instructions(&code)?;
-        for instruction in &instructions {
+        let mut instructions = decode_instructions(&code)?;
+        widen_legacy_cst_command_buffer(&mut code, &mut instructions, stack_size);
+        let mut instruction_pages =
+            vec![InstructionPage::default(); code.len().div_ceil(INSTRUCTION_PAGE_BYTES)];
+        for (index, instruction) in instructions.iter().enumerate() {
+            let page = &mut instruction_pages[instruction.offset / INSTRUCTION_PAGE_BYTES];
+            if page.starts == 0 {
+                page.first = index as u32;
+            }
+            page.starts |= 1 << (instruction.offset % INSTRUCTION_PAGE_BYTES);
+        }
+        data.len()
+            .checked_add(stack_size)
+            .ok_or(ScriptError::StackOverflow)?;
+        let program = Self { header, code, data, instructions, stack_size, instruction_pages };
+        for instruction in &program.instructions {
             let target_index = match instruction.opcode {
                 0x27..=0x2a => Some(0),
                 0x34 => Some(1),
@@ -483,8 +507,7 @@ impl KcsProgram {
             if let Some(index) = target_index {
                 let operand = instruction.operands[index];
                 if operand.flags.bits() == 3
-                    && operand.payload as usize != code.len()
-                    && !boundaries.contains(&(operand.payload as usize))
+                    && !program.is_instruction_boundary(operand.payload as usize)
                 {
                     return Err(ScriptError::InvalidJump {
                         target: operand.payload as usize,
@@ -492,38 +515,103 @@ impl KcsProgram {
                 }
             }
         }
-        data.len()
-            .checked_add(stack_size)
-            .ok_or(ScriptError::StackOverflow)?;
-        Ok(Self {
-            header,
-            code,
-            data,
-            instructions,
-            stack_size,
-            boundaries,
-        })
+        Ok(program)
     }
 
     pub fn is_instruction_boundary(&self, offset: usize) -> bool {
-        offset == self.code.len() || self.boundaries.contains(&offset)
+        offset == self.code.len() || self.instruction_index(offset).is_some()
     }
 
     pub fn instruction_at(&self, offset: usize) -> Option<&Instruction> {
-        self.instructions
-            .binary_search_by_key(&offset, |instruction| instruction.offset)
-            .ok()
-            .map(|index| &self.instructions[index])
+        self.instruction_index(offset).and_then(|index| self.instructions.get(index))
+    }
+
+    fn instruction_index(&self, offset: usize) -> Option<usize> {
+        let page = self.instruction_pages.get(offset / INSTRUCTION_PAGE_BYTES)?;
+        let bit = 1u64 << (offset % INSTRUCTION_PAGE_BYTES);
+        if page.starts & bit == 0 {
+            return None;
+        }
+        // The number of earlier starts in this page is the decoded index's
+        // distance from its first instruction.
+        Some(page.first as usize + (page.starts & (bit - 1)).count_ones() as usize)
     }
 }
 
-fn decode_instructions(code: &[u8]) -> Result<(Vec<Instruction>, BTreeSet<usize>)> {
+fn widen_legacy_cst_command_buffer(
+    code: &mut [u8],
+    instructions: &mut [Instruction],
+    stack_size: usize,
+) {
+    const COMMAND_CAPACITY: u32 = 0x1000;
+    if stack_size < COMMAND_CAPACITY as usize * 2 {
+        return;
+    }
+    let imm = Operand::immediate;
+    let is = |instruction: &Instruction, opcode, operands: &[Operand]| {
+        instruction.opcode == opcode && instruction.operands == operands
+    };
+    for start in 1..instructions.len() {
+        if !is(&instructions[start - 1], 0x31, &[imm(4)])
+            || !is(&instructions[start], 0x31, &[imm(0x80)])
+        {
+            continue;
+        }
+        let tail = &instructions[start + 1..];
+        let Some(end) = tail.iter().position(|i| matches!(i.opcode, 0x2c | 0x31 | 0x32))
+        else { continue };
+        if tail[end].opcode != 0x2c {
+            continue;
+        }
+        let body = &tail[..end];
+        let Some(case) = body.iter().find(|i| {
+            i.opcode == 0x34 && i.operands[0] == imm(0x30) && i.operands[1].flags == TypeFlags::DWORD
+        }) else { continue };
+        let Ok(branch) = body.binary_search_by_key(&(case.operands[1].payload as usize), |i| i.offset)
+        else { continue };
+        let Some(read) = body.get(branch..branch + 19) else { continue };
+        let context = read[0].operands.first().copied().unwrap_or(imm(0));
+        let is_context_field = |instruction, offset| {
+            is(instruction, 0x3e, &[context, Operand::new(0x23, offset)])
+        };
+        let local = imm(0x14);
+        if context.flags != TypeFlags::new(0x06)
+            || !is(&read[0], 0x3e, &[context, imm(0)])
+            || !is(&read[1], 0x25, &[Operand::new(0x53, 0)])
+            || !is(&read[2], 0x3d, &[local])
+            || !is_context_field(&read[3], 0x24)
+            || !is(&read[4], 0x25, &[Operand::new(0x73, 0x24)])
+            || !is_context_field(&read[5], 0x28)
+            || !is(&read[6], 0x25, &[Operand::new(0x73, 0x28)])
+            || !is(&read[7], 0x2b, &[imm(327), imm(16)])
+            || !is(&read[8], 0x3c, &[])
+            || !is(&read[9], 0x3d, &[local])
+            || !is(&read[10], 0x2b, &[imm(278), imm(4)])
+            || !is(&read[11], 0x3c, &[])
+            || !is(&read[12], 0x3d, &[imm(0)])
+            || !is(&read[13], 0x25, &[Operand::new(0xf1, 0)])
+            || !is(&read[14], 0x3d, &[local])
+            || read[15..17].iter().any(|i| i.opcode != 0x25 || i.operands[0].flags != TypeFlags::DWORD)
+            || !is(&read[17], 0x2b, &[imm(45), imm(16)])
+            || !is(&read[18], 0x3c, &[])
+        {
+            continue;
+        }
+        // The command read and in-place expansion share the last frame local.
+        // Reserve the legacy global command buffer's size so argument pushes
+        // and subsequent calls cannot overwrite the temporary string.
+        let instruction = &mut instructions[start];
+        instruction.operands[0] = imm(COMMAND_CAPACITY);
+        let operand = instruction.offset + 2;
+        code[operand..operand + 4].copy_from_slice(&COMMAND_CAPACITY.to_le_bytes());
+    }
+}
+
+fn decode_instructions(code: &[u8]) -> Result<Vec<Instruction>> {
     let mut instructions = Vec::new();
-    let mut boundaries = BTreeSet::new();
     let mut cursor = 0;
     while cursor < code.len() {
         let offset = cursor;
-        boundaries.insert(offset);
         let opcode = code[cursor];
         cursor += 1;
         let count = operand_count(opcode).ok_or(ScriptError::InvalidOpcode { offset, opcode })?;
@@ -549,7 +637,7 @@ fn decode_instructions(code: &[u8]) -> Result<(Vec<Instruction>, BTreeSet<usize>
             });
         }
     }
-    Ok((instructions, boundaries))
+    Ok(instructions)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -652,6 +740,12 @@ impl Default for ExecutionControl {
 
 pub trait Host {
     fn call(&mut self, index: u32, arguments: &[u8], vm: &mut Vm) -> Result<NativeReturn>;
+    /// A cooperative host-iteration budget. Default hosts remain deterministic.
+    fn should_yield(&self) -> bool { false }
+
+    /// Renew an exhausted instruction slice while the host deadline permits.
+    /// Native retry and wait events return to the caller before this boundary.
+    fn renew_instruction_budget(&self, _budget: usize) -> bool { false }
 }
 
 impl<F> Host for F
@@ -1058,6 +1152,10 @@ impl Vm {
         self.control.message.is_some() || self.control.resume_started_at_end.is_some()
     }
 
+    pub fn has_pending_ordinary_resume(&self) -> bool {
+        self.control.resume_started_at_end.is_some()
+    }
+
     pub fn waiting_for_message(&self) -> bool {
         self.control.waiting
     }
@@ -1355,7 +1453,8 @@ impl Vm {
         // alive across that call and refresh the program before the next fetch.
         let mut active_program = self.program.clone();
         let mut instruction_cursor: Option<usize> = None;
-        for _ in 0..budget {
+        let mut instruction_step = 0;
+        while instruction_step < budget {
             let program = active_program.as_ref().ok_or(ScriptError::NoProgram)?;
             if self.instruction_pointer == program.code.len() {
                 return Ok(Step::Halted);
@@ -1366,21 +1465,23 @@ impl Vm {
             {
                 Some(instruction) => instruction,
                 None => {
-                    let index = program
-                        .instructions
-                        .binary_search_by_key(&self.instruction_pointer, |instruction| {
-                            instruction.offset
-                        })
-                        .map_err(|_| ScriptError::InvalidInstruction {
+                    let index = program.instruction_index(self.instruction_pointer)
+                        .ok_or(ScriptError::InvalidInstruction {
                             offset: self.instruction_pointer,
                         })?;
                     instruction_cursor = Some(index);
-                    &program.instructions[index]
+                    program.instructions.get(index)
+                        .filter(|instruction| instruction.offset == self.instruction_pointer)
+                        .ok_or(ScriptError::InvalidInstruction { offset: self.instruction_pointer })?
                 }
             };
             if instruction.opcode == 0x3b {
                 return Ok(Step::Halted);
             }
+            // Leave PC/stack/native arguments untouched at a cooperative yield.
+            if (instruction_step % 64 == 0 || instruction.opcode == NATIVE_CALL_OPCODE)
+                && host.should_yield()
+            { return Ok(Step::Yield); }
             let opcode = instruction.opcode;
             let next_offset = instruction.offset + 1 + instruction.operands.len() * 5;
             let next_index = instruction_cursor.map(|index| index + 1);
@@ -1388,13 +1489,19 @@ impl Vm {
             if let Some(event) = self.execute(instruction, host)? {
                 return Ok(Step::Event(event));
             }
-            if opcode == NATIVE_CALL_OPCODE {
+            if opcode == NATIVE_CALL_OPCODE
+                && !self.program.as_ref().is_some_and(|current| Arc::ptr_eq(program, current))
+            {
                 active_program = self.program.clone();
                 instruction_cursor = None;
             } else if self.instruction_pointer == next_offset {
                 instruction_cursor = next_index;
             } else {
                 instruction_cursor = None;
+            }
+            instruction_step += 1;
+            if instruction_step == budget && host.renew_instruction_budget(budget) {
+                instruction_step = 0;
             }
         }
         Ok(Step::Yield)
@@ -1484,7 +1591,23 @@ impl Vm {
             0x25 => {
                 if a[0].flags.is_address() {
                     let address = self.raw(a[0])?;
-                    self.push_word(self.read_u32(address)?)?;
+                    match self.read_u32(address) {
+                        Ok(value) => self.push_word(value)?,
+                        Err(error @ ScriptError::MemoryOutOfBounds { .. }) => {
+                            match self.storage_location(address, 1) {
+                                Err(ScriptError::MemoryOutOfBounds { .. }) => {
+                                    // The original push handler advances SP without writing
+                                    // when address translation fails. An address popped from
+                                    // the stack therefore survives as the pushed word.
+                                    let end = self.sp.checked_add(4).ok_or(ScriptError::StackOverflow)?;
+                                    self.set_sp(end)?;
+                                }
+                                Ok(_) => return Err(error),
+                                Err(error) => return Err(error),
+                            }
+                        }
+                        Err(error) => return Err(error),
+                    }
                 } else if !a[0].flags.from_stack() {
                     self.push_word(a[0].payload)?;
                 }
@@ -1549,7 +1672,7 @@ impl Vm {
                     top: self.frame_top,
                     parameter_bytes,
                 });
-                self.jump(target)?;
+                self.instruction_pointer = target;
             }
             NATIVE_CALL_OPCODE => {
                 let index = self.value(a[0])?;
@@ -1739,7 +1862,7 @@ impl Vm {
         if result_length > available {
             return Err(ScriptError::ReturnValueUnderflow);
         }
-        let result_bytes = self.memory[self.sp - result_length..self.sp].to_vec();
+        let result_range = self.sp - result_length..self.sp;
         let saved = self
             .frame_base
             .checked_add(parameter_length)
@@ -1795,9 +1918,10 @@ impl Vm {
         if let Some(floor) = self.debug_variable_floors.pop() {
             self.debug.variables.truncate(floor);
         }
-        self.memory[destination..self.sp].copy_from_slice(&result_bytes);
+        self.memory.copy_within(result_range, destination);
         self.sync_stack_view();
-        self.jump(return_pc)
+        self.instruction_pointer = return_pc;
+        Ok(())
     }
 
     fn raw(&mut self, operand: Operand) -> Result<u32> {
@@ -2358,6 +2482,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn frame_work_budget_yields_between_real_native_calls_and_resumes_in_order() {
+        struct Gate { calls: usize, gate: bool }
+        impl Host for Gate {
+            fn call(&mut self, _: u32, _: &[u8], _: &mut Vm) -> Result<NativeReturn> {
+                self.calls += 1;
+                Ok(NativeReturn::Continue)
+            }
+            fn should_yield(&self) -> bool { self.gate && self.calls != 0 }
+        }
+        let mut code = Vec::new();
+        for _ in 0..2 {
+            code.push(NATIVE_CALL_OPCODE);
+            for value in [0, 0] { let operand = Operand::immediate(value);
+                code.push(operand.flags.bits()); code.extend_from_slice(&operand.payload.to_le_bytes()); }
+        }
+        code.push(0x3b);
+        let mut vm = Vm::from_program(KcsProgram::from_code(&code, vec![0; 64], 32).unwrap()).unwrap();
+        let mut host = Gate { calls: 0, gate: true };
+        assert_eq!(vm.run(&mut host, 1000).unwrap(), Step::Yield);
+        assert_eq!(host.calls, 1);
+        assert_eq!(vm.instruction_pointer, 11);
+        host.gate = false;
+        assert_eq!(vm.run(&mut host, 1000).unwrap(), Step::Halted);
+        assert_eq!(host.calls, 2);
+    }
+
+    #[test]
+    fn address_push_preserves_the_stack_slot_for_unmapped_addresses() {
+        let mut host = TestHost { result: NativeReturn::Continue, calls: Vec::new() };
+        for (address, expected) in [(4, 42), (0xb4972c, 0xb4972c)] {
+            let mut code = Vec::new();
+            instruction(&mut code, 0x25, &[immediate(address)]);
+            instruction(&mut code, 0x25, &[Operand::new(0x73, 0)]);
+            code.push(0x3b);
+            let mut vm = Vm::from_program(KcsProgram::from_code(&code, vec![0; 32], 16).unwrap()).unwrap();
+            vm.write(4, &42u32.to_le_bytes()).unwrap();
+            assert_eq!(vm.run(&mut host, 8).unwrap(), Step::Halted);
+            assert_eq!(vm.stack_bits().collect::<Vec<_>>(), vec![expected]);
+        }
+
+        let mut code = Vec::new();
+        instruction(&mut code, 0x25, &[Operand::new(0x13, 0xb4972c)]);
+        code.push(0x3b);
+        let mut vm = Vm::from_program(KcsProgram::from_code(&code, vec![0; 32], 16).unwrap()).unwrap();
+        vm.write(32, &91u32.to_le_bytes()).unwrap();
+        assert_eq!(vm.run(&mut host, 8).unwrap(), Step::Halted);
+        assert_eq!(vm.stack_bits().collect::<Vec<_>>(), vec![91]);
+
+        let mut code = Vec::new();
+        instruction(&mut code, 0x25, &[Operand::new(0x13, 47)]);
+        code.push(0x3b);
+        let mut vm = Vm::from_program(KcsProgram::from_code(&code, vec![0; 32], 16).unwrap()).unwrap();
+        assert!(matches!(vm.run(&mut host, 8), Err(ScriptError::MemoryOutOfBounds { address: 47, length: 4 })));
+    }
+
+    #[test]
     fn compressed_containers_require_the_checksum_and_complete_input() {
         let empty = [0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01];
         assert_eq!(inflate_exact("KCS", &empty, 0).unwrap(), Vec::<u8>::new());
@@ -2439,6 +2619,71 @@ mod tests {
 
     fn program(code: &[u8]) -> KcsProgram {
         KcsProgram::from_code(code, vec![0; 128], 512).unwrap()
+    }
+
+    #[test]
+    fn legacy_cst_command_survives_argument_push_after_read() {
+        let imm = Operand::immediate;
+        let local = imm(0x14);
+        let context = Operand::new(0x06, 0);
+        let mut code = Vec::new();
+        instruction(&mut code, 0x25, &[imm(64)]);
+        instruction(&mut code, 0x2a, &[imm(18), imm(4)]);
+        code.push(0x3b);
+        instruction(&mut code, 0x31, &[imm(4)]);
+        let buffer = code.len();
+        instruction(&mut code, 0x31, &[imm(0x80)]);
+        instruction(&mut code, 0x25, &[imm(0x30)]);
+        code.push(0x33);
+        let branch = code.len() as u32 + 11;
+        instruction(&mut code, 0x34, &[imm(0x30), imm(branch)]);
+        instruction(&mut code, 0x3e, &[context, imm(0)]);
+        instruction(&mut code, 0x25, &[Operand::new(0x53, 0)]);
+        instruction(&mut code, 0x3d, &[local]);
+        for offset in [0x24, 0x28] {
+            instruction(&mut code, 0x3e, &[context, Operand::new(0x23, offset)]);
+            instruction(&mut code, 0x25, &[Operand::new(0x73, offset)]);
+        }
+        instruction(&mut code, 0x2b, &[imm(327), imm(16)]);
+        code.push(0x3c);
+        instruction(&mut code, 0x3d, &[local]);
+        let expand = code.len();
+        instruction(&mut code, 0x2b, &[imm(278), imm(4)]);
+        code.push(0x3c);
+        instruction(&mut code, 0x3d, &[imm(0)]);
+        instruction(&mut code, 0x25, &[Operand::new(0xf1, 0)]);
+        instruction(&mut code, 0x3d, &[local]);
+        for address in [4, 8] {
+            instruction(&mut code, 0x25, &[imm(address)]);
+        }
+        instruction(&mut code, 0x2b, &[imm(45), imm(16)]);
+        code.push(0x3c);
+        instruction(&mut code, 0x2c, &[imm(0), imm(4)]);
+
+        let mut command = b"bg 4 quake".to_vec();
+        command.extend(b" 5,-10,-4".repeat(26));
+        command.push(0);
+        let mut vm = Vm::from_program(KcsProgram::from_code(&code, vec![0; 512], 0x2800).unwrap()).unwrap();
+        let mut host = |index, args: &[u8], vm: &mut Vm| {
+            let address = |offset| u32::from_le_bytes(args[offset..offset + 4].try_into().unwrap());
+            match index {
+                327 => vm.write(address(4), &command)?,
+                278 => assert_eq!(vm.read_string(address(0))?, command[..command.len() - 1]),
+                45 => {
+                    let mut text = vm.read_string(address(4))?;
+                    text.push(0);
+                    vm.write(address(0), &text)?;
+                }
+                _ => unreachable!(),
+            }
+            Ok(NativeReturn::Continue)
+        };
+        assert_eq!(vm.run(&mut host, 100).unwrap(), Step::Halted);
+        assert_eq!(vm.read(64, command.len()).unwrap(), command);
+
+        code[expand + 2..expand + 6].copy_from_slice(&279_u32.to_le_bytes());
+        let unrelated = KcsProgram::from_code(&code, vec![0; 512], 0x2800).unwrap();
+        assert_eq!(unrelated.instruction_at(buffer).unwrap().operands, [imm(0x80)]);
     }
 
     fn sample_root() -> Option<PathBuf> {
@@ -2970,6 +3215,27 @@ mod tests {
         assert_eq!(vm.program().unwrap().code, replacement);
         assert_eq!(vm.instruction_pointer, 6);
         assert_eq!(vm.stack_bits().collect::<Vec<_>>(), vec![42]);
+    }
+
+    #[test]
+    fn instruction_lookup_preserves_boundaries_across_pages() {
+        let mut code = vec![0; 63];
+        instruction(&mut code, 0x29, &[immediate(70)]);
+        code.extend([0, 0x3b]);
+        let parsed = program(&code);
+        assert_eq!(parsed.instruction_at(63).unwrap().opcode, 0x29);
+        assert!((64..69).all(|offset| !parsed.is_instruction_boundary(offset)));
+        assert_eq!(parsed.instruction_at(69).unwrap().opcode, 0);
+        assert!(parsed.is_instruction_boundary(code.len()));
+        assert!(parsed.instruction_at(code.len()).is_none());
+        let mut vm = Vm::from_program(parsed).unwrap();
+        let mut host = TestHost { result: NativeReturn::Continue, calls: Vec::new() };
+        assert_eq!(vm.run(&mut host, 128).unwrap(), Step::Halted);
+        assert_eq!(vm.instruction_pointer, 70);
+
+        code[65..69].copy_from_slice(&64u32.to_le_bytes());
+        assert!(matches!(KcsProgram::from_code(&code, Vec::new(), 0),
+            Err(ScriptError::InvalidJump { target: 64 })));
     }
 
     #[test]

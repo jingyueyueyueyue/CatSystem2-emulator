@@ -1,10 +1,12 @@
 //! Bounded, fixed-endian serde wire for the versioned host graph. Map keys
 //! retain their actual type (including resource-name bytes and tuple keys).
-//! Structs use declaration order; changing their layout requires a graph version.
-use serde::{Deserialize, Serialize, de, ser};
+//! Structs use declaration order. Defaults on the FES driver allow trailing
+//! fields to be added without invalidating earlier driver checkpoints.
+use serde::{Serialize, de, ser};
 use std::fmt;
+use std::ops::RangeInclusive;
 
-const LIMIT: usize = super::MAX_GRAPH_BYTES;
+const WORK_LIMIT: usize = super::MAX_COMPONENT_BYTES;
 #[derive(Debug)]
 pub(super) struct Error(String);
 impl fmt::Display for Error {
@@ -16,31 +18,34 @@ impl de::Error for Error { fn custom<T: fmt::Display>(value: T) -> Self { Self(v
 type Result<T> = std::result::Result<T, Error>;
 fn bad() -> Error { Error("invalid or excessive host graph wire".into()) }
 
-pub(super) fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
-    let mut writer = Writer { bytes: Vec::new(), depth: 0 };
+pub(super) fn encode<T: Serialize>(value: &T, prefix: &[u8], limit: usize) -> Result<Vec<u8>> {
+    let mut writer = Writer { bytes: Vec::new(), depth: 0, limit };
+    writer.put(prefix)?;
     value.serialize(&mut writer)?;
     Ok(writer.bytes)
 }
-pub(super) fn decode<T: de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
-    if bytes.len() > LIMIT { return Err(bad()); }
+pub(super) fn decode<T: de::DeserializeOwned>(bytes: &[u8], limit: usize) -> Result<T> {
+    if bytes.len() > limit { return Err(bad()); }
     let mut reader = Reader { bytes, depth: 0, work: 0 };
     let value = T::deserialize(&mut reader)?;
     if !reader.bytes.is_empty() { return Err(bad()); }
     Ok(value)
 }
 
-struct Writer { bytes: Vec<u8>, depth: usize }
+struct Writer { bytes: Vec<u8>, depth: usize, limit: usize }
 impl Writer {
     fn put(&mut self, bytes: &[u8]) -> Result<()> {
-        if self.bytes.len().checked_add(bytes.len()).is_none_or(|len| len > LIMIT) { return Err(bad()); }
+        if self.bytes.len().checked_add(bytes.len()).is_none_or(|len| len > self.limit) {
+            return Err(Error(format!("host graph wire exceeds {} MiB", self.limit / (1024 * 1024))));
+        }
+        self.bytes.try_reserve(bytes.len()).map_err(|error| Error(error.to_string()))?;
         self.bytes.extend_from_slice(bytes); Ok(())
     }
     fn count(&mut self, len: usize) -> Result<()> {
-        if len > LIMIT { return Err(bad()); }
         self.put(&u32::try_from(len).map_err(|_| bad())?.to_le_bytes())
     }
     fn compound(&mut self, len: usize, map: bool) -> Result<Compound<'_>> {
-        if self.depth >= 128 { return Err(bad()); }
+        if len > WORK_LIMIT || self.depth >= 128 { return Err(bad()); }
         self.count(len)?; self.depth += 1;
         Ok(Compound { writer: self, remaining: len.checked_mul(if map { 2 } else { 1 }).ok_or_else(bad)? })
     }
@@ -127,17 +132,19 @@ impl ser::SerializeStructVariant for Compound<'_> {
 struct Reader<'de> { bytes: &'de [u8], depth: usize, work: usize }
 impl<'de> Reader<'de> {
     fn take(&mut self, length: usize) -> Result<&'de [u8]> {
-        self.work = self.work.checked_add(1).filter(|&work| work <= LIMIT).ok_or_else(bad)?;
+        self.work = self.work.checked_add(1).filter(|&work| work <= WORK_LIMIT).ok_or_else(bad)?;
         let (head, tail) = self.bytes.split_at_checked(length).ok_or_else(bad)?;
         self.bytes = tail; Ok(head)
     }
     fn count(&mut self) -> Result<usize> {
         let len = u32::from_le_bytes(self.take(4)?.try_into().map_err(|_| bad())?) as usize;
-        if len > LIMIT { return Err(bad()); } Ok(len)
+        Ok(len)
     }
-    fn sequence<V: de::Visitor<'de>>(&mut self, visitor: V, expected: Option<usize>, map: bool) -> Result<V::Value> {
+    fn sequence<V: de::Visitor<'de>>(
+        &mut self, visitor: V, expected: Option<RangeInclusive<usize>>, map: bool,
+    ) -> Result<V::Value> {
         let len = self.count()?;
-        if expected.is_some_and(|expected| expected != len) || self.depth >= 128 { return Err(bad()); }
+        if len > WORK_LIMIT || expected.is_some_and(|expected| !expected.contains(&len)) || self.depth >= 128 { return Err(bad()); }
         self.depth += 1;
         let mut access = Access { reader: self, left: len.checked_mul(if map { 2 } else { 1 }).ok_or_else(bad)? };
         let result = if map { visitor.visit_map(&mut access) } else { visitor.visit_seq(&mut access) };
@@ -208,10 +215,22 @@ impl<'de> de::Deserializer<'de> for &mut Reader<'de> {
     fn deserialize_unit_struct<V: de::Visitor<'de>>(self, _: &'static str, visitor: V) -> Result<V::Value> { visitor.visit_unit() }
     fn deserialize_newtype_struct<V: de::Visitor<'de>>(self, _: &'static str, visitor: V) -> Result<V::Value> { visitor.visit_newtype_struct(self) }
     fn deserialize_seq<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value> { self.sequence(visitor, None, false) }
-    fn deserialize_tuple<V: de::Visitor<'de>>(self, len: usize, visitor: V) -> Result<V::Value> { self.sequence(visitor, Some(len), false) }
-    fn deserialize_tuple_struct<V: de::Visitor<'de>>(self, _: &'static str, len: usize, visitor: V) -> Result<V::Value> { self.sequence(visitor, Some(len), false) }
+    fn deserialize_tuple<V: de::Visitor<'de>>(self, len: usize, visitor: V) -> Result<V::Value> { self.sequence(visitor, Some(len..=len), false) }
+    fn deserialize_tuple_struct<V: de::Visitor<'de>>(self, _: &'static str, len: usize, visitor: V) -> Result<V::Value> { self.sequence(visitor, Some(len..=len), false) }
     fn deserialize_map<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value> { self.sequence(visitor, None, true) }
-    fn deserialize_struct<V: de::Visitor<'de>>(self, _: &'static str, fields: &'static [&'static str], visitor: V) -> Result<V::Value> { self.sequence(visitor, Some(fields.len()), false) }
+    fn deserialize_struct<V: de::Visitor<'de>>(
+        self, name: &'static str, fields: &'static [&'static str], visitor: V,
+    ) -> Result<V::Value> {
+        let len = fields.len();
+        // Six trailing FES driver fields were appended to the original graph
+        // layout. Their serde defaults decode checkpoints written before them.
+        let minimum = match name {
+            "FesScriptDriver" => len.saturating_sub(6),
+            "BacklogSnapshot" => len.saturating_sub(1),
+            _ => len,
+        };
+        self.sequence(visitor, Some(minimum..=len), false)
+    }
     fn deserialize_enum<V: de::Visitor<'de>>(self, _: &'static str, _: &'static [&'static str], visitor: V) -> Result<V::Value> {
         let index = u32::from_le_bytes(self.take(4)?.try_into().map_err(|_| bad())?);
         visitor.visit_enum(Enum { reader: self, index })
@@ -232,6 +251,6 @@ impl<'de> de::VariantAccess<'de> for &mut Reader<'de> {
     type Error = Error;
     fn unit_variant(self) -> Result<()> { Ok(()) }
     fn newtype_variant_seed<T: de::DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value> { seed.deserialize(self) }
-    fn tuple_variant<V: de::Visitor<'de>>(self, len: usize, visitor: V) -> Result<V::Value> { self.sequence(visitor, Some(len), false) }
-    fn struct_variant<V: de::Visitor<'de>>(self, fields: &'static [&'static str], visitor: V) -> Result<V::Value> { self.sequence(visitor, Some(fields.len()), false) }
+    fn tuple_variant<V: de::Visitor<'de>>(self, len: usize, visitor: V) -> Result<V::Value> { self.sequence(visitor, Some(len..=len), false) }
+    fn struct_variant<V: de::Visitor<'de>>(self, fields: &'static [&'static str], visitor: V) -> Result<V::Value> { self.sequence(visitor, Some(fields.len()..=fields.len()), false) }
 }

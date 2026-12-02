@@ -121,6 +121,7 @@ pub(super) fn command(
         b"getpos" => &[-1, -1, -1], b"next" | b"disp" => &[1], b"rev" => &[-1],
         b"blockcolor" => &[0, 0], b"linecolor" => &[0, -1, -1, -1],
         b"lineinfo" | b"pathinfo" => &[0, 0, 0], b"blockinfo" => &[0, -1, -1, -1, -1],
+        b"strid" => &[-1, -1, -1],
         b"draw" => &[], b"layout" if palette.is_some() => &[0; 9],
         // The host-facing path handles remake before borrowing the stores.
         b"remake" => bail!("LOGSTRING remake bypassed its resource receiver"),
@@ -198,6 +199,17 @@ pub(super) fn command(
                 });
                 for (slot, value) in values[1..].iter().zip(result) { write_shared(shared, *slot, value); }
             }
+            b"strid" => {
+                let row_index = values[0] as usize;
+                let identifier_key = values[1];
+                let identifier = if row_index < state.count && identifier_key != -1 {
+                    state.rows.get(row_index).filter(|row| row.configured)
+                        .map_or(0, |row| row.message.identifier(identifier_key))
+                } else {
+                    0
+                };
+                write_shared(shared, values[2], identifier as i32);
+            }
             b"layout" => {
                 let mut colors = [0xff00_0000; 3];
                 for (i, value) in values.iter().enumerate() { colors[i / 3] |= (*value as u8 as u32) << (i % 3 * 8); }
@@ -243,6 +255,7 @@ pub(super) fn update(
     bank: &mut TextBank, next_surface: &mut i32, device: &mut DesktopMessageDevice,
     view: &FesTaskView, runtime: &FesRuntime, name: &[u8], index: i32,
     backlogs: &BTreeMap<u32, Backlog>, resources: &cs2_runtime::ResourceIndex, legacy_gbk: bool,
+    mut warn: impl FnMut(String),
 ) -> Result<()> {
     let mut state = bank.log.take().unwrap();
     let result = (|| -> Result<()> {
@@ -317,7 +330,34 @@ pub(super) fn update(
                         };
                     }
                 }
-                row.replace_with_codec(text, row_gbk)?;
+                let encoding = log.and_then(|log| log.segment_for_row(line_index))
+                    .map(|(_, encoding)| encoding).unwrap_or_default();
+                let fallback = match row.message.encoding() {
+                        MessageEncoding::Unicode => ScriptTextEncoding::Utf8,
+                        MessageEncoding::Cp932 if row_gbk => ScriptTextEncoding::Gbk,
+                        MessageEncoding::Cp932 => ScriptTextEncoding::Cp932,
+                };
+                let prefix = log.and_then(|log| log.name_prefix_for_row(line_index)).unwrap_or_default();
+                let mut report_decode = |codec: ScriptTextEncoding, bad_at: Option<usize>, offset: usize| {
+                    if let Some(bad_at) = bad_at {
+                        let source = info.and_then(|(_, segment)| log?.sources().get(segment.source as usize));
+                        warn(format!("LOGSTRING source={:?} input={:?} row={line_index} codec={codec:?} bad_at={}",
+                            source.map(|name| String::from_utf8_lossy(name)), info.map(|(_, segment)| segment.input), offset + bad_at));
+                    }
+                };
+                let mut decoded = String::new();
+                if !prefix.is_empty() {
+                    let codec = encoding.name.unwrap_or(fallback);
+                    let (name, bad_at) = log.unwrap().decode_name(prefix, codec);
+                    report_decode(codec, bad_at, 0);
+                    decoded = name;
+                }
+                let codec = encoding.body.unwrap_or(fallback);
+                let (body, bad_at) = codec.decode_message(&text[prefix.len()..]);
+                report_decode(codec, bad_at, prefix.len());
+                decoded.push_str(&body);
+                let bytes = if row.message.encoding() == MessageEncoding::Unicode { decoded.as_bytes() } else { text };
+                row.replace_text(bytes, false, Some(&decoded))?;
                 row.draw = Some(u32::MAX);
             }
         }
@@ -337,4 +377,70 @@ pub(super) fn update(
     })();
     bank.log = Some(state);
     result
+}
+
+#[test]
+fn history_strid_reads_the_rendered_viewport_row() -> Result<()> {
+    use cs2_script::{FesDocument, FesExecutionContext};
+
+    let temp = std::env::temp_dir().join(format!("cs2-history-strid-{}", std::process::id()));
+    std::fs::create_dir(&temp)?;
+    let resources = cs2_runtime::ResourceIndex::scan(&temp);
+    std::fs::remove_dir(&temp)?;
+    let resources = resources?;
+    let document = FesDocument { sections: Vec::new() };
+    let runtime = FesRuntime::new(document.clone());
+    let mut driver = FesScriptDriver::new(&document)?;
+    let view = FesTaskView { id: 1, parent: 0, context: Vec::new(), list: None, now: 1, paused: 0 };
+    let mut backlog = Backlog::new(Default::default())?;
+    for (input, text) in [(1, b"\\id0:41\\id0:99".as_slice()), (2, b"\\id0:42"), (3, b"\\id3:43")] {
+        assert!(backlog.append(b"scene/fixture.cst", input, b"", text, 0, 0, 0)?);
+    }
+    let backlogs = BTreeMap::from([(7, backlog)]);
+
+    for kind in [b"LOGSTRING".as_slice(), b"LOGSTRING8"] {
+        let mut device = DesktopMessageDevice::default();
+        let mut store = FesTextStore::default();
+        let key = (view.id, b"history".to_vec(), 0);
+        store.create(view.id, &FesObjectDefinition {
+            offset: 0, name: key.1.clone(), kind: kind.to_vec(), bank_expression: None, banks: 1,
+        }, &defaults(), &mut device)?;
+        store.banks.get_mut(&key).unwrap().log.as_mut().unwrap().set_count(2)?;
+        let mut run_command = |store: &mut FesTextStore, source: &[u8]| -> Result<i32> {
+            let command_source = FesDriverCommand {
+                offset: 0,
+                parameters: source.split(|&byte| byte == b' ').map(<[u8]>::to_vec).collect(),
+                source: source.to_vec(),
+                context: FesExecutionContext {
+                    block: Vec::new(), position: 0, local: Vec::new(), current: 0,
+                },
+                object_event: None,
+            };
+            let mut shared = ExpressionState::new(1);
+            shared.shared[0] = -100;
+            assert!(command(store, std::slice::from_ref(&key), &command_source, &mut driver,
+                &mut shared, &backlogs, false)?);
+            Ok(shared.shared[0])
+        };
+        let mut redraw = |store: &mut FesTextStore| -> Result<()> {
+            update(store.banks.get_mut(&key).unwrap(), &mut store.next_surface, &mut device,
+                &view, &runtime, b"history", 0, &backlogs, &resources, false, |_| {})
+        };
+
+        assert_eq!(run_command(&mut store, b"history strid 0 0 0")?, 0);
+        run_command(&mut store, b"history setlog 7")?;
+        run_command(&mut store, b"history draw")?;
+        redraw(&mut store)?;
+        assert_eq!(run_command(&mut store, b"history strid 0 0 0")?, 42);
+        assert_eq!(run_command(&mut store, b"history strid 1 3 0")?, 43);
+        assert_eq!(run_command(&mut store, b"history strid 1 0 0")?, 0);
+        assert_eq!(run_command(&mut store, b"history strid -1 0 0")?, 0);
+        assert_eq!(run_command(&mut store, b"history strid 2 0 0")?, 0);
+        assert_eq!(run_command(&mut store, b"history strid 0 0")?, -100);
+        run_command(&mut store, b"history pos 0")?;
+        redraw(&mut store)?;
+        assert_eq!(run_command(&mut store, b"history strid 0 0 0")?, 41);
+        assert_eq!(run_command(&mut store, b"history strid 1 0 0")?, 42);
+    }
+    Ok(())
 }

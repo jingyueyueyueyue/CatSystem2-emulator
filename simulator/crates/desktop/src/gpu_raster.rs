@@ -8,7 +8,7 @@ use cs2_renderer::{BlendMode, Canvas, CanvasReadback, FrameAsset, FramePixelIden
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use super::perf_detail::{GpuDecision, ReadbackKind, ReadbackTimer, list_gpu_decision};
 use super::canvas_native::VramOverflow;
 use super::native_tasks::WipeStep;
@@ -17,22 +17,100 @@ use super::native_tasks::WipeStep;
 #[path = "gpu_raster_present.rs"]
 mod present;
 #[cfg(target_os = "android")]
-pub(super) use present::{candidate as surface_candidate, detach, display_stats, present_canvas, set_display_stats_enabled};
+#[path = "gpu_raster_memory.rs"]
+mod memory;
+#[cfg(target_os = "android")]
+pub(super) use memory::maintain as maintain_android_memory;
+#[cfg(target_os = "android")]
+pub(super) use present::{PresentationDevice, candidate as surface_candidate, detach, display_stats, present_canvas, set_display_stats_enabled};
+
+// wgpu 27 keeps validation scopes on the device stack. Cold shader creation
+// and Surface setup must pair their push/pop across the two Android threads.
+// Normal frame encoding and submission never acquire this lock.
+#[cfg(target_os = "android")]
+fn lock_validation_scope() -> std::sync::MutexGuard<'static, ()> {
+    static VALIDATION_SCOPE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    VALIDATION_SCOPE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(target_os = "android")]
+static SURFACE_CONFIGURATION: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+fn submit_gpu_commands(
+    queue: &wgpu::Queue, commands: impl IntoIterator<Item = wgpu::CommandBuffer>,
+) -> wgpu::SubmissionIndex {
+    #[cfg(target_os = "android")]
+    let _configuration = SURFACE_CONFIGURATION.read().unwrap_or_else(|error| error.into_inner());
+    queue.submit(commands)
+}
 
 #[path = "gpu_emote.rs"]
 mod emote_raster;
+
+#[path = "gpu_scene_triangles.rs"]
+mod scene_triangles;
+pub(super) use scene_triangles::{SceneTriangle, SceneVertex, draw_scene_triangles};
+
+#[derive(Clone, Copy)]
+struct SceneDrawContext {
+    task: u32,
+    kind: u32,
+    renderer: &'static str,
+}
+
+thread_local! {
+    static SCENE_DRAW: Cell<SceneDrawContext> = const { Cell::new(SceneDrawContext {
+        task: 0, kind: 0, renderer: "unspecified",
+    }) };
+}
+
+pub(super) struct SceneDrawScope(SceneDrawContext);
+impl Drop for SceneDrawScope {
+    fn drop(&mut self) { SCENE_DRAW.with(|scope| scope.set(self.0)); }
+}
+
+pub(super) fn scene_draw_scope(task: u32, kind: u32) -> SceneDrawScope {
+    SCENE_DRAW.with(|scope| SceneDrawScope(scope.replace(SceneDrawContext {
+        task, kind, renderer: "scene_node",
+    })))
+}
+
+pub(super) fn scene_renderer_scope(renderer: &'static str) -> SceneDrawScope {
+    SCENE_DRAW.with(|scope| {
+        let mut context = scope.get();
+        context.renderer = renderer;
+        SceneDrawScope(scope.replace(context))
+    })
+}
+
+fn scene_context() -> String {
+    SCENE_DRAW.with(|scope| {
+        let context = scope.get();
+        format!("task={} kind={} renderer={}", context.task, context.kind, context.renderer)
+    })
+}
+
+pub(super) fn scene_cpu_fallback(reason: &str) {
+    static REPORTED: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
+    let message = format!("draw=scene_triangles backend=cpu {} reason={reason}", scene_context());
+    if let Ok(mut reported) = REPORTED.lock() && reported.len() < 128 && reported.insert(message.clone()) {
+        report(&message);
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RasterStatus {
     NotCreated,
     Ready,
     Disabled,
+    Recovering,
     InitializationFailed,
 }
 
 thread_local! {
     static RASTER: RefCell<Option<Raster>> = const { RefCell::new(None) };
     static RASTER_STATUS: Cell<RasterStatus> = const { Cell::new(RasterStatus::NotCreated) };
+    static DEVICE_RETRY_AT: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 fn set_raster_status(status: RasterStatus) {
@@ -44,6 +122,7 @@ fn missing_emote_raster_reason(status: RasterStatus) -> &'static str {
         RasterStatus::NotCreated => "Raster has not been created",
         RasterStatus::Ready => "Raster slot is empty despite ready status",
         RasterStatus::Disabled => "Raster is disabled or was discarded after a device error",
+        RasterStatus::Recovering => "Raster is waiting to rebuild a lost device",
         RasterStatus::InitializationFailed => "Raster initialization failed",
     }
 }
@@ -52,44 +131,129 @@ pub(super) fn emote_missing_raster_reason() -> &'static str {
     RASTER_STATUS.with(|status| missing_emote_raster_reason(status.get()))
 }
 
-pub(super) fn enable() {
-    RASTER.with_borrow_mut(|slot| {
-        *slot = match Raster::new() {
-            Ok(raster) => {
-                set_raster_status(RasterStatus::Ready);
-                Some(raster)
+pub(super) fn enable() -> bool {
+    DEVICE_RETRY_AT.set(None);
+    #[cfg(target_os = "android")]
+    memory::clear_recovery();
+    let raster = match Raster::new() {
+        Ok(mut raster) => {
+            if raster.direct_output_enabled() {
+                // Device startup is outside the first particle or movie frame.
+                let _ = raster.prepare_scene_triangles("prewarm");
+                raster.prewarm_pose_jobs();
             }
-            Err(error) => {
-                set_raster_status(RasterStatus::InitializationFailed);
-                report(&format!("backend=cpu reason={error:#}"));
-                None
-            }
-        };
-    });
+            set_raster_status(RasterStatus::Ready);
+            Some(raster)
+        }
+        Err(error) => {
+            set_raster_status(RasterStatus::InitializationFailed);
+            report(&format!("backend=cpu reason={error:#}"));
+            None
+        }
+    };
+    let ready = raster.is_some();
+    drop(RASTER.replace(raster));
+    ready
 }
 
 #[cfg(windows)]
 pub(super) fn disable() {
+    DEVICE_RETRY_AT.set(None);
     let raster = RASTER.with_borrow_mut(Option::take);
     set_raster_status(RasterStatus::Disabled);
     drop(raster);
 }
 
+pub(super) fn maintain_device(at_frame_boundary: bool) {
+    const RETRY: Duration = Duration::from_millis(500);
+    let now = Instant::now();
+    let lost = RASTER.with_borrow_mut(|slot| {
+        if slot.as_ref().is_some_and(|raster| raster.failed.load(Ordering::Relaxed)) {
+            return slot.take();
+        }
+        None
+    });
+    if lost.is_some() {
+        set_raster_status(RasterStatus::Recovering);
+        DEVICE_RETRY_AT.set(Some(now + RETRY));
+        report("gpu_raster_recovery reason=device_lost state=scheduled");
+    }
+    drop(lost);
+    if at_frame_boundary && DEVICE_RETRY_AT.get().is_some_and(|deadline| now >= deadline) {
+        if enable() {
+            report("gpu_raster_recovery reason=device_lost state=ready");
+        } else {
+            set_raster_status(RasterStatus::Recovering);
+            DEVICE_RETRY_AT.set(Some(Instant::now() + Duration::from_secs(2)));
+        }
+    }
+}
+
 pub(super) fn available() -> bool {
-    RASTER.with_borrow(|slot| slot.is_some())
+    RASTER.with_borrow(|slot| slot.as_ref().is_some_and(|raster| !raster.failed.load(Ordering::Relaxed)))
+}
+
+#[cfg(windows)]
+thread_local! {
+    static DEFER_SCENE_READBACK: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(windows)]
+pub(super) fn windows_device_output_requested() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("CS2_REPLAY_DEVICE_OUTPUT").is_some_and(|value| value == "1"))
+}
+
+#[cfg(windows)]
+pub(super) fn deferred_scene_readback_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| !std::env::var_os("CS2_SCENE_DEFER_READBACK").is_some_and(|value| value == "0"))
+        && available()
+}
+
+#[cfg(windows)]
+pub(super) fn discard_scene_plane_output() {
+    RASTER.with_borrow_mut(|slot| {
+        if let Some(raster) = slot.as_mut() {
+            raster.previous_planes = None;
+        }
+    });
+}
+
+#[cfg(windows)]
+pub(super) struct DeferredSceneReadback(bool);
+
+#[cfg(windows)]
+impl DeferredSceneReadback {
+    pub(super) fn begin() -> Self { Self(DEFER_SCENE_READBACK.replace(true)) }
+    pub(super) fn active() -> bool { DEFER_SCENE_READBACK.get() }
+}
+
+#[cfg(windows)]
+impl Drop for DeferredSceneReadback {
+    fn drop(&mut self) { DEFER_SCENE_READBACK.set(self.0); }
 }
 
 pub(super) use emote_raster::{
     begin_emote_batch, blend_emote, draw_emote, expand_emote_surface, mix_emote_surfaces,
     draw_emote_surface, prepare_emote_poses, prepare_emote_surfaces, prewarm_emote, stage_emote_model,
+    tint_emote_surface, PoseScheduler, ScenePose, ScenePoseContext, pose_jobs_available,
+    protect_emote_models,
 };
+#[cfg(windows)]
+pub(super) use emote_raster::loading_emote_atlas_ready;
+#[cfg(test)]
+pub(super) use emote_raster::PoseTestGate;
 
 pub(super) fn textured_planes_requested() -> bool {
     // Device sampling uses f32. Keep the f64 path available for pixel comparisons.
     #[cfg(target_os = "android")]
     return !android_property(c"debug.cs2.textured_planes", |value| value == b"0").unwrap_or(false);
     #[cfg(windows)]
-    return std::env::var("CS2_GPU_TEXTURED_PLANES").as_deref() == Ok("1");
+    return std::env::var_os("CS2_GPU_TEXTURED_PLANES").map_or_else(
+        || RASTER.with_borrow(|slot| slot.as_ref().is_some_and(Raster::direct_output_enabled)),
+        |value| value == "1",
+    );
 }
 
 #[cfg(windows)]
@@ -104,7 +268,7 @@ pub(super) fn emote_requested() -> bool {
 
 #[cfg(windows)]
 fn emote_device_blend_requested() -> bool {
-    std::env::var_os("CS2_EMOTE_DEVICE_BLEND").is_some_and(|value| value == "1")
+    !std::env::var_os("CS2_EMOTE_DEVICE_BLEND").is_some_and(|value| value == "0")
 }
 
 #[cfg(target_os = "android")]
@@ -112,15 +276,19 @@ fn emote_device_blend_requested() -> bool {
     !android_property(c"debug.cs2.emote_device_blend", |value| value == b"0").unwrap_or(false)
 }
 
-#[cfg(windows)]
 pub(super) fn emote_batch_requested() -> bool {
-    std::env::var_os("CS2_EMOTE_BATCH").is_some_and(|value| value == "1")
-        && emote_device_blend_requested()
+    available() && emote_batch_configured()
+}
+
+#[cfg(windows)]
+fn emote_batch_configured() -> bool {
+    emote_device_blend_requested()
+        && !std::env::var_os("CS2_EMOTE_BATCH").is_some_and(|value| value == "0")
 }
 
 #[cfg(target_os = "android")]
-pub(super) fn emote_batch_requested() -> bool {
-    available() && emote_device_blend_requested()
+fn emote_batch_configured() -> bool {
+    emote_device_blend_requested()
         && !android_property(c"debug.cs2.single_barrier", |value| value == b"0").unwrap_or(false)
 }
 
@@ -389,8 +557,6 @@ pub(super) fn draw_job(target: &mut Canvas, job: RasterJob<'_>) -> bool {
             Err(error) => {
                 note(GpuDecision::DispatchFailed);
                 report(&format!("draw={label} backend=cpu reason={error:#}"));
-                set_raster_status(RasterStatus::Disabled);
-                *slot = None;
                 false
             }
         }
@@ -473,8 +639,6 @@ pub(super) fn draw_list_group(canvas: &mut Canvas, draws: &[RasterJob<'_>]) -> b
             Ok(false) => false,
             Err(error) => {
                 report(&format!("draw=list_span_batch backend=cpu reason={error:#}"));
-                set_raster_status(RasterStatus::Disabled);
-                *slot = None;
                 false
             }
         }
@@ -540,8 +704,6 @@ pub(super) fn draw_plane_group(canvas: &mut Canvas, draws: &[RasterJob<'_>]) -> 
             Ok(false) => false,
             Err(error) => {
                 report(&format!("draw=plane_group backend=cpu reason={error:#}"));
-                set_raster_status(RasterStatus::Disabled);
-                *slot = None;
                 false
             }
         }
@@ -553,6 +715,8 @@ struct Raster {
     instance: wgpu::Instance,
     #[cfg(target_os = "android")]
     adapter: wgpu::Adapter,
+    #[cfg(target_os = "android")]
+    memory: memory::MemoryMaintenance,
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::ComputePipeline,
@@ -566,6 +730,8 @@ struct Raster {
     sources: VecDeque<CachedTexture>,
     atlas: Option<AtlasTexture>,
     source_bytes: usize,
+    packed_readback_retry_at: Option<Instant>,
+    readback_buffers: Arc<ReadbackBuffers>,
     full_target: Option<([u32; 2], usize)>,
     target: Arc<wgpu::Buffer>,
     spares: Vec<Arc<wgpu::Buffer>>,
@@ -573,6 +739,7 @@ struct Raster {
     readback: wgpu::Buffer,
     timing: Option<GpuTiming>,
     emote: Option<emote_raster::EmoteRaster>,
+    scene_triangles: Option<Result<scene_triangles::SceneRaster, String>>,
     reported_emote_result: Option<bool>,
     emote_initialization_failed: bool,
     scratch: Vec<u8>,
@@ -585,10 +752,20 @@ struct Raster {
     reported_atlas_fallback: bool,
     #[cfg(all(test, windows))]
     test_direct_output: bool,
-    #[cfg(target_os = "android")]
-    presenter: Option<present::Presenter>,
-    #[cfg(target_os = "android")]
-    failed_window: Option<usize>,
+}
+
+impl Drop for Raster {
+    fn drop(&mut self) {
+        // Frames can outlive the renderer through runtime pose/transition
+        // caches. Retiring this generation invalidates those device snapshots.
+        #[cfg(target_os = "android")]
+        if self.memory.retired {
+            // The current transition and frame mailbox can still refer to
+            // device pixels when pressure moves new draws to the CPU.
+            return;
+        }
+        self.failed.store(true, Ordering::Relaxed);
+    }
 }
 
 struct CachedTexture {
@@ -622,7 +799,6 @@ struct CompletedPlanes {
     parameters: Vec<u8>,
     inputs: Vec<(Option<RgbaFrame>, Option<(u64, u64)>)>,
     before: Vec<u8>,
-    before_revision: Option<u64>,
     after: CompletedOutput,
     seed: Option<wgpu::Buffer>,
 }
@@ -640,6 +816,7 @@ struct DeviceFrame {
     device: wgpu::Device,
     queue: wgpu::Queue,
     failed: Arc<AtomicBool>,
+    readback_buffers: Arc<ReadbackBuffers>,
 }
 
 impl CanvasReadback for DeviceFrame {
@@ -650,34 +827,77 @@ impl CanvasReadback for DeviceFrame {
 
     fn read_rgba_at(&self, output: &mut [u8], location: &'static std::panic::Location) -> bool {
         static LOCATIONS: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
-        if let Ok(mut locations) = LOCATIONS.lock() && locations.insert(location.to_string()) {
-            report(&format!("device_barrier bytes={} caller={location}", self.size[0] * self.size[1] * 4));
+        let context = scene_context();
+        if let Ok(mut locations) = LOCATIONS.lock() && locations.insert(format!("{location} {context}")) {
+            report(&format!("device_barrier bytes={} caller={location} {context}", self.size[0] * self.size[1] * 4));
         }
         if self.failed.load(Ordering::Relaxed) { return false; }
         let size = self.size.into_iter().map(u64::from).product::<u64>() * 4;
         if output.len() as u64 != size { return false; }
-        let measurement = ReadbackTimer::start(ReadbackKind::Device, size);
-        let readback = buffer(&self.device, size, DOWNLOAD);
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        encoder.copy_buffer_to_buffer(&self.buffer, 0, &readback, 0, size);
-        let submitted = self.queue.submit(Some(encoder.finish()));
-        let slice = readback.slice(..);
+        self.readback_buffers.read(&self.device, &self.queue, &self.buffer, &self.failed, ReadbackKind::Device, output)
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any { self }
+}
+
+#[derive(Debug, Default)]
+struct ReadbackBuffers(std::sync::Mutex<Vec<wgpu::Buffer>>);
+
+impl ReadbackBuffers {
+    fn read(
+        &self, device: &wgpu::Device, queue: &wgpu::Queue, source: &wgpu::Buffer,
+        failed: &AtomicBool, kind: ReadbackKind, output: &mut [u8],
+    ) -> bool {
+        let size = output.len() as u64;
+        let readback = self.acquire(device, size);
+        let measurement = ReadbackTimer::start(kind, size);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(source, 0, &readback, 0, size);
+        let submitted = submit_gpu_commands(queue, Some(encoder.finish()));
+        let copied = self.finish(device, readback, submitted, failed, kind, output);
+        if copied && let Some(measurement) = measurement { measurement.complete(); }
+        copied
+    }
+
+    fn acquire(&self, device: &wgpu::Device, size: u64) -> wgpu::Buffer {
+        let mut spares = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let spare = spares.iter().enumerate().filter(|(_, entry)| entry.size() >= size)
+            .min_by_key(|(_, entry)| entry.size()).map(|(index, _)| index);
+        let spare = spare.map(|index| spares.swap_remove(index));
+        drop(spares);
+        spare.unwrap_or_else(|| buffer(device, size, DOWNLOAD))
+    }
+
+    fn finish(
+        &self, device: &wgpu::Device, readback: wgpu::Buffer, submitted: wgpu::SubmissionIndex,
+        failed: &AtomicBool, kind: ReadbackKind, output: &mut [u8],
+    ) -> bool {
+        let slice = readback.slice(..output.len() as u64);
         let (send, receive) = mpsc::sync_channel(1);
         slice.map_async(wgpu::MapMode::Read, move |value| { let _ = send.send(value); });
-        if self.device.poll(wgpu::PollType::Wait {
+        let ready = device.poll(wgpu::PollType::Wait {
             submission_index: Some(submitted), timeout: Some(Duration::from_millis(250)),
-        }).is_err() || !matches!(receive.try_recv(), Ok(Ok(()))) || self.failed.load(Ordering::Relaxed) {
-            self.failed.store(true, Ordering::Relaxed);
-            report("device_frame_readback_failed");
+        });
+        if ready.is_err() || !matches!(receive.try_recv(), Ok(Ok(()))) || failed.load(Ordering::Relaxed) {
+            readback.unmap();
+            let label = match kind { ReadbackKind::Device => "canvas", ReadbackKind::Packed => "packed", ReadbackKind::Emote => "emote" };
+            report_readback_failure(label, &ready);
             return false;
         }
         output.copy_from_slice(&slice.get_mapped_range());
         readback.unmap();
-        if let Some(measurement) = measurement { measurement.complete(); }
+        let mut spares = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        if spares.len() < 3 && readback.size() + spares.iter().map(wgpu::Buffer::size).sum::<u64>() <= 16 * 1024 * 1024 {
+            spares.push(readback);
+        }
         true
     }
+}
 
-    fn as_any(&self) -> &dyn std::any::Any { self }
+fn report_readback_failure(kind: &str, poll: &Result<wgpu::PollStatus, wgpu::PollError>) {
+    let reason = if matches!(poll, Err(wgpu::PollError::Timeout)) { "readback_timeout" } else { "readback_failed" };
+    crate::perf_detail::emote_fallback(reason);
+    report(&format!("gpu_readback kind={kind} reason={reason}"));
 }
 
 fn buffer(device: &wgpu::Device, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
@@ -741,7 +961,9 @@ impl Raster {
         let error_flag = Arc::clone(&failed);
         device.on_uncaptured_error(Arc::new(move |error| {
             report(&format!("device_error={error}"));
-            error_flag.store(true, Ordering::Relaxed);
+            if matches!(error, wgpu::Error::OutOfMemory { .. } | wgpu::Error::Internal { .. }) {
+                error_flag.store(true, Ordering::Relaxed);
+            }
         }));
         let lost_flag = Arc::clone(&failed);
         device.set_device_lost_callback(move |reason, _| {
@@ -796,9 +1018,10 @@ impl Raster {
         Ok(Self {
             device, queue, pipeline, layout, device_blend, device_blend_layout, device_blend_params,
             empty_source: source, empty_atlas, empty_page_table,
-            sources: VecDeque::new(), source_bytes: 0,
+            sources: VecDeque::new(), source_bytes: 0, packed_readback_retry_at: None,
+            readback_buffers: Arc::default(),
             target, args_buffer, readback, timing, atlas: None, full_target: None,
-            emote: None, reported_emote_result: None, emote_initialization_failed: false,
+            emote: None, scene_triangles: None, reported_emote_result: None, emote_initialization_failed: false,
             scratch: Vec::new(), previous_planes: None, failed, backend: info.backend, reported: [false; 9],
             spares: Vec::new(), reported_atlas_fallback: false,
             #[cfg(all(test, windows))]
@@ -808,9 +1031,7 @@ impl Raster {
             #[cfg(target_os = "android")]
             adapter,
             #[cfg(target_os = "android")]
-            presenter: None,
-            #[cfg(target_os = "android")]
-            failed_window: None,
+            memory: memory::MemoryMaintenance::default(),
             reported_batch: false, reported_plane_group: false,
         })
     }
@@ -819,10 +1040,7 @@ impl Raster {
         #[cfg(all(test, windows))]
         if self.test_direct_output { return true; }
         #[cfg(windows)]
-        {
-            static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            *ENABLED.get_or_init(|| std::env::var_os("CS2_REPLAY_DEVICE_OUTPUT").is_some_and(|value| value == "1"))
-        }
+        return windows_device_output_requested();
         #[cfg(target_os = "android")]
         return !android_property(c"debug.cs2.single_barrier", |value| value == b"0").unwrap_or(false);
     }
@@ -853,7 +1071,7 @@ impl Raster {
         if let Some((previous, region)) = patch {
             let mut encoder = self.device.create_command_encoder(&Default::default());
             encoder.copy_texture_to_texture(previous.as_image_copy(), texture.as_image_copy(), texture.size());
-            self.queue.submit(Some(encoder.finish()));
+            submit_gpu_commands(&self.queue, Some(encoder.finish()));
             let x = region.x as u32;
             let y = region.y as u32;
             let start = (y as usize * size[0] as usize + x as usize) * 4;
@@ -907,7 +1125,7 @@ impl Raster {
                 offset: 0, bytes_per_row: Some(row_bytes), rows_per_image: Some(size[1]),
             },
         }, texture.as_image_copy(), texture.size());
-        self.queue.submit(Some(encoder.finish()));
+        submit_gpu_commands(&self.queue, Some(encoder.finish()));
         let view = texture.create_view(&Default::default());
         self.remember_texture(frame, texture, view);
     }
@@ -1002,6 +1220,9 @@ impl Raster {
         }
         let bounds = RasterRect { origin: [0; 2], size: [canvas.width(), canvas.height()] };
         let direct = matches!(output, RasterOutput::Canvas) && self.direct_output_enabled();
+        if !direct && self.packed_readback_retry_at.is_some_and(|at| Instant::now() < at) {
+            return Ok(false);
+        }
         let full_region = [bounds];
         let regions = if direct { full_region.as_slice() } else { regions };
         let mut target_size = 0u64;
@@ -1070,45 +1291,67 @@ impl Raster {
         let stride = canvas.width() as usize * 4;
         let target_rect = regions[0];
         let [first, row_size] = byte_range(target_rect, stride);
-        let retain_result = retain_result && regions.len() == 1 && target_size <= 16 * 1024 * 1024;
         let previous_device = direct.then(|| device_frame(canvas))
             .flatten().filter(|frame| Arc::ptr_eq(&frame.failed, &self.failed))
-            .map(|frame| (frame.revision, frame.buffer.clone()));
-        let before_revision = previous_device.as_ref().map(|(revision, _)| *revision);
-        self.ensure_target_size(target_size);
-        let input = if previous_device.is_some() {
-            &[][..]
-        } else if regions.len() == 1 && row_size == stride {
-            &canvas.pixels()[first..first + target_size as usize]
-        } else {
-            self.scratch.clear();
-            for region in regions {
-                let [first, row_size] = byte_range(*region, stride);
-                for row in 0..region.size[1] as usize {
-                    let start = first + row * stride;
-                    self.scratch.extend_from_slice(&canvas.pixels()[start..start + row_size]);
+            .map(|frame| frame.buffer.clone());
+        #[cfg(windows)]
+        let in_place = DeferredSceneReadback::active()
+            && previous_device.as_ref().is_some_and(|previous| Arc::ptr_eq(previous, &self.target))
+            && Arc::strong_count(&self.target) == 3
+            && canvas.exclusive_deferred_pixels().is_some();
+        #[cfg(target_os = "android")]
+        let in_place = false;
+        // Keep the reusable CPU-seeded prefix across groups layered over a
+        // changing GPU frame. Its cached canvas owns an immutable buffer.
+        let retain_result = retain_result && previous_device.is_none()
+            && regions.len() == 1 && target_size <= 16 * 1024 * 1024;
+        if !in_place {
+            self.ensure_target_size(target_size);
+        }
+        let input = if previous_device.is_none() {
+            let pixels = canvas.try_pixels()?;
+            if regions.len() == 1 && row_size == stride {
+                &pixels[first..first + target_size as usize]
+            } else {
+                self.scratch.clear();
+                for region in regions {
+                    let [first, row_size] = byte_range(*region, stride);
+                    for row in 0..region.size[1] as usize {
+                        let start = first + row * stride;
+                        self.scratch.extend_from_slice(&pixels[start..start + row_size]);
+                    }
                 }
+                &self.scratch
             }
-            &self.scratch
+        } else {
+            &[][..]
         };
         if retain_result && let Some(previous) = &self.previous_planes
             && previous.area == target_rect && previous.parameters == parameters
-            && previous.before_revision == before_revision && previous.before == input
+            && previous.before == input
             && previous.inputs.iter().zip(draws.iter().zip(&atlas_versions)).all(|((old, version), (new, next_version))| {
                 version == next_version && equal_pixels(old.as_ref(), new.source)
             })
         {
             match &previous.after {
                 CompletedOutput::Cpu(pixels) => replace_rows(canvas, first, stride, row_size, pixels),
-                CompletedOutput::Device(verified) if direct => *canvas = verified.clone(),
-                CompletedOutput::Device(verified) => replace_rows(canvas, first, stride, row_size, verified.pixels()),
+                CompletedOutput::Device(output) if direct => {
+                    #[cfg(windows)]
+                    if !DeferredSceneReadback::active() {
+                        output.try_pixels()?;
+                    }
+                    *canvas = output.clone();
+                }
+                CompletedOutput::Device(verified) => replace_rows(canvas, first, stride, row_size, verified.try_pixels()?),
             }
             return Ok(true);
         }
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        let seed = if let Some((_, previous)) = previous_device {
-            encoder.copy_buffer_to_buffer(&previous, 0, &self.target, 0, target_size);
-            retain_result.then_some((Vec::new(), None))
+        let seed = if let Some(previous) = previous_device {
+            if !in_place {
+                encoder.copy_buffer_to_buffer(&previous, 0, &self.target, 0, target_size);
+            }
+            None
         } else if retain_result {
             let previous = self.previous_planes.take();
             let reuse = previous.as_ref().is_some_and(|old| old.area == target_rect && old.seed.is_some()
@@ -1194,12 +1437,34 @@ impl Raster {
             first_job = end_job;
         }
         if direct {
-            self.queue.submit(Some(encoder.finish()));
             let frame = self.publish_device_frame(bounds.size);
-            canvas.set_deferred_device_pixels(frame);
+            #[cfg(windows)]
+            if DeferredSceneReadback::active() {
+                submit_gpu_commands(&self.queue, Some(encoder.finish()));
+                canvas.set_deferred_device_pixels(frame);
+            } else {
+                // Verify fallback pixels in the same submission as the draw.
+                // The previous canvas remains usable if that readback fails.
+                canvas.set_device_pixels_with(frame, |pixels| {
+                    let measurement = ReadbackTimer::start(ReadbackKind::Device, target_size);
+                    let readback = self.readback_buffers.acquire(&self.device, target_size);
+                    encoder.copy_buffer_to_buffer(&self.target, 0, &readback, 0, target_size);
+                    let submitted = submit_gpu_commands(&self.queue, Some(encoder.finish()));
+                    let copied = self.readback_buffers.finish(
+                        &self.device, readback, submitted, &self.failed, ReadbackKind::Device, pixels,
+                    );
+                    if copied && let Some(measurement) = measurement { measurement.complete(); }
+                    copied
+                })?;
+            }
+            #[cfg(target_os = "android")]
+            {
+                submit_gpu_commands(&self.queue, Some(encoder.finish()));
+                canvas.set_deferred_device_pixels(frame);
+            }
             if let Some((before, seed)) = seed {
                 self.previous_planes = Some(CompletedPlanes {
-                    area: target_rect, before, before_revision, seed, parameters,
+                    area: target_rect, before, seed, parameters,
                     after: CompletedOutput::Device(canvas.clone()),
                     inputs: draws.iter().zip(atlas_versions).map(|(job, version)| (job.source.cloned(), version)).collect(),
                 });
@@ -1215,14 +1480,16 @@ impl Raster {
             target_size
         };
         let measurement = ReadbackTimer::start(ReadbackKind::Packed, map_size);
-        let submission = self.queue.submit(Some(encoder.finish()));
+        let submission = submit_gpu_commands(&self.queue, Some(encoder.finish()));
         let slice = self.readback.slice(..map_size);
         let (sender, receiver) = mpsc::sync_channel(1);
         slice.map_async(wgpu::MapMode::Read, move |result| { let _ = sender.send(result); });
-        let ready = self.device.poll(wgpu::PollType::Wait {
+        let poll = self.device.poll(wgpu::PollType::Wait {
             submission_index: Some(submission),
             timeout: Some(Duration::from_millis(250)),
-        }).context("wait for raster readback")
+        });
+        if poll.is_err() { report_readback_failure("packed", &poll); }
+        let ready = poll.context("wait for raster readback")
             .and_then(|_| receiver.try_recv().context("receive raster readback")?.context("map raster readback"))
             .and_then(|_| {
                 if self.failed.load(Ordering::Relaxed) {
@@ -1232,6 +1499,7 @@ impl Raster {
             });
         if let Err(error) = ready {
             self.readback.unmap();
+            self.packed_readback_retry_at = Some(Instant::now() + Duration::from_millis(100));
             return Err(error);
         }
         {
@@ -1252,7 +1520,7 @@ impl Raster {
             }
             if let Some((before, seed)) = seed {
                 self.previous_planes = Some(CompletedPlanes {
-                    area: target_rect, parameters, before, before_revision, seed,
+                    area: target_rect, parameters, before, seed,
                     after: CompletedOutput::Cpu(output[..target_size as usize].to_vec()),
                     inputs: draws.iter().zip(atlas_versions).map(|(job, version)| (job.source.cloned(), version)).collect(),
                 });
@@ -1272,6 +1540,7 @@ impl Raster {
             revision: NEXT_FRAME.fetch_add(1, Ordering::Relaxed), size,
             buffer: self.target.clone(), device: self.device.clone(), queue: self.queue.clone(),
             failed: self.failed.clone(),
+            readback_buffers: self.readback_buffers.clone(),
         })
     }
 
@@ -1424,6 +1693,323 @@ fn replace_rows(canvas: &mut Canvas, first: usize, stride: usize, row_size: usiz
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a DX12 adapter"]
+    fn plane_prefix_survives_device_continuation() -> Result<()> {
+        let mut raster = Raster::new()?;
+        raster.test_direct_output = true;
+        let full = RasterRect { origin: [0; 2], size: [64, 64] };
+        let patch = RasterRect { origin: [8, 8], size: [16, 16] };
+        let background = RgbaFrame::from_rgba8(64, 64, [13, 23, 43, 255].repeat(64 * 64))?;
+        let foreground = RgbaFrame::from_rgba8(16, 16, [77, 55, 33, 255].repeat(16 * 16))?;
+        let copy = Draw::Copy { source_origin: [0; 2] };
+        let prefix = [RasterJob { rect: full, source: Some(&background), atlas: None, operation: copy }];
+        let continuation = [RasterJob { rect: patch, source: Some(&foreground), atlas: None, operation: copy }];
+        let mut canvas = Canvas::new(64, 64)?;
+
+        assert!(raster.draw_jobs(&mut canvas, &[full], &prefix, RasterOutput::Canvas, true)?);
+        let prefix_revision = frame_revision(&canvas).context("missing device prefix")?;
+        assert!(raster.draw_jobs(&mut canvas, &[patch], &continuation, RasterOutput::Canvas, true)?);
+        assert_ne!(frame_revision(&canvas), Some(prefix_revision));
+        assert_eq!(canvas.pixel(8, 8)?, cs2_renderer::Color::rgb(77, 55, 33));
+
+        let mut next = Canvas::new(64, 64)?;
+        assert!(raster.draw_jobs(&mut next, &[full], &prefix, RasterOutput::Canvas, true)?);
+        assert_eq!(frame_revision(&next), Some(prefix_revision));
+        assert_eq!(next.pixels(), background.pixels());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a DX12 adapter"]
+    fn ill_conditioned_particle_edges_fall_back_to_exact_cpu_scene() -> Result<()> {
+        verify_particle_precision_fallback(
+            [[-9500., -9500., 0.], [500., 501., 0.], [501., 503., 0.]], [499, 500])
+    }
+
+    #[test]
+    #[ignore = "requires a DX12 adapter"]
+    fn scaled_ill_conditioned_particle_edges_fall_back_to_exact_cpu_scene() -> Result<()> {
+        verify_particle_precision_fallback(
+            [[-1187.875, -1188., 0.], [62.125, 62.125, 0.], [62.25, 62.375, 0.]], [62, 62])
+    }
+
+    fn verify_particle_precision_fallback(points: [[f32; 3]; 3], sample: [usize; 2]) -> Result<()> {
+        let mut raster = Raster::new()?;
+        raster.test_direct_output = true;
+        let background = RgbaFrame::from_rgba8(1280, 720, [13, 23, 43, 255].repeat(1280 * 720))?;
+        let vertices = points.map(|position| crate::particle_vm::ParticleVertex {
+                position, color: 0xfff0417b, ..Default::default()
+            });
+        let mut expected = Canvas::from_rgba8(1280, 720, background.pixels().to_vec())?;
+        crate::particle_render::triangle(&mut expected, vertices, None, BlendMode::SourceOver)?;
+        let offset = (sample[1] * 1280 + sample[0]) * 4;
+        assert_eq!(&expected.pixels()[offset..offset + 4], &[240, 65, 123, 255]);
+        let mut actual = Canvas::new(1280, 720)?;
+        let full = RasterRect { origin: [0; 2], size: [1280, 720] };
+        assert!(raster.draw_jobs(&mut actual, &[full], &[RasterJob { rect: full,
+            source: Some(&background), atlas: None, operation: Draw::Copy { source_origin: [0; 2] },
+        }], RasterOutput::Canvas, false)?);
+        RASTER.with_borrow_mut(|slot| *slot = Some(raster));
+        let (drawn, detail) = crate::perf_detail::HostPerfDetails::capture(false, || {
+            let _scope = scene_draw_scope(77, 16);
+            crate::particle_render::triangle(&mut actual, vertices, None, BlendMode::SourceOver)
+        });
+        drawn?;
+        assert!(actual.device_pixels().is_none(), "ill-conditioned geometry must use portable precision fallback");
+        let rows = detail.rows(0, 0, 0);
+        assert!(rows.contains("device_calls=1"), "fallback must retain the existing complete GPU scene: {rows}");
+        assert_eq!(actual.pixels(), expected.pixels(), "precision fallback must match every CPU pixel exactly");
+        RASTER.with_borrow_mut(Option::take);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires hardware DX12 and the full local vivo game fixture"]
+    fn real_em_note_native_task_mixes_gpu_scene_without_readback() -> Result<()> {
+        use std::time::Instant;
+        use cs2_script::{KcsProgram, NativeReturn, Vm};
+        let root = std::path::PathBuf::from(std::env::var_os("CS2_EMOTE_FIXTURE_ROOT")
+            .context("full vivo game fixture directory required")?);
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+        let scratch = std::env::temp_dir().join(format!("cs2-note-scene-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&scratch)?;
+        let mut host = crate::HeadlessPlayer::open_with_save_root(&scratch, scratch.join("save"))?;
+        host.scan.resources = cs2_runtime::ResourceIndex::scan_with_name_seed(&root, Some(0x0F6BB0AE))?;
+        host.scan.resources.initialize_resource_router()?;
+        // Native numbering is the exact game PE's identified particle profile.
+        host.data_services.particle_message_pe_sha256 = Some(
+            "c71c5b85e6eca660474f156d96b0021a53a5f05690dd077d7861d72ff5b11adc");
+        host.canvas = Canvas::new(1280, 720)?;
+        host.graphics_canvas = Canvas::new(1280, 720)?;
+        // CST #210 binds an existing task through the ordinary source service.
+        // A live unloaded kind16 supplies this fixture's explicit position;
+        // creating an M2 actor would additionally require its startup surface.
+        let attachment = host.with_host(|host| Ok(host.create_task_object(16, 0, b"note-attachment", b"")?))?;
+        host.scene_nodes.get_mut(&attachment).unwrap().position = [640., 360., 0.];
+        let mut raster = Raster::new()?;
+        raster.test_direct_output = true;
+        let background = RgbaFrame::from_rgba8(1280, 720, [27, 67, 107, 191].repeat(1280 * 720))?;
+        let full = RasterRect { origin: [0; 2], size: [1280, 720] };
+        let projection = crate::movie_plane_render::MoviePlaneProjection::default();
+        let cameras = BTreeMap::new();
+        let mut visible_samples = 0usize;
+        for (image, scale) in [("tex_em04", 100f32), ("tex_em04h", 95f32)] {
+            let task = host.with_host(|host| Ok(host.create_task_object(16, 0, b"em-note-fixture", b"")?))?;
+            let mut data = vec![0; 1024];
+            data[..8].copy_from_slice(b"em_note\0");
+            data[128..128 + image.len()].copy_from_slice(image.as_bytes());
+            // scene.int/01.cst records415..419 supply partition, direction,
+            // scale and fade/hold/fade. Attachment coordinates remain explicit
+            // test input because the original #205/#206 were not logged.
+            for (index, value) in [1f32, 640., 360., 1., scale, 30., 60., 60.].into_iter().enumerate() {
+                data[256 + index * 4..260 + index * 4].copy_from_slice(&value.to_bits().to_le_bytes());
+            }
+            let mut vm = Vm::from_program(KcsProgram::from_code(&[0x3b], data, 1024)?)?;
+            let args: Vec<u8> = [task, 0, 128, 3, 37000f32.to_bits(), 256].into_iter()
+                .flat_map(u32::to_le_bytes).collect();
+            let loaded = host.with_host(|host| Ok(host.load_particle_native(693, &args, &mut vm)?))?;
+            assert!(matches!(loaded, NativeReturn::Value(1)), "native693 must load the real SDK2 resource");
+            let binding: Vec<u8> = [task, attachment].into_iter().flat_map(u32::to_le_bytes).collect();
+            host.with_host(|host| Ok(host.control_particle_native(427, &binding, &mut vm)?))?;
+            host.with_host(|host| Ok(host.control_particle_native(272, &task.to_le_bytes(), &mut vm)?))?;
+            let state = &host.particles[&task];
+            assert!(state.plugin.is_some() && state.runner.is_none());
+            assert!(state.program_name.ends_with("em_note.ppi"));
+            assert!(state.image_name.contains(image));
+            let program_name = state.program_name.clone();
+            let image_name = state.image_name.clone();
+            let texture = state.texture.clone().context("real note texture must decode")?;
+            println!("real_particle_source scene=scene.int/01.cst records=415..426 original_task=35 task={task} kind=16 native=693 command=314 program={program_name:?} image={image_name:?} texture={}x{}", texture.width(), texture.height());
+            for frame in 2166..=2196u32 {
+                assert!(host.with_host(|host| Ok(host.advance_particle_task(task, frame, 4096)?))?);
+                if ![2166, 2167, 2176, 2186, 2196].contains(&frame) { continue; }
+                let snapshot = host.particles[&task].rendered.as_ref().context("native update must commit SDK snapshot")?.clone();
+                assert!(snapshot.active && snapshot.frame_complete);
+                let triangles = snapshot.projected_quads(&crate::particle_vm::ParticleProjection::default())?.len() * 2;
+                assert!(triangles > 0, "real plugin must submit its own geometry");
+                let mut expected = Canvas::from_rgba8(1280, 720, background.pixels().to_vec())?;
+                let cpu_started = Instant::now();
+                assert!(crate::particle_native::draw_ordinary_task(task, &mut expected, &host.particles,
+                    &projection, &cameras, f32::NEG_INFINITY, f32::INFINITY)?);
+                let cpu_us = cpu_started.elapsed().as_micros();
+                if frame == 2176 {
+                    // Keep the producing device alive, but leave the shared
+                    // acceleration slot empty to exercise the original
+                    // software callback after a device-owned scene layer.
+                    let mut baseline = Canvas::new(1280, 720)?;
+                    assert!(raster.draw_jobs(&mut baseline, &[full], &[RasterJob { rect: full,
+                        source: Some(&background), atlas: None, operation: Draw::Copy { source_origin: [0; 2] },
+                    }], RasterOutput::Canvas, false)?);
+                    let (drawn, detail) = crate::perf_detail::HostPerfDetails::capture(false, || {
+                        let _task = scene_draw_scope(task, 16);
+                        crate::particle_native::draw_ordinary_task(task, &mut baseline, &host.particles,
+                            &projection, &cameras, f32::NEG_INFINITY, f32::INFINITY)
+                    });
+                    assert!(drawn?);
+                    let rows = detail.rows(0, u64::from(frame), 0);
+                    assert!(rows.contains("device_calls=1") && rows.contains("device_bytes=3686400"),
+                        "real software callback must reproduce the observed full-frame barrier: {rows}");
+                    assert_eq!(baseline.pixels(), expected.pixels());
+                    println!("real_particle_cpu_baseline task={task} kind=16 frame={frame} source={image_name:?}\n{rows}");
+                }
+                let mut actual = Canvas::new(1280, 720)?;
+                assert!(raster.draw_jobs(&mut actual, &[full], &[RasterJob { rect: full,
+                    source: Some(&background), atlas: None, operation: Draw::Copy { source_origin: [0; 2] },
+                }], RasterOutput::Canvas, false)?);
+                RASTER.with_borrow_mut(|slot| *slot = Some(raster));
+                let gpu_started = Instant::now();
+                let (drawn, detail) = crate::perf_detail::HostPerfDetails::capture(false, || {
+                    let _task = scene_draw_scope(task, 16);
+                    crate::particle_native::draw_ordinary_task(task, &mut actual, &host.particles,
+                        &projection, &cameras, f32::NEG_INFINITY, f32::INFINITY)
+                });
+                let gpu_cpu_us = gpu_started.elapsed().as_micros();
+                assert!(drawn?);
+                assert!(actual.device_pixels().is_some(), "real particle materialized device scene");
+                let rows = detail.rows(0, u64::from(frame), 0);
+                assert!(!rows.contains("gpu_output "), "real particle intermediate readback: {rows}");
+                let max_error = actual.pixels().iter().zip(expected.pixels())
+                    .map(|(a,b)| a.abs_diff(*b)).max().unwrap_or(0);
+                assert!(max_error <= 2, "{image} frame={frame} differs from f64 reference by {max_error}");
+                visible_samples += usize::from(expected.pixels() != background.pixels());
+                assert_eq!(host.particles[&task].rendered.as_ref(), Some(&snapshot), "composition must not advance SDK state");
+                println!("real_particle_mixed_scene task={task} kind=16 frame={frame} triangles={triangles} cpu_us={cpu_us} gpu_cpu_us={gpu_cpu_us} device_calls=0 packed_calls=0 max_error={max_error}");
+                raster = RASTER.with_borrow_mut(Option::take).unwrap();
+            }
+        }
+        assert!(visible_samples >= 4, "real texture and plugin must change the scene after fade-in");
+        drop(host);
+        std::fs::remove_dir_all(scratch)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a DX12 adapter"]
+    fn particle_triangles_preserve_device_scene_and_cpu_reference() -> Result<()> {
+        let mut raster = Raster::new()?;
+        raster.test_direct_output = true;
+        let background = RgbaFrame::from_rgba8(32, 24, [23, 47, 91, 191].repeat(32 * 24))?;
+        let texture = RgbaFrame::from_rgba8(2, 2, vec![
+            255, 31, 47, 255, 17, 239, 59, 128, 31, 53, 251, 191, 233, 211, 7, 64,
+        ])?;
+        let mut actual = Canvas::new(32, 24)?;
+        let mut expected = Canvas::from_rgba8(32, 24, background.pixels().to_vec())?;
+        let rect = RasterRect { origin: [0; 2], size: [32, 24] };
+        assert!(raster.draw_jobs(&mut actual, &[rect], &[RasterJob {
+            rect, source: Some(&background), atlas: None,
+            operation: Draw::Copy { source_origin: [0; 2] },
+        }], RasterOutput::Canvas, false)?);
+        let vertices = [
+            crate::particle_vm::ParticleVertex { position: [2., 3., 0.], rhw: 1., uv: [0., 1.], color: 0xbfffffff },
+            crate::particle_vm::ParticleVertex { position: [28., 3., 0.], rhw: 0.5, uv: [1., 1.], color: 0xdfafffff },
+            crate::particle_vm::ParticleVertex { position: [2., 21., 0.], rhw: 2., uv: [0., 0.], color: 0xefffffaf },
+        ];
+        // No raster exists while computing the independent f64 software image.
+        for mode in [BlendMode::SourceOver, BlendMode::AddSource, BlendMode::Multiply] {
+            crate::particle_render::triangle(&mut expected, vertices, Some(&texture), mode)?;
+        }
+        RASTER.with_borrow_mut(|slot| *slot = Some(raster));
+        let (drawn, detail) = crate::perf_detail::HostPerfDetails::capture(false, || -> Result<()> {
+            for mode in [BlendMode::SourceOver, BlendMode::AddSource, BlendMode::Multiply] {
+                crate::particle_render::triangle(&mut actual, vertices, Some(&texture), mode)?;
+            }
+            Ok(())
+        });
+        drawn?;
+        assert!(actual.device_pixels().is_some(), "particle draw materialized the GPU scene on CPU");
+        let rows = detail.rows(0, 0, 0);
+        // Zero-readback captures omit the gpu_output row entirely.
+        assert!(!rows.contains("gpu_output "), "unexpected scene readback: {rows}");
+        let actual_pixels = actual.pixels();
+        let max_error = actual_pixels.iter().zip(expected.pixels()).map(|(a,b)| a.abs_diff(*b)).max().unwrap_or(0);
+        assert!(max_error <= 2, "f32 filtered scene differs from f64 reference by {max_error}");
+        RASTER.with_borrow_mut(Option::take);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a DX12 adapter"]
+    fn movie_plane_preserves_device_scene_clip_and_cpu_reference() -> Result<()> {
+        let mut raster = Raster::new()?;
+        raster.test_direct_output = true;
+        let background = RgbaFrame::from_rgba8(32, 24, [43, 79, 113, 127].repeat(32 * 24))?;
+        let texture = RgbaFrame::from_rgba8(2, 2, vec![255, 0, 17, 255, 3, 251, 5, 255,
+            7, 13, 239, 128, 227, 211, 199, 191])?;
+        let node = crate::SceneNode { id: 81, kind: 568, parent: 0, name: "movie-probe".into(),
+            size: [26., 18.], position: [0.; 3], scale: [1.; 3], color: 0xbfffffff,
+            overlay_color: 0, visible: true, initialized: true, fes_block_name: Vec::new(),
+            fes_object_prefix: Vec::new(), fes_bank: 0, fes_parameters: [0; 512] };
+        let properties = crate::movie_plane::PlaneProperties {
+            clip: Some(Rect::new(5, 4, 18, 13)), ..Default::default()
+        };
+        let camera = crate::movie_plane::PlaneCamera::default();
+        let projection = crate::movie_plane_render::MoviePlaneProjection::default();
+        let mut expected = Canvas::from_rgba8(32, 24, background.pixels().to_vec())?;
+        assert!(crate::movie_plane_render::draw_movie(&mut expected, &texture, [2., 3., 0.],
+            [26., 18.], &node, &properties, &camera, &projection)?);
+        let mut actual = Canvas::new(32, 24)?;
+        let rect = RasterRect { origin: [0; 2], size: [32, 24] };
+        assert!(raster.draw_jobs(&mut actual, &[rect], &[RasterJob { rect, source: Some(&background),
+            atlas: None, operation: Draw::Copy { source_origin: [0; 2] } }], RasterOutput::Canvas, false)?);
+        RASTER.with_borrow_mut(|slot| *slot = Some(raster));
+        let (result, detail) = crate::perf_detail::HostPerfDetails::capture(false, || {
+            crate::movie_plane_render::draw_movie(&mut actual, &texture, [2., 3., 0.],
+                [26., 18.], &node, &properties, &camera, &projection)
+        });
+        assert!(result?);
+        assert!(actual.device_pixels().is_some(), "movie plane materialized the GPU scene on CPU");
+        let rows = detail.rows(0, 0, 0);
+        assert!(!rows.contains("gpu_output "), "unexpected scene readback: {rows}");
+        let error = actual.pixels().iter().zip(expected.pixels()).map(|(a,b)| a.abs_diff(*b)).max().unwrap_or(0);
+        assert!(error <= 1, "filtered movie differs from f64 reference by {error}");
+        RASTER.with_borrow_mut(Option::take);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a DX12 adapter"]
+    fn particle_snapshot_batches_overlapping_quads_without_readback() -> Result<()> {
+        use crate::particle_vm::{ParticleCanvas, ParticleQuad, ParticleRenderSnapshot, ParticleVertex};
+        let mut raster = Raster::new()?;
+        raster.test_direct_output = true;
+        let background = RgbaFrame::from_rgba8(32, 24, (0..32 * 24).flat_map(|pixel| {
+            [31, 61, 97, [0, 1, 127, 255][pixel % 4]]
+        }).collect())?;
+        let quads: Vec<_> = [([2., 3.], 0x7f4d83cd), ([7., 6.], 0xbfcb713b)].into_iter()
+            .enumerate().map(|(index, (origin, color))| ParticleQuad {
+                index: index as u32, flag: 1, offset: [0.; 4], depth_bias: 0.,
+                vertices: [[0., 0.], [19., 0.], [0., 13.], [19., 13.]].map(|offset| ParticleVertex {
+                    position: [origin[0] + offset[0], origin[1] + offset[1], 0.], color,
+                    ..Default::default()
+                }),
+            }).collect();
+        let mut snapshot = ParticleRenderSnapshot { active: true, frame_complete: true,
+            elapsed: 1, previous_elapsed: 0, current_quad: 0, render_mode: 0, opacity: 256,
+            canvas: ParticleCanvas::at_depth([32, 24], 0.), quads };
+        for mode in 0..6 {
+            snapshot.render_mode = mode;
+            let mut expected = Canvas::from_rgba8(32, 24, background.pixels().to_vec())?;
+            crate::particle_render::draw(&mut expected, &snapshot, None)?;
+            let mut actual = Canvas::new(32, 24)?;
+            let full = RasterRect { origin: [0; 2], size: [32, 24] };
+            assert!(raster.draw_jobs(&mut actual, &[full], &[RasterJob { rect: full,
+                source: Some(&background), atlas: None, operation: Draw::Copy { source_origin: [0; 2] },
+            }], RasterOutput::Canvas, false)?);
+            RASTER.with_borrow_mut(|slot| *slot = Some(raster));
+            let (drawn, detail) = crate::perf_detail::HostPerfDetails::capture(false, || {
+                crate::particle_render::draw(&mut actual, &snapshot, None)
+            });
+            drawn?;
+            assert!(actual.device_pixels().is_some(), "snapshot materialized scene for mode {mode}");
+            let rows = detail.rows(0, 0, 0);
+            assert!(!rows.contains("gpu_output "), "unexpected batch readback: {rows}");
+            assert_eq!(actual.pixels(), expected.pixels(), "overlap/shared-edge mismatch mode {mode}");
+            raster = RASTER.with_borrow_mut(Option::take).unwrap();
+        }
+        Ok(())
+    }
 
     #[test]
     fn missing_emote_raster_reason_distinguishes_lifecycle_states() {

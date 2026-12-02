@@ -19,7 +19,7 @@ use cs2_renderer::{
     Canvas, Color, FontRasterizer, GlyphEffects, GlyphMask, GlyphMetrics, ImageDrawOptions, Point,
     Rect, RendererError, RgbaFrame,
 };
-use cs2_runtime::{ResourceIndex, ResourceLocation};
+use cs2_runtime::{ResourceCandidate, ResourceIndex, ResourceLocation, resource_router::ResourceMode};
 use cs2_runtime::message_object::{
     MessageAtom, MessageAtomKind, MessageBackend, MessageBreakCharacters, MessageConfiguration,
     MessageCopy, MessageEncoding, MessageFontSubstitution, MessageGlyphState, MessageLayout,
@@ -32,7 +32,11 @@ use super::message_native::{decode_inline_image, decode_user_glyph, scale_user_g
 use super::perf_detail::{TextStage, TextTimer};
 #[cfg(any(windows, target_os = "android"))]
 use super::perf_detail::{TextFallbackEvent, text_fallback_event};
-use super::text::{FontOrigin, LoadedFont, read_font_file};
+use super::text::{
+    FontOrigin, FontVersion, LoadedFont, prepare_font_face, resource_font_version,
+    shared_candidate_font, shared_font_face, shared_font_file, shared_resource_font,
+    system_font_metadata, system_font_paths,
+};
 
 const MAX_SURFACE_BYTES: usize = 64 * 1024 * 1024;
 
@@ -44,6 +48,74 @@ fn is_east_asian_message_character(character: char) -> bool {
 }
 const MAX_DEVICE_BYTES: usize = 256 * 1024 * 1024;
 const GLYPH_SIDE: usize = 128;
+
+fn resource_font_names(resources: &ResourceIndex) -> BTreeSet<String> {
+    resources.files().iter().map(|file| file.relative_path.to_string_lossy().replace('\\', "/"))
+        .chain(resources.archives().iter().flat_map(|archive| archive.entries.iter().map(|entry| entry.name.replace('\\', "/"))))
+        .filter(|name| resource_font_filename(name) && super::text::use_resource_font(resources, name))
+        .collect()
+}
+
+fn archived_game_fonts(resources: &ResourceIndex) -> impl Iterator<Item = (&str, &ResourceCandidate)> {
+    resources
+        .archives()
+        .iter()
+        .filter(|archive| {
+            archive.path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("font.int"))
+        })
+        .flat_map(|archive| &archive.entries)
+        .map(|entry| entry.name.as_str())
+        .filter(|name| resource_font_filename(name) && super::text::use_resource_font(resources, name))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|name| {
+            let candidate = resources
+                .resolve_mode_candidate(&format!("font.int/{name}"), ResourceMode::ArchiveFirst)
+                .ok()
+                .flatten()?;
+            matches!(candidate.location, ResourceLocation::Archive { .. }).then_some((name, candidate))
+        })
+}
+
+fn resource_font_filename(name: &str) -> bool {
+    std::path::Path::new(name).extension().is_some_and(|extension| {
+        ["ttf", "ttc", "otf"].iter().any(|known| extension.eq_ignore_ascii_case(known))
+    })
+}
+
+fn font_registration_versions(resources: &ResourceIndex) -> Vec<(String, std::result::Result<FontVersion, String>)> {
+    let mut versions = Vec::new();
+    for name in resource_font_names(resources) {
+        versions.push((format!("resource:{name}"), resource_font_version(resources, &name).map_err(|error| error.to_string())));
+    }
+    for (name, candidate) in archived_game_fonts(resources) {
+        versions.push((
+            format!("font.int:{name}"),
+            FontVersion::candidate(candidate).map_err(|error| error.to_string()),
+        ));
+    }
+    // Filename backends also accept nonstandard extensions. Include exactly
+    // their active plain-file routes, independently of the generic 64 faces.
+    for file in resources.files() {
+        let relative = file.relative_path.to_string_lossy().replace('\\', "/");
+        let lower = relative.to_ascii_lowercase();
+        let indexed = resources.root().join(&file.relative_path);
+        for (offset, _) in lower.match_indices("font/") {
+            if offset != 0 && lower.as_bytes()[offset - 1] != b'/' { continue; }
+            if let Ok(Some(candidate)) = resources.resolve_plain_file(&relative[offset..])
+                && let ResourceLocation::File { path } = &candidate.location
+                && *path == indexed
+            {
+                versions.push((format!("filename:{}", &lower[offset + 5..]), FontVersion::file(path).map_err(|error| error.to_string())));
+                break;
+            }
+        }
+    }
+    for path in system_font_paths() {
+        versions.push((format!("system:{}", path.to_string_lossy()), FontVersion::file(&path).map_err(|error| error.to_string())));
+    }
+    versions
+}
 
 #[cfg(windows)]
 fn installed_settings_fonts() -> Vec<(String, bool)> {
@@ -96,10 +168,13 @@ pub(super) struct DesktopMessageDevice {
     named_fonts: BTreeMap<String, Vec<Arc<NamedFace>>>,
     resource_font_files: BTreeMap<String, GameFontFile>,
     fallback_faces: Vec<Arc<NamedFace>>,
+    localization_font_family: Option<String>,
     #[cfg(any(windows, target_os = "android"))]
     fallback_cache: RefCell<FontFallbackCache>,
     platform_substitutions: RefCell<BTreeSet<MessageFontSubstitution>>,
     fonts_loaded: bool,
+    font_registration_us: u128,
+    font_source_versions: Vec<(String, std::result::Result<FontVersion, String>)>,
     fes_font_faces: OnceLock<Vec<String>>,
     surfaces: BTreeMap<i32, MessageSurface>,
     composited_glyphs: RefCell<CompositedGlyphCache>,
@@ -217,41 +292,58 @@ enum FontSource {
 }
 
 #[derive(Debug)]
-struct GameFontFile {
-    path: PathBuf,
-    face: OnceLock<std::result::Result<GameFontFace, String>>,
+enum GameFontFile {
+    Loose {
+        path: PathBuf,
+        face: OnceLock<std::result::Result<GameFontFace, String>>,
+    },
+    Archived(std::result::Result<GameFontFace, String>),
 }
 
 #[derive(Debug)]
 struct GameFontFace {
-    font: FontRasterizer,
+    font: Arc<FontRasterizer>,
     name: String,
     bold: bool,
     italic: bool,
 }
 
 impl GameFontFile {
-    fn load(&self) -> std::result::Result<GameFontFace, String> {
-        let face = self.path.file_name().map_or(&[][..], std::ffi::OsStr::as_encoded_bytes);
+    fn load_loose(path: &std::path::Path) -> std::result::Result<GameFontFace, String> {
+        let face = path.file_name().map_or(&[][..], std::ffi::OsStr::as_encoded_bytes);
         let _load = TextTimer::new(TextStage::FaceLoad).face(face, 0);
-        let bytes = {
-            let _read = TextTimer::new(TextStage::FaceRead);
-            read_font_file(&self.path).map_err(|error| format!("could not be read: {error}"))?
-        };
+        let bytes = shared_font_file(path).map_err(|error| format!("could not be read: {error}"))?;
+        GameFontFace::decode(&bytes, &path.to_string_lossy())
+    }
+
+    fn prepared_face(&self) -> Option<&std::result::Result<GameFontFace, String>> {
+        match self {
+            Self::Loose { face, .. } => face.get(),
+            Self::Archived(face) => Some(face),
+        }
+    }
+
+    fn face(&self) -> std::result::Result<&GameFontFace, &String> {
+        match self {
+            Self::Loose { path, face } => face.get_or_init(|| Self::load_loose(path)),
+            Self::Archived(face) => face,
+        }.as_ref()
+    }
+}
+
+impl GameFontFace {
+    fn decode(bytes: &Arc<Vec<u8>>, source: &str) -> std::result::Result<Self, String> {
         let offset = if bytes.starts_with(b"ttcf") {
-            be32(&bytes, 12).unwrap_or(0) as usize
+            be32(bytes, 12).unwrap_or(0) as usize
         } else {
             0
         };
-        let bold = sfnt_weight(&bytes, offset) == Some(700);
-        let italic = sfnt_italic(&bytes, offset);
-        let name = sfnt_face_name(&sfnt_names(&bytes, offset))
-            .unwrap_or_else(|| self.path.to_string_lossy().into_owned());
-        let font = {
-            let _decode = TextTimer::new(TextStage::FaceDecode);
-            FontRasterizer::from_shared_bytes(Arc::new(bytes), 0)
-                .map_err(|error| format!("could not be decoded: {error}"))?
-        };
+        let bold = sfnt_weight(bytes, offset) == Some(700);
+        let italic = sfnt_italic(bytes, offset);
+        let name = sfnt_face_name(&sfnt_names(bytes, offset)).unwrap_or_else(|| source.to_owned());
+        let face = shared_font_face(bytes, 0);
+        let font = prepare_font_face(bytes, 0, &face)
+            .ok_or_else(|| String::from("could not be decoded: invalid font data"))?;
         Ok(GameFontFace {
             font, name, bold, italic,
         })
@@ -263,6 +355,7 @@ struct SelectedFont<'a> {
     name: &'a str,
     bold: bool,
     italic: bool,
+    missing: bool,
 }
 
 fn message_glyph_error(stage: &str, requested: &str, actual: Option<&str>, character: char) -> ScriptError {
@@ -301,7 +394,7 @@ struct NamedFace {
 
 impl NamedFace {
     fn select<'a>(&'a self, font: &'a FontRasterizer) -> SelectedFont<'a> {
-        SelectedFont { font, name: &self.face_name, bold: self.weight == 700, italic: self.italic }
+        SelectedFont { font, name: &self.face_name, bold: self.weight == 700, italic: self.italic, missing: false }
     }
 
     fn get_if_covers(&self, characters: impl IntoIterator<Item = char> + Clone) -> Option<&FontRasterizer> {
@@ -324,19 +417,16 @@ impl NamedFace {
             return font.as_deref();
         }
         let _load = TextTimer::new(TextStage::FaceLoad).face(self.face_name.as_bytes(), self.index);
-        self.font
-            .get_or_init(|| {
-                let bytes = match self.source.as_ref() {
-                    FontSource::Bytes(bytes) => Arc::clone(bytes),
-                    FontSource::File(path) => {
-                        let _read = TextTimer::new(TextStage::FaceRead);
-                        Arc::new(read_font_file(path).ok()?)
-                    }
-                };
-                let _decode = TextTimer::new(TextStage::FaceDecode);
-                FontRasterizer::from_shared_bytes(bytes, self.index).ok().map(Arc::new)
-            })
-            .as_deref()
+        let bytes = match self.source.as_ref() {
+            FontSource::Bytes(bytes) => Some(Arc::clone(bytes)),
+            FontSource::File(path) => shared_font_file(path).ok(),
+        };
+        let prepared = bytes.and_then(|bytes| {
+            let shared = shared_font_face(&bytes, self.index);
+            prepare_font_face(&bytes, self.index, &shared)
+        });
+        let _ = self.font.set(prepared);
+        self.font.get()?.as_deref()
     }
 
 }
@@ -348,10 +438,13 @@ impl Default for DesktopMessageDevice {
             named_fonts: BTreeMap::new(),
             resource_font_files: BTreeMap::new(),
             fallback_faces: Vec::new(),
+            localization_font_family: None,
             #[cfg(any(windows, target_os = "android"))]
             fallback_cache: RefCell::default(),
             platform_substitutions: RefCell::new(BTreeSet::new()),
             fonts_loaded: false,
+            font_registration_us: 0,
+            font_source_versions: Vec::new(),
             fes_font_faces: OnceLock::new(),
             surfaces: BTreeMap::new(),
             composited_glyphs: RefCell::default(),
@@ -460,18 +553,57 @@ impl DesktopMessageDevice {
     }
 
     pub(super) fn load_fonts(&mut self, resources: &ResourceIndex) {
-        if !self.fonts_loaded {
-            self.initialize_fonts(resources, super::load_font(resources).into());
+        // FES and input hooks call this every frame. The registered fonts are
+        // an immutable session snapshot: do not enumerate directories, stat
+        // sources, or rebuild generic font arrays on this path.
+        if self.fonts_loaded {
+            return;
         }
+        self.initialize_fonts(resources, super::load_font(resources).into());
     }
 
+    /// Explicit initialization/refresh boundary. Source version checks belong
+    /// here, outside the per-frame ensure-loaded path; a new player registers
+    /// its own inventory and shared source caches still validate fresh loads.
     pub(super) fn initialize_fonts(&mut self, resources: &ResourceIndex, fonts: Arc<[LoadedFont]>) {
-        if !self.fonts_loaded {
-            self.fonts = fonts;
-            self.load_font_names(resources);
-            self.load_game_font_files(resources);
-            self.fonts_loaded = true;
+        let source_versions = font_registration_versions(resources);
+        let localization_font_family = resources.resource_router()
+            .and_then(|router| router.localization_font_family()).map(str::to_lowercase);
+        if self.fonts_loaded && self.localization_font_family == localization_font_family
+            && self.font_source_versions == source_versions && self.fonts.len() == fonts.len() && self.fonts.iter().zip(fonts.iter()).all(|(old, new)| {
+            old.origin == new.origin && old.index == new.index && Arc::ptr_eq(&old.bytes, &new.bytes)
+        }) {
+            return;
         }
+        let start = std::time::Instant::now();
+        if self.fonts_loaded {
+            self.named_fonts.clear();
+            self.resource_font_files.clear();
+            self.fallback_faces.clear();
+            self.fes_font_faces.take();
+            self.platform_substitutions.get_mut().clear();
+            *self.composited_glyphs.get_mut() = CompositedGlyphCache::default();
+            #[cfg(any(windows, target_os = "android"))]
+            { *self.fallback_cache.get_mut() = FontFallbackCache::default(); }
+        }
+        self.fonts = fonts;
+        self.localization_font_family = localization_font_family;
+        self.load_font_names(resources);
+        self.load_game_font_files(resources);
+        self.font_source_versions = source_versions;
+        self.fonts_loaded = true;
+        self.font_registration_us = start.elapsed().as_micros();
+    }
+
+    pub(super) fn font_prewarm_report(&self) -> String {
+        let mut seen = BTreeSet::new();
+        let bytes: usize = self.fonts.iter().filter(|font| seen.insert(Arc::as_ptr(&font.bytes) as usize))
+            .map(|font| font.bytes.len()).sum();
+        let ready = self.fonts.iter().filter(|font| font.rasterizer.get().is_some_and(Option::is_some)).count();
+        let game_faces = self.fonts.iter().filter(|font| matches!(font.origin.as_ref(), FontOrigin::Resource(_))).count();
+        let files_ready = self.resource_font_files.values().filter(|file| file.prepared_face().is_some_and(|face| face.is_ok())).count();
+        format!("font_prewarm faces={} ready={ready} game_faces={game_faces} system_faces={} unique_bytes={bytes} filename_ready={files_ready}/{} registration_us={}",
+            self.fonts.len(), self.fonts.len() - game_faces, self.resource_font_files.len(), self.font_registration_us)
     }
 
     /// Explicit face aliases are case-insensitive and remain local to this
@@ -591,94 +723,65 @@ impl DesktopMessageDevice {
                 if let ResourceLocation::File { path } = &candidate.location
                     && *path == indexed_path
                 {
+                    let face = OnceLock::new();
+                    // Eager face preparation, including cached failures, keeps
+                    // file-font decoding out of the first message click.
+                    if resource_font_filename(&relative) {
+                        let _ = face.set(GameFontFile::load_loose(path));
+                    }
                     self.resource_font_files.insert(
                         lower[offset + "font/".len()..].to_owned(),
-                        GameFontFile {
-                            path: path.clone(),
-                            face: OnceLock::new(),
-                        },
+                        GameFontFile::Loose { path: path.clone(), face },
                     );
                     break;
                 }
             }
         }
+        // The filename backend also accepts game fonts from the mounted font
+        // archive. Keep an existing loose font as the explicit override.
+        for (name, candidate) in archived_game_fonts(resources) {
+            let key = name.replace('\\', "/").to_ascii_lowercase();
+            self.resource_font_files.entry(key).or_insert_with(|| {
+                let _load = TextTimer::new(TextStage::FaceLoad).face(name.as_bytes(), 0);
+                let face = shared_candidate_font(resources, candidate)
+                    .map_err(|error| format!("could not be read: {error}"))
+                    .and_then(|bytes| GameFontFace::decode(&bytes, name));
+                GameFontFile::Archived(face)
+            });
+        }
     }
 
     fn load_font_names(&mut self, resources: &ResourceIndex) {
-        let names: BTreeSet<_> = resources
-            .files()
-            .iter()
-            .map(|file| file.relative_path.to_string_lossy().replace('\\', "/"))
-            .chain(resources.archives().iter().flat_map(|archive| {
-                archive
-                    .entries
-                    .iter()
-                    .map(|entry| entry.name.replace('\\', "/"))
-            }))
-            .filter(|name| {
-                super::text::use_resource_font(resources, name) && std::path::Path::new(name)
-                    .extension()
-                    .and_then(|extension| extension.to_str())
-                    .is_some_and(|extension| {
-                        ["ttf", "ttc", "otf"]
-                            .iter()
-                            .any(|known| extension.eq_ignore_ascii_case(known))
-                    })
-            })
-            .collect();
+        let names = resource_font_names(resources);
         for name in names {
-            if let Ok(bytes) = super::read_entry_with_fallback(resources, &name) {
-                let bytes = Arc::new(bytes);
+            if let Ok(bytes) = shared_resource_font(resources, &name) {
                 let source = Arc::new(FontSource::Bytes(Arc::clone(&bytes)));
                 self.register_sfnt(&bytes, source, &FontOrigin::Resource(name));
             }
         }
-        #[cfg(windows)]
+        // Discovery remains complete; only rasterizer prewarming is limited.
+        // Unselected files contribute sparse name/style/cmap metadata rather
+        // than whole outline files or eagerly decoded fontdue faces.
+        for path in system_font_paths() {
+            self.register_system_font_path(&path);
+        }
+    }
+
+    fn register_system_font_path(&mut self, path: &std::path::Path) {
+        #[cfg(any(windows, target_os = "android"))]
         {
-            // Enumerating actual installed font files also finds localized
-            // family/full/PostScript names. SFNT names are authoritative; a
-            // filename or registry display label is never used as a face alias.
-            let windows = std::env::var_os("WINDIR")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
-            let mut folders = vec![windows.join("Fonts")];
-            if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-                folders.push(std::path::PathBuf::from(local).join("Microsoft/Windows/Fonts"));
-            }
-            for folder in folders {
-                if let Ok(files) = std::fs::read_dir(folder) {
-                    let mut paths: Vec<_> = files
-                        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-                        .collect();
-                    paths.sort();
-                    for path in paths {
-                        if path
-                            .extension()
-                            .and_then(|extension| extension.to_str())
-                            .is_some_and(|extension| {
-                                ["ttf", "ttc", "otf"]
-                                    .iter()
-                                    .any(|known| extension.eq_ignore_ascii_case(known))
-                            })
-                        {
-                            if let Ok(bytes) = read_font_file(&path) {
-                                self.register_system_sfnt(&bytes, path);
-                            }
-                        }
-                    }
-                }
+            let prepared = self.fonts.iter().find_map(|font| match font.origin.as_ref() {
+                FontOrigin::System(origin) if origin == path => Some(Arc::clone(&font.bytes)),
+                _ => None,
+            });
+            if let Some(bytes) = prepared {
+                self.register_system_sfnt(&bytes, path.to_path_buf());
+            } else if let Ok(metadata) = system_font_metadata(path) {
+                self.register_system_sfnt(&metadata, path.to_path_buf());
             }
         }
-        #[cfg(target_os = "android")]
-        {
-            // Use the same discovered real files as the plain-text backend,
-            // but register every SFNT collection member and style lazily.
-            for path in super::text::android_font_paths() {
-                if let Ok(bytes) = read_font_file(&path) {
-                    self.register_system_sfnt(&bytes, path);
-                }
-            }
-        }
+        #[cfg(not(any(windows, target_os = "android")))]
+        let _ = path;
     }
 
     #[cfg(any(windows, target_os = "android"))]
@@ -738,7 +841,10 @@ impl DesktopMessageDevice {
                 });
             let cached = self.fonts.iter().find(|loaded| {
                 loaded.origin.as_ref() == origin && loaded.index == face
-            }).map_or_else(|| Arc::new(OnceLock::new()), |loaded| Arc::clone(&loaded.rasterizer));
+            }).map_or_else(|| match source.as_ref() {
+                FontSource::Bytes(bytes) => shared_font_face(bytes, face),
+                FontSource::File(_) => Arc::new(OnceLock::new()),
+            }, |loaded| Arc::clone(&loaded.rasterizer));
             let cmap = if cached.get().is_none() {
                 ttf_parser::RawFace::parse(bytes, face).ok()
                     .and_then(|raw| raw.table(ttf_parser::Tag::from_bytes(b"cmap")))
@@ -1058,22 +1164,34 @@ impl DesktopMessageDevice {
         override_name: Option<&[u16]>,
     ) -> Result<SelectedFont<'_>> {
         let _select = TextTimer::new(TextStage::FontSelect);
+        let allow_missing_glyph = !character.is_control() && character != ' ';
         if configuration.font_backend() != 0 {
             let units = override_name.map_or_else(|| configuration.font_name(), |name| name.to_vec());
             let name = String::from_utf16(&units)
                 .map_err(|_| invalid("message font filename has an isolated UTF-16 surrogate"))?;
             let key = name.replace('\\', "/").to_ascii_lowercase();
-            let file = self.resource_font_files.get(&key).ok_or_else(|| ScriptError::HostCallFailed {
+            let file = self.resource_font_files.get(&key).or_else(|| {
+                if std::path::Path::new(&key).extension().is_some() {
+                    return None;
+                }
+                // A bare font name may refer to a uniquely named game font file.
+                let mut matches = ["ttf", "ttc", "otf"].into_iter().filter_map(|extension| {
+                    self.resource_font_files.get(&format!("{key}.{extension}"))
+                });
+                let file = matches.next()?;
+                matches.next().is_none().then_some(file)
+            }).ok_or_else(|| ScriptError::HostCallFailed {
                 message: format!("message font resource font/{name} not found for U+{:04X}; actual_font=none", character as u32),
             })?;
-            let face = file.face.get_or_init(|| file.load()).as_ref().map_err(|error| {
+            let face = file.face().map_err(|error| {
                 message_glyph_error(error, &name, None, character)
             })?;
-            if !face.font.has_character(character) {
+            let missing = !face.font.has_character(character);
+            if missing && !allow_missing_glyph {
                 return Err(message_glyph_error("not covered", &name, Some(&face.name), character));
             }
             return Ok(SelectedFont {
-                font: &face.font, name: &face.name, bold: face.bold, italic: face.italic,
+                font: &face.font, name: &face.name, bold: face.bold, italic: face.italic, missing,
             });
         }
         // The extra DWORD is a Windows character-set selector in its LOW
@@ -1106,6 +1224,13 @@ impl DesktopMessageDevice {
             ));
         }
         let units = override_name.map_or_else(|| configuration.font_name(), |name| name.to_vec());
+        if let Some(fonts) = self.localization_font_family.as_ref().and_then(|family| self.named_fonts.get(family))
+            && let Some((face, font)) = fonts.iter().filter(|face| face.private && !face.last_resort)
+                .filter_map(|face| face.get_if_covers([character]).map(|font| (face, font)))
+                .min_by_key(|(face, _)| (face.italic != italic, face.weight.abs_diff(if bold { 700 } else { 400 })))
+        {
+            return Ok(face.select(font));
+        }
         if units.is_empty() {
             let requested_weight = if bold { 700 } else { 400 };
             let mut candidates: Vec<_> = self
@@ -1120,23 +1245,31 @@ impl DesktopMessageDevice {
                     (i32::from(face.weight) - requested_weight).abs(),
                 )
             });
-            for face in candidates {
+            for &face in &candidates {
                 if let Some(font) = face.get_if_covers([character]) {
                     return Ok(face.select(font));
                 }
             }
             // Font data without usable SFNT names can still be a valid
             // explicitly loaded glyph source.
-            return self
-                .fonts
-                .iter()
-                .filter(|_| self.fallback_faces.is_empty())
-                .find_map(|face| face.for_character(character).map(|font| SelectedFont {
-                    font, name: face.origin.name(), bold: false, italic: false,
-                }))
-                .ok_or_else(|| {
-                    message_glyph_error("no covering font", "<default>", None, character)
-                });
+            if self.fallback_faces.is_empty() {
+                if let Some((face, font)) = self.fonts.iter()
+                    .find_map(|face| face.for_character(character).map(|font| (face, font)))
+                {
+                    return Ok(SelectedFont { font, name: face.origin.name(), bold: false, italic: false, missing: false });
+                }
+                if allow_missing_glyph && let Some((face, font)) = self.fonts.iter()
+                    .find_map(|face| face.rasterizer().map(|font| (face, font)))
+                {
+                    return Ok(SelectedFont { font, name: face.origin.name(), bold: false, italic: false, missing: true });
+                }
+            }
+            if allow_missing_glyph
+                && let Some((face, font)) = candidates.into_iter().find_map(|face| face.get().map(|font| (face, font)))
+            {
+                return Ok(SelectedFont { missing: true, ..face.select(font) });
+            }
+            return Err(message_glyph_error("no covering font", "<default>", None, character));
         }
         let name = String::from_utf16(&units)
             .map_err(|_| invalid("message font name has an isolated UTF-16 surrogate"))?;
@@ -1161,6 +1294,17 @@ impl DesktopMessageDevice {
         #[cfg(any(windows, target_os = "android"))]
         if let Some(selected) = self.platform_substitute(&units, configuration, character, bold, italic) {
             return Ok(selected);
+        }
+        // Render the face's normal glyph zero after every covering face
+        // has been tried. The original character remains in the message.
+        if allow_missing_glyph {
+            if let Some((face, font)) = candidates.iter().find_map(|&face| face.get().map(|font| (face, font))) {
+                return Ok(SelectedFont { missing: true, ..face.select(font) });
+            }
+            #[cfg(any(windows, target_os = "android"))]
+            if let Some(selected) = self.platform_substitute(&units, configuration, ' ', bold, italic) {
+                return Ok(SelectedFont { missing: true, ..selected });
+            }
         }
         Err(message_glyph_error(
             "no covering font", &name, candidates.first().map(|face| face.face_name.as_str()), character,
@@ -1239,20 +1383,30 @@ impl DesktopMessageDevice {
         &self,
         configuration: &MessageConfiguration,
         character: char,
-        size: u32,
+        height: i32,
     ) -> Result<i32> {
+        let size = message_font_size(height)?;
         if size == 0 {
             return Ok(0);
         }
-        if size > i32::MAX as u32 {
-            return Err(invalid("message font size exceeds i32"));
+        if ansi_record_separator(configuration, character) {
+            // GetTextExtentPoint32A gives 0 for byte 0x1e. In fixed-width
+            // mode the original single-byte branch applies a half-cell minimum.
+            return Ok(if configuration.measure_parameter() == 0 {
+                0
+            } else {
+                height / 2 + i32::from(height % 2 > 0)
+            });
         }
         let bold = configuration.font_weight() == 700;
         let selected = self.font(configuration, character, bold, false, None)?;
         let _measure = TextTimer::new(TextStage::GlyphMeasure);
-        let measured = selected.font
-            .measure_styled(character, size, bold && !selected.bold, false)
-            .map_err(|error| message_glyph_error(
+        let bold = bold && !selected.bold;
+        let measured = if selected.missing {
+            selected.font.rasterize_missing_glyph(size, bold, false).map(|glyph| glyph.advance())
+        } else {
+            selected.font.measure_styled(character, size, bold, false)
+        }.map_err(|error| message_glyph_error(
                 &format!("measurement failed: {error}"),
                 &requested_font_name(configuration, None), Some(selected.name), character,
             ))?;
@@ -1262,19 +1416,17 @@ impl DesktopMessageDevice {
         let mut buffer = [0; 4];
         let (bytes, _, errors) = encoding_rs::SHIFT_JIS.encode(character.encode_utf8(&mut buffer));
         let fixed = if !errors && bytes.len() == 2 {
-            size
+            height
         } else {
-            size.div_ceil(2)
+            height / 2 + i32::from(height % 2 > 0)
         };
-        Ok(measured.max(fixed as i32))
+        Ok(measured.max(fixed))
     }
 
-    fn measure_inline_image(&self, configuration: &MessageConfiguration, size: u32) -> Result<i32> {
+    fn measure_inline_image(&self, configuration: &MessageConfiguration, height: i32) -> Result<i32> {
+        let size = message_font_size(height)?;
         if size == 0 {
             return Ok(0);
-        }
-        if size > i32::MAX as u32 {
-            return Err(invalid("inline image nominal text size exceeds i32"));
         }
         let bold = configuration.font_weight() == 700;
         // Original ui measures code ten through the ordinary selected font,
@@ -1307,7 +1459,7 @@ impl DesktopMessageDevice {
         Ok(if configuration.measure_parameter() == 0 {
             measured
         } else {
-            measured.max(size.div_ceil(2) as i32)
+            measured.max(height / 2 + i32::from(height % 2 > 0))
         })
     }
 
@@ -1353,19 +1505,21 @@ impl DesktopMessageDevice {
             return GlyphMask::from_alpha_with_metrics(0, 0, Vec::new(), GlyphMetrics::default())
                 .map_err(|_| invalid("empty message glyph construction failed"));
         }
-        let selected = self.font(configuration, character, bold, italic, override_name)?;
+        let record_separator = ansi_record_separator(configuration, character);
+        let font_character = if record_separator { ' ' } else { character };
+        let selected = self.font(configuration, font_character, bold, italic, override_name)?;
         let _raster = TextTimer::new(TextStage::GlyphRaster);
-        selected.font
-            .rasterize_styled(
-                character,
-                size,
-                bold && !selected.bold,
-                italic && !selected.italic,
-            )
-            .map_err(|error| message_glyph_error(
-                &format!("rasterization failed: {error}"),
-                &requested_font_name(configuration, override_name), Some(selected.name), character,
-            ))
+        let bold = bold && !selected.bold;
+        let italic = italic && !selected.italic;
+        let glyph = if record_separator || selected.missing {
+            selected.font.rasterize_missing_glyph(size, bold, italic)
+        } else {
+            selected.font.rasterize_styled(character, size, bold, italic)
+        };
+        glyph.map_err(|error| message_glyph_error(
+            &format!("rasterization failed: {error}"),
+            &requested_font_name(configuration, override_name), Some(selected.name), character,
+        ))
     }
 
     fn paint_entry(
@@ -1421,11 +1575,12 @@ impl DesktopMessageDevice {
         {
             return Ok([0; 4]);
         }
-        let size = if *ruby {
+        let height = if *ruby {
             style.ruby_size
         } else {
             style.text_size
-        };
+        } as i32;
+        let size = message_font_size(height)?;
         let tail = if request.configuration.encoding() == MessageEncoding::Cp932 {
             0xc4
         } else {
@@ -1758,6 +1913,21 @@ fn paint_failure(error: ScriptError) -> MessagePaintFailure {
     }
 }
 
+fn ansi_record_separator(configuration: &MessageConfiguration, character: char) -> bool {
+    // GetGlyphOutlineA renders the default glyph for this single-byte value.
+    configuration.encoding() == MessageEncoding::Cp932
+        && configuration.font_backend() == 0
+        && character == '\u{001e}'
+}
+
+fn message_font_size(height: i32) -> Result<u32> {
+    // GDI uses a negative character height for either sign of the record height.
+    height
+        .checked_abs()
+        .map(|size| size as u32)
+        .ok_or_else(|| invalid("message font size exceeds i32"))
+}
+
 fn layout_atoms(
     device: &DesktopMessageDevice,
     configuration: &MessageConfiguration,
@@ -1798,21 +1968,17 @@ fn layout_atoms(
                 ruby,
                 ..
             } => {
-                let size = if *ruby {
+                let height = if *ruby {
                     style.ruby_size
                 } else {
                     style.text_size
-                };
+                } as i32;
                 let width = if atom.inline_image.is_some() {
-                    device.measure_inline_image(configuration, size)?
+                    device.measure_inline_image(configuration, height)?
                 } else {
-                    device.measure(configuration, *character, size)?
+                    device.measure(configuration, *character, height)?
                 };
-                [
-                    width,
-                    i32::try_from(size)
-                        .map_err(|_| invalid("message layout glyph size exceeds i32"))?,
-                ]
+                [width, height]
             }
             _ => [0; 2],
         });
@@ -2499,17 +2665,128 @@ mod game_font_tests {
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    #[test]
+    fn warmed_font_load_keeps_session_snapshot_until_explicit_refresh() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let fixture = FontFixture(std::env::temp_dir().join(format!("cs2-font-session-{nonce}")));
+        fs::create_dir_all(fixture.0.join("font")).unwrap();
+        let windows = PathBuf::from(std::env::var_os("WINDIR").unwrap());
+        let bytes = fs::read(windows.join("Fonts/arial.ttf")).unwrap();
+        let path = fixture.0.join("font/face.ttf");
+        fs::write(&path, &bytes).unwrap();
+        let index = ResourceIndex::scan(&fixture.0).unwrap();
+        let mut device = DesktopMessageDevice::default();
+        device.load_fonts(&index);
+        let original = Arc::clone(&device.fonts);
+        let mut replacement = bytes;
+        replacement.extend_from_slice(&[0, 0, 0, 0]);
+        fs::write(&path, replacement).unwrap();
+
+        // Runtime updates use the already registered session snapshot, including
+        // when the backing filesystem changes. Refresh is an explicit operation.
+        let start = std::time::Instant::now();
+        for _ in 0..1_000 {
+            device.load_fonts(&index);
+            assert!(Arc::ptr_eq(&original, &device.fonts),
+                "a frame must not revalidate or replace the registered font inventory");
+        }
+        eprintln!("warmed_font_load calls=1000 total_us={}", start.elapsed().as_micros());
+
+        device.initialize_fonts(&index, super::super::text::load_font(&index).into());
+        assert!(!Arc::ptr_eq(&original, &device.fonts));
+        let original_face = original.iter().find(|font| matches!(font.origin.as_ref(), FontOrigin::Resource(_))).unwrap();
+        let refreshed_face = device.fonts.iter().find(|font| matches!(font.origin.as_ref(), FontOrigin::Resource(_))).unwrap();
+        assert!(!Arc::ptr_eq(&original_face.bytes, &refreshed_face.bytes));
+        assert!(original_face.rasterizer.get().unwrap().as_ref().unwrap().has_character('A'));
+    }
+
+    #[test]
+    fn font_metadata_discovers_unprewarmed_real_system_style_without_decoding() {
+        let windows = PathBuf::from(std::env::var_os("WINDIR").unwrap());
+        let path = windows.join("Fonts/arialbi.ttf");
+        let mut device = DesktopMessageDevice::default();
+        device.register_system_font_path(&path);
+        let candidates = device.named_fonts.get("arial").unwrap();
+        let face = candidates.iter().find(|face| face.weight == 700 && face.italic).unwrap();
+        assert!(face.font.get().is_none(), "metadata indexing must not decode unselected rasterizers");
+        assert!(face.get_if_covers(['A']).is_some());
+        assert_eq!(face.weight, 700);
+        assert!(face.italic);
+    }
+
+    #[test]
+    fn font_registry_reloads_replaced_added_and_removed_sources_beyond_generic_limit() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let fixture = FontFixture(std::env::temp_dir().join(format!("cs2-font-full-version-{nonce}")));
+        fs::create_dir_all(fixture.0.join("font")).unwrap();
+        let windows = PathBuf::from(std::env::var_os("WINDIR").unwrap());
+        let bytes = fs::read(windows.join("Fonts/arial.ttf")).unwrap();
+        for number in 0..64 { fs::write(fixture.0.join(format!("font/{number:02}.ttf")), &bytes).unwrap(); }
+        fs::write(fixture.0.join("font/zz-extra.ttf"), &bytes).unwrap();
+        let index = ResourceIndex::scan(&fixture.0).unwrap();
+        let generic: Arc<[LoadedFont]> = super::super::text::load_font(&index).into();
+        assert_eq!(generic.len(), 64);
+        assert!(!generic.iter().any(|font| font.origin.name().ends_with("zz-extra.ttf")));
+        let mut device = DesktopMessageDevice::default();
+        device.initialize_fonts(&index, Arc::clone(&generic));
+        let original = Arc::clone(&device.resource_font_files["zz-extra.ttf"].face().unwrap().font);
+        let mut replacement = bytes.clone();
+        replacement.extend_from_slice(&[0, 0, 0, 0]);
+        fs::write(fixture.0.join("font/zz-extra.ttf"), replacement).unwrap();
+        device.initialize_fonts(&index, Arc::clone(&generic));
+        let replaced = &device.resource_font_files["zz-extra.ttf"].face().unwrap().font;
+        assert!(!Arc::ptr_eq(&original, replaced), "65th source must invalidate its filename face");
+        fs::write(fixture.0.join("font/new.ttf"), &bytes).unwrap();
+        device.initialize_fonts(&ResourceIndex::scan(&fixture.0).unwrap(), Arc::clone(&generic));
+        assert!(device.resource_font_files.contains_key("new.ttf"));
+        fs::remove_file(fixture.0.join("font/zz-extra.ttf")).unwrap();
+        device.initialize_fonts(&ResourceIndex::scan(&fixture.0).unwrap(), generic);
+        assert!(!device.resource_font_files.contains_key("zz-extra.ttf"));
+        assert!(original.has_character('A'));
+    }
+
+    #[test]
+    fn font_cache_backend1_is_ready_and_reuses_family_face() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let fixture = FontFixture(std::env::temp_dir().join(format!("cs2-font-shared-{nonce}")));
+        fs::create_dir_all(fixture.0.join("font")).unwrap();
+        let windows = PathBuf::from(std::env::var_os("WINDIR").unwrap());
+        fs::copy(windows.join("Fonts/arial.ttf"), fixture.0.join("font/face.ttf")).unwrap();
+        let index = ResourceIndex::scan(&fixture.0).unwrap();
+        let loaded: Arc<[LoadedFont]> = super::super::text::load_font(&index).into();
+        let mut device = DesktopMessageDevice::default();
+        device.initialize_fonts(&index, Arc::clone(&loaded));
+        let file = device.resource_font_files.get("face.ttf").unwrap();
+        assert!(file.prepared_face().is_some(), "filename backend must prepare its face during startup");
+        let filename = device.font(&configuration("face.ttf", 1), 'A', false, false, None).unwrap();
+        let family = device.font(&configuration("Arial", 0), 'A', false, false, None).unwrap();
+        assert!(std::ptr::eq(filename.font, family.font), "filename/family backends must share decoded face and glyph cache");
+        let filename_mask = filename.font.rasterize_styled_shared('A', 24, false, false).unwrap();
+        let family_mask = family.font.rasterize_styled_shared('A', 24, false, false).unwrap();
+        assert!(Arc::ptr_eq(&filename_mask, &family_mask), "one backend must hit glyphs cached by the other");
+        let original = loaded.iter().find(|face| matches!(face.origin.as_ref(), FontOrigin::Resource(_))).unwrap();
+        let named = device.named_fonts.get("arial").unwrap().iter().find(|face| face.private).unwrap();
+        match named.source.as_ref() {
+            FontSource::Bytes(bytes) => assert!(Arc::ptr_eq(bytes, &original.bytes), "SFNT alias discovery must reuse original bytes"),
+            _ => panic!("game face source must retain shared bytes"),
+        }
+    }
+
     struct FontFixture(PathBuf);
 
     impl Drop for FontFixture {
         fn drop(&mut self) {
+            for number in 0..64 { let _ = fs::remove_file(self.0.join(format!("font/{number:02}.ttf"))); }
             for relative in [
                 "inner/config/startup.xml",
+                "inner/font.int",
                 "inner/font/face.ttf",
                 "inner/font/broken.ttf",
                 "inner/other/outside.ttf",
                 "font/face.ttf",
                 "font/outside.ttf",
+                "font/zz-extra.ttf",
+                "font/new.ttf",
             ] {
                 let _ = fs::remove_file(self.0.join(relative));
             }
@@ -2533,6 +2810,163 @@ mod game_font_tests {
         let mut bytes = defaults.configuration(encoding).unwrap().bytes().to_vec();
         bytes[0x118..0x11c].copy_from_slice(&backend.to_le_bytes());
         MessageConfiguration::from_bytes(&bytes, encoding).unwrap()
+    }
+
+    #[test]
+    fn relative_font_size_crosses_zero_in_layout_and_paint() {
+        use cs2_runtime::message_object::MessagePlaneDisplay;
+
+        let windows = PathBuf::from(std::env::var_os("WINDIR").unwrap());
+        let font = fs::read(windows.join("Fonts/arial.ttf")).unwrap();
+        let mut device = DesktopMessageDevice::default();
+        device.bind_font("Arial", &font, 0).unwrap();
+        let configuration = configuration("Arial", 0);
+        let mut message = MessageObject::new(-1, MessageEncoding::Unicode);
+        let scale = Some(5);
+        message.recreate(configuration.bytes(), scale, &mut device).unwrap();
+        message.append(br"A\n\f-40\w0A\f+8A\f+8A\fnA").unwrap();
+        message.prepare(scale, &mut device).unwrap();
+
+        let sizes: Vec<_> = message.layout().unwrap().entries.iter().filter_map(|entry| {
+            let atom = &message.atoms()[entry.atom?];
+            let MessageAtomKind::Glyph { style, .. } = atom.kind else { return None };
+            assert_eq!(style.text_size as i32, entry.size[1]);
+            Some(entry.size)
+        }).collect();
+        assert_eq!(sizes.iter().map(|size| size[1]).collect::<Vec<_>>(), [24, -16, -8, 0, 24]);
+        for &[width, height] in &sizes {
+            assert_eq!(width, device.measure(&configuration, 'A', height.abs()).unwrap());
+        }
+
+        let display = MessagePlaneDisplay::Visible;
+        message.start(0, display, 100, scale, &mut device).unwrap();
+        message.force_complete(display, scale, &mut device).unwrap();
+        assert_eq!(message.remaining_all().unwrap(), 0);
+    }
+
+    #[test]
+    fn uncovered_message_character_uses_glyph_zero_and_reveals_later_text() {
+        use cs2_runtime::message_object::MessagePlaneDisplay;
+
+        let windows = PathBuf::from(std::env::var_os("WINDIR").unwrap());
+        let font = fs::read(windows.join("Fonts/arial.ttf")).unwrap();
+        let mut device = DesktopMessageDevice::default();
+        device.bind_font("Test face", &font, 0).unwrap();
+        let configuration = configuration("Test face", 0);
+        let missing = '\u{e71a}';
+        let selected = device.font(&configuration, missing, false, false, None).unwrap();
+        assert!(!selected.font.has_character(missing));
+        let placeholder = selected.font.rasterize_missing_glyph(24, false, false).unwrap();
+        let glyph = device.rasterize_mask(&configuration, missing, 24, false, false, None).unwrap();
+        assert_eq!(glyph.metrics(), placeholder.metrics());
+        assert_eq!(glyph.alpha(), placeholder.alpha());
+        assert!(glyph.alpha().iter().any(|&coverage| coverage > 0));
+        assert!(glyph.advance() > 0);
+        assert!(!device.font(&configuration, 'B', false, false, None).unwrap().missing);
+
+        let mut message = MessageObject::new(-1, MessageEncoding::Unicode);
+        let scale = Some(5);
+        let source = "A\u{e71a}B";
+        message.recreate(configuration.bytes(), scale, &mut device).unwrap();
+        message.append(source.as_bytes()).unwrap();
+        message.prepare(scale, &mut device).unwrap();
+        assert_eq!(message.source(), source);
+        let entries = &message.layout().unwrap().entries;
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[1].size[0], glyph.advance());
+        let [start, top] = entries[2].position;
+
+        let display = MessagePlaneDisplay::Visible;
+        message.start(0, display, 100, scale, &mut device).unwrap();
+        message.force_complete(display, scale, &mut device).unwrap();
+        assert_eq!(message.remaining_all().unwrap(), 0);
+        let rendered = &device.surface(message.id()).unwrap().visible;
+        let width = rendered.width() as usize;
+        let start = start as usize;
+        let top = top as usize;
+        assert!(rendered.pixels().chunks_exact(width * 4).skip(top).take(24).any(|row| {
+            row[start * 4..].chunks_exact(4).any(|pixel| pixel[3] > 0)
+        }));
+
+        let font = Arc::new(font);
+        let file = GameFontFile::Archived(GameFontFace::decode(&font, "font/face.ttf"));
+        let file_font = Arc::clone(&file.face().unwrap().font);
+        device.resource_font_files.insert("face.ttf".into(), file);
+        let file_configuration = self::configuration("face.ttf", 1);
+        let glyph = device.rasterize_mask(&file_configuration, missing, 24, false, false, None).unwrap();
+        let placeholder = file_font.rasterize_missing_glyph(24, false, false).unwrap();
+        assert_eq!(glyph.metrics(), placeholder.metrics());
+        assert_eq!(glyph.alpha(), placeholder.alpha());
+
+        let invalid = GameFontFile::Archived(GameFontFace::decode(&Arc::new(Vec::new()), "font/invalid.ttf"));
+        device.resource_font_files.insert("invalid.ttf".into(), invalid);
+        let invalid_configuration = self::configuration("invalid.ttf", 1);
+        let error = device.measure(&invalid_configuration, missing, 24).unwrap_err();
+        assert!(error.to_string().contains("could not be decoded"));
+
+        let file_configuration = self::configuration("missing-font.ttf", 1);
+        let error = device.measure(&file_configuration, missing, 24).unwrap_err();
+        assert!(error.to_string().contains("not found"));
+
+        let device = DesktopMessageDevice {
+            fonts: vec![LoadedFont {
+                origin: Arc::new(FontOrigin::Resource("font/unnamed.ttf".into())),
+                index: 0,
+                bytes: Arc::clone(&font),
+                rasterizer: Arc::default(),
+            }].into(),
+            ..DesktopMessageDevice::default()
+        };
+        let unnamed = self::configuration("", 0);
+        let glyph = device.rasterize_mask(&unnamed, missing, 24, false, false, None).unwrap();
+        assert_eq!(glyph.metrics(), placeholder.metrics());
+        assert_eq!(glyph.alpha(), placeholder.alpha());
+    }
+
+    #[test]
+    fn ansi_record_separator_preserves_source_and_paints_missing_glyph() {
+        use cs2_runtime::message_object::MessagePlaneDisplay;
+
+        let windows = PathBuf::from(std::env::var_os("WINDIR").unwrap());
+        let font = fs::read(windows.join("Fonts/msgothic.ttc")).unwrap();
+        let mut device = DesktopMessageDevice::default();
+        device.bind_font("MS Gothic", &font, 0).unwrap();
+        let encoding = MessageEncoding::Cp932;
+        let defaults = MessageDefaults {
+            font_name: "MS Gothic".encode_utf16().collect(),
+            bold: false,
+            shadow: 0,
+            outline: 0,
+            glyph_parameter: Some(128),
+            gradual: false,
+        };
+        let proportional = defaults.configuration(encoding).unwrap();
+        assert_eq!(device.measure(&proportional, '\u{001e}', 24).unwrap(), 0);
+        let mut fixed_bytes = proportional.bytes().to_vec();
+        fixed_bytes[0x80..0x84].copy_from_slice(&1u32.to_le_bytes());
+        let fixed = MessageConfiguration::from_bytes(&fixed_bytes, encoding).unwrap();
+        assert_eq!(device.measure(&fixed, '\u{001e}', 25).unwrap(), 13);
+        let glyph = device.rasterize_mask(&proportional, '\u{001e}', 24, false, false, None).unwrap();
+        assert!(glyph.alpha().iter().any(|&value| value > 0));
+
+        let mut message = MessageObject::new(-1, encoding);
+        let scale = Some(5);
+        message.recreate(proportional.bytes(), scale, &mut device).unwrap();
+        let source = b"\xc4\xd8\x1e\xa1\xad\xa1\xad\xa1\xa3";
+        let text = "\u{5462}\u{001e}\u{2026}\u{2026}\u{3002}";
+        message.append_decoded(source, text).unwrap();
+        assert_eq!(message.source(), text);
+        message.prepare(scale, &mut device).unwrap();
+        let layout = message.layout().unwrap();
+        assert_eq!(layout.entries[1].size[0], 0);
+        assert_eq!(layout.entries[1].position[0], layout.entries[2].position[0]);
+        let display = MessagePlaneDisplay::Visible;
+        message.start(0, display, 100, scale, &mut device).unwrap();
+        message.force_complete(display, scale, &mut device).unwrap();
+        assert_eq!(message.remaining_all().unwrap(), 0);
+        let unicode = configuration("MS Gothic", 0);
+        assert!(device.measure(&unicode, '\u{001e}', 24).is_err());
+        assert!(device.measure(&proportional, '\u{001d}', 24).is_err());
     }
 
     #[test]
@@ -2617,15 +3051,22 @@ mod game_font_tests {
         let requested = configuration("Uninstalled game family", 0);
         let glyph = device.mask(&requested, '\u{2014}', 24, false, false).unwrap();
         assert!(glyph.alpha().iter().any(|&alpha| alpha != 0));
+        assert!(!device.font(&requested, '\u{2014}', false, false, None).unwrap().missing);
         assert!(device.font_substitutions()[0].selected_name.to_lowercase().contains("arial"));
-        let error = device.mask(&requested, '\u{10ffff}', 24, false, false).unwrap_err().to_string();
+        let selected = device.font(&requested, '\u{10ffff}', false, false, None).unwrap();
+        assert!(selected.missing);
+        let glyph = device.mask(&requested, '\u{10ffff}', 24, false, false).unwrap();
+        let placeholder = selected.font.rasterize_missing_glyph(24, false, false).unwrap();
+        assert_eq!(glyph.alpha(), placeholder.alpha());
+        let error = DesktopMessageDevice::default()
+            .mask(&requested, '\u{10ffff}', 24, false, false).unwrap_err().to_string();
         assert!(error.contains("codepoint=U+10FFFF"));
         assert!(error.contains("requested_font=\"Uninstalled game family\""));
         assert!(error.contains("actual_font=\"<none>\""));
     }
 
     #[test]
-    fn message_backend1_routes_only_the_active_loose_game_fonts() {
+    fn message_backend1_routes_active_loose_and_archived_game_fonts() {
         let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let fixture = FontFixture(std::env::temp_dir().join(format!("cs2-font-route-{nonce}")));
         for relative in ["inner/config", "inner/font", "inner/other", "font"] {
@@ -2633,15 +3074,33 @@ mod game_font_tests {
         }
         fs::write(
             fixture.0.join("inner/config/startup.xml"),
-            br#"<?xml version="1.0" encoding="UTF-8"?><document/>"#,
+            br#"<?xml version="1.0" encoding="UTF-8"?><document><INT><int00><int>font.int</int><dir>font</dir></int00></INT></document>"#,
         ).unwrap();
         let windows = PathBuf::from(std::env::var_os("WINDIR").unwrap());
         let font = fs::read(windows.join("Fonts/arial.ttf")).unwrap();
         fs::write(fixture.0.join("inner/font/face.ttf"), &font).unwrap();
+        fs::write(fixture.0.join("inner/font/ambiguous.ttf"), &font).unwrap();
+        fs::write(fixture.0.join("inner/font/ambiguous.otf"), &font).unwrap();
         fs::write(fixture.0.join("inner/font/broken.ttf"), b"bad font").unwrap();
         fs::write(fixture.0.join("inner/other/outside.ttf"), &font).unwrap();
         fs::write(fixture.0.join("font/face.ttf"), b"outer decoy").unwrap();
         fs::write(fixture.0.join("font/outside.ttf"), &font).unwrap();
+        let archive_entries = [
+            (b"archived.ttf".as_slice(), font.as_slice()),
+            (b"face.ttf".as_slice(), b"bad archive font".as_slice()),
+        ];
+        let mut archive = vec![0u8; 8 + 72 * archive_entries.len()];
+        archive[..4].copy_from_slice(b"KIF\0");
+        archive[4..8].copy_from_slice(&(archive_entries.len() as u32).to_le_bytes());
+        for (index, (name, payload)) in archive_entries.into_iter().enumerate() {
+            let entry = 8 + 72 * index;
+            let offset = archive.len() as u32;
+            archive[entry..entry + name.len()].copy_from_slice(name);
+            archive[entry + 64..entry + 68].copy_from_slice(&offset.to_le_bytes());
+            archive[entry + 68..entry + 72].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+            archive.extend_from_slice(payload);
+        }
+        fs::write(fixture.0.join("inner/font.int"), archive).unwrap();
 
         let index = ResourceIndex::scan(&fixture.0).unwrap();
         assert!(index.startup_configuration().unwrap().is_some());
@@ -2651,18 +3110,29 @@ mod game_font_tests {
 
         let by_file = device.mask(&configuration("FACE.TTF", 1), 'A', 24, false, false).unwrap();
         let by_family = device.mask(&configuration("TEST FAMILY", 0), 'A', 24, false, false).unwrap();
+        let by_archive = device.mask(&configuration("ARCHIVED.TTF", 1), 'A', 24, false, false).unwrap();
+        let by_archive_stem = device.mask(&configuration("Archived", 1), 'A', 24, false, false).unwrap();
+        let by_loose_stem = device.mask(&configuration("Face", 1), 'A', 24, false, false).unwrap();
         assert!(by_file.alpha().iter().any(|&alpha| alpha != 0));
         assert_eq!(by_file.alpha(), by_family.alpha());
+        assert_eq!(by_archive.alpha(), by_family.alpha());
+        assert_eq!(by_archive_stem.alpha(), by_archive.alpha());
+        assert_eq!(by_loose_stem.alpha(), by_file.alpha());
         let error = |name, character| {
             device.mask(&configuration(name, 1), character, 24, false, false).unwrap_err().to_string()
         };
         assert!(error("outside.ttf", 'A').contains("not found"));
+        assert!(error("archived.otf", 'A').contains("not found"));
+        assert!(error("ambiguous", 'A').contains("not found"));
         assert!(error("Test family", 'A').contains("not found"));
         assert!(error("broken.ttf", 'A').contains("could not be decoded"));
-        let missing = error("face.ttf", '\u{10ffff}');
-        assert!(missing.contains("codepoint=U+10FFFF"));
-        assert!(missing.contains("requested_font=\"face.ttf\""));
-        assert!(missing.contains("actual_font=\"Arial"));
+        let missing = '\u{10ffff}';
+        let by_file = configuration("face.ttf", 1);
+        let selected = device.font(&by_file, missing, false, false, None).unwrap();
+        assert!(selected.missing);
+        let glyph = device.mask(&by_file, missing, 24, false, false).unwrap();
+        let placeholder = selected.font.rasterize_missing_glyph(24, false, false).unwrap();
+        assert_eq!(glyph.alpha(), placeholder.alpha());
     }
 }
 
@@ -2980,6 +3450,8 @@ pub(super) fn draw_message_plane(
     registered_size: [u32; 2],
 ) -> Result<()> {
     draw_message_plane_with_tint(target, frame, node, offset, registered_size, message_plane_tint(node))
+        .map_err(|error| error.downcast::<ScriptError>()
+            .unwrap_or_else(|_| invalid("message plane scaled/color pixel composition failed")))
 }
 
 pub(super) fn message_plane_tint(node: &super::SceneNode) -> u32 {
@@ -2993,7 +3465,7 @@ pub(super) fn draw_message_plane_with_tint(
     offset: [i32; 2],
     registered_size: [u32; 2],
     color: u32,
-) -> Result<()> {
+) -> anyhow::Result<()> {
     if !node.visible {
         return Ok(());
     }
@@ -3006,7 +3478,7 @@ pub(super) fn draw_message_plane_with_tint(
     {
         return Err(invalid(
             "message plane transform contains nonfinite coordinates",
-        ));
+        ).into());
     }
     if frame.width() == 0 || frame.height() == 0 || node.scale[0] == 0.0 || node.scale[1] == 0.0 {
         // Degenerate geometry draws no pixels but retains text/reveal state.
@@ -3042,9 +3514,10 @@ pub(super) fn draw_message_plane_with_tint(
     if super::gpu_raster::draw_image(target, &tinted, &options) {
         return Ok(());
     }
+    target.try_pixels()?;
     // Canvas already supports signed/mirrored scales and clips to the viewport.
     // An unscaled registration rectangle would incorrectly cut enlarged text.
     target
         .draw_frame(&tinted, &options)
-        .map_err(|_| invalid("message plane scaled/color pixel composition failed"))
+        .map_err(|_| invalid("message plane scaled/color pixel composition failed").into())
 }

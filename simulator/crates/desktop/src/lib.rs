@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 mod text;
-use text::{load_font, draw_message_text};
+use text::load_font;
 mod audio;
 mod audio_decode;
 mod wav_decode;
@@ -33,6 +33,7 @@ pub use audio_decode::{AudioCodec, AudioProbe, DecodedAudio};
 pub use audio_control::{set_playback_properties, set_playback_repeat_count};
 mod sound_native;
 mod sound_control;
+mod sound_async;
 mod sound_task;
 mod reserved_native;
 mod sound_legacy;
@@ -75,10 +76,12 @@ mod message_backend;
 mod message_platform;
 mod input_history_native;
 mod legacy_text_native;
+#[cfg(test)]
 mod legacy_native925;
 mod ordinary_native;
 mod ordinary_pair_table;
 mod resource_preload;
+mod script_prefetch;
 mod name_table_format;
 mod image_native;
 mod image_export_native;
@@ -95,8 +98,11 @@ mod emocon_native;
 mod string_native;
 mod file_native;
 mod portable_host;
-pub use portable_host::HostFrameTiming;
+pub use portable_host::{HostFrameTiming, HostPresentationFrame};
 mod perf_detail;
+mod visual_progress;
+mod host_work_budget;
+mod host_pacing;
 pub use perf_detail::HostPerfDetails;
 use portable_host::{HostPhase, measure_host_operation, measure_host_phase, measure_script_detail};
 #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
@@ -106,6 +112,10 @@ mod achievement_native;
 pub use achievement_native::LocalAchievement;
 mod window_control;
 pub use window_control::HostWindowRequest;
+mod fes_window;
+pub use fes_window::{HostCursorImage, HostTextEntry};
+#[cfg(windows)]
+mod fes_window_windows;
 mod ui_resources;
 mod settings_menu_native;
 #[cfg(windows)]
@@ -128,6 +138,7 @@ mod fes_controls;
 mod fes_text;
 mod fes_sound;
 mod fes_globals;
+mod fes_gallery;
 mod fes_settings;
 mod configuration;
 mod save_native;
@@ -138,6 +149,7 @@ mod css_model_render;
 mod css_model_shader;
 mod backlog_native;
 mod cst_context_native;
+mod cst_legacy_choice;
 mod story_trace;
 pub use story_trace::story_trace_08::Eye08Body;
 pub use story_trace::story_trace_14::Grisaia14Body;
@@ -162,6 +174,7 @@ mod calendar_native;
 mod clipboard_native;
 mod frame_capture;
 mod scene_compositor;
+mod scene_snapshot;
 mod dictionary_native;
 mod task_wrapper_native;
 mod top_task_native;
@@ -186,23 +199,7 @@ mod particle_canvas;
 mod particle_canvas_native;
 mod particle_render;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ScriptTextEncoding {
-    #[default]
-    Cp932,
-    Gbk,
-    Utf8,
-}
-
-impl ScriptTextEncoding {
-    pub fn decode(self, bytes: &[u8]) -> String {
-        match self {
-            Self::Cp932 => encoding_rs::SHIFT_JIS.decode(bytes).0.into_owned(),
-            Self::Gbk => encoding_rs::GBK.decode(bytes).0.into_owned(),
-            Self::Utf8 => String::from_utf8_lossy(bytes).into_owned(),
-        }
-    }
-}
+pub use cs2_runtime::message_object::ScriptTextEncoding;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogicEvent {
@@ -304,6 +301,8 @@ impl ParticleObjectState {
 #[derive(Debug, Clone, PartialEq, cs2_runtime::graph_serde::Serialize, cs2_runtime::graph_serde::Deserialize)]
 #[serde(crate = "cs2_runtime::graph_serde")]
 struct SoundChannelState {
+    #[serde(skip)]
+    pending_start: Option<sound_async::PendingSoundStart>,
     resource: Option<String>,
     handle: Option<u64>,
     looped: bool,
@@ -347,7 +346,18 @@ struct DesktopSoundPart {
     play_enabled: i32,
     mute: i32,
     voice_mute: i32,
+    defaults: DesktopSoundDefaults,
     children: Vec<DesktopSoundPart>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct DesktopSoundDefaults {
+    volume: Option<i32>,
+    play: Option<i32>,
+    system_voice: Option<i32>,
+    voice_volume: Option<i32>,
+    mute: Option<i32>,
+    voice_mute: Option<i32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -361,6 +371,7 @@ struct DesktopSoundConfig {
     master_skip_volume: Option<i32>,
     master_mute: i32,
     master_voice_mute: i32,
+    defaults: DesktopSoundDefaults,
     user_overrides: BTreeMap<Vec<u8>, DesktopSoundOverride>,
 }
 
@@ -463,6 +474,7 @@ impl Default for DesktopInputTask {
 impl Default for SoundChannelState {
     fn default() -> Self {
         Self {
+            pending_start: None,
             resource: None,
             handle: None,
             looped: false,
@@ -694,6 +706,7 @@ impl SoundChannelState {
     }
 
     fn release(&mut self) {
+        self.pending_start = None;
         self.handle = None;
         self.paused = false;
         self.resource = None;
@@ -1309,6 +1322,7 @@ struct CstRegistration {
 #[derive(Debug, Clone, Default)]
 struct CstContextState {
     document: Option<CstDocument>,
+    command_repairs: Vec<usize>,
     position: [i32; 2],
     registrations: Vec<CstRegistration>,
     history: Vec<CstRegistration>,
@@ -3746,7 +3760,7 @@ struct LoggingHost<'a> {
     movie_resources: &'a mut BTreeMap<u32, String>,
     sound_channels: &'a mut BTreeMap<u32, SoundChannelState>,
     sound_groups: &'a [SoundGroup],
-    sound_config: &'a DesktopSoundConfig,
+    sound_config: &'a mut DesktopSoundConfig,
     script_random: &'a mut ScriptRandom,
     menu_item_requests: &'a mut Vec<(u32, u32)>,
     debug_mode: u32,
@@ -3832,6 +3846,12 @@ impl RandomStream {
 }
 
 impl Host for LoggingHost<'_> {
+    fn should_yield(&self) -> bool { host_work_budget::should_yield() }
+
+    fn renew_instruction_budget(&self, budget: usize) -> bool {
+        host_work_budget::renew_instruction_budget(budget)
+    }
+
     fn call(
         &mut self,
         index: u32,
@@ -3895,11 +3915,64 @@ impl LoggingHost<'_> {
                 .get(offset..offset + 4)
                 .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
         };
+        let feature_constant = self.data_services.ordinary_native_table.as_ref()
+            .and_then(|table| table.feature_constant(index));
+        if let Some(code) = self.data_services.ordinary_native_table.as_ref()
+            .and_then(|table| table.immediate_task_message(index))
+        {
+            return self.immediate_task_message_native(code, arguments);
+        }
+        if let Some(code) = self.data_services.ordinary_native_table.as_ref()
+            .and_then(|table| table.model_transform_set_message(index))
+        {
+            return self.particle_canvas_model_transform_set_native(code, arguments, vm);
+        }
+        if index == 670 && self.data_services.ordinary_native_table.as_ref()
+            .is_some_and(|table| table.has_camera_relative_position())
+        {
+            return self.particle_canvas_camera_position_native(arguments, vm);
+        }
+        if index == 661 && self.data_services.ordinary_native_table.as_ref()
+            .is_some_and(|table| table.has_camera_direction_query())
+        {
+            return self.particle_canvas_camera_direction_native(arguments, vm);
+        }
+        if index == 660 && self.data_services.ordinary_native_table.as_ref()
+            .is_some_and(|table| table.has_model_position_query())
+        {
+            return self.particle_canvas_model_position_native(arguments, vm);
+        }
+        if let Some(code) = self.data_services.ordinary_native_table.as_ref()
+            .and_then(|table| table.model_local_transform_query_message(index))
+        {
+            return self.particle_canvas_model_local_transform_native(code, arguments, vm);
+        }
+        if let Some(code) = self.data_services.ordinary_native_table.as_ref()
+            .and_then(|table| table.model_visibility_message(index))
+        {
+            return self.particle_canvas_model_path_native(code, arguments, vm);
+        }
+        if index == 687 && self.data_services.ordinary_native_table.as_ref()
+            .is_some_and(|table| table.has_model_clear_overrides())
+        {
+            return self.particle_canvas_model_path_native(373, arguments, vm);
+        }
+        if index == 686 && self.data_services.ordinary_native_table.as_ref()
+            .is_some_and(|table| table.has_model_freeze_transform())
+        {
+            let code = 371 + u32::from(read_u32(arguments, 8)? != 0);
+            return self.particle_canvas_model_path_native(code, arguments, vm);
+        }
         if self.data_services.particle_external.legacy_kc_view() && matches!(index, 543 | 547 | 578 | 579 | 580 | 652) {
             return self.particle_canvas_native(index, arguments, vm);
         }
         if self.data_services.particle_external.legacy_kc_view() && matches!(index, 552 | 554 | 555) {
             return self.particle_canvas_motion_native(index, arguments, vm);
+        }
+        if let Some(code) = self.data_services.ordinary_native_table.as_ref()
+            .and_then(|table| table.model_motion_message(index))
+        {
+            return self.particle_canvas_motion_message_native(code, arguments, vm);
         }
         if javascript_native::JavaScriptStore::supports(index) && arguments.len() >= 4 {
             let requested = read_u32(arguments, 0)?;
@@ -3908,9 +3981,7 @@ impl LoggingHost<'_> {
             } else { requested };
             if self.data_services.tasks.message_task_state(target)
                 .is_some_and(|(kind, _, _)| kind == 55)
-                && !self.data_services.native_profile.and_then(|profile| profile.feature(index))
-                    .is_some_and(|feature| matches!(feature.kind,
-                        cs2_runtime::native_profile::NativeFeatureKind::ExactConstant(_)))
+                && feature_constant.is_none()
             {
                 return self.javascript_native(index, arguments, vm)
                     .map_err(|cause| self.task_error(target, cause));
@@ -3922,33 +3993,23 @@ impl LoggingHost<'_> {
             return self.emote_native(index, arguments, vm);
         }
         if effekseer_native::supports(index)
-            && effekseer_native::identified(self.data_services.native_profile)
+            && effekseer_native::identified(self.data_services.ordinary_native_table.as_ref())
         {
             return self.effekseer_native(index, arguments, vm);
         }
         if let Some(result) = self.emote_geometry_native(index, arguments)? {
             return Ok(result);
         }
-        if native_tasks::RenderTaskStore::supports(index)
-            && !self.data_services.native_profile.and_then(|profile| profile.feature(index))
-                .is_some_and(|feature| matches!(feature.kind,
-                    cs2_runtime::native_profile::NativeFeatureKind::ExactConstant(_)))
-        {
+        if native_tasks::RenderTaskStore::supports(index) && feature_constant.is_none() {
             return self.render_tasks_native(index, arguments, vm);
         }
-        if canvas_native::CanvasNativeState::supports(index)
-            && !self.data_services.native_profile.and_then(|profile| profile.feature(index))
-                .is_some_and(|feature| matches!(feature.kind,
-                    cs2_runtime::native_profile::NativeFeatureKind::ExactConstant(_)))
-        {
+        if canvas_native::CanvasNativeState::supports(index) && feature_constant.is_none() {
             return self.canvas_native(index, arguments, vm);
         }
         if native_tasks::ExportTaskStore::supports(index) && arguments.len() >= 4
             && self.data_services.tasks.message_task_state(read_u32(arguments, 0)?)
                 .is_some_and(|(kind, deletion, _)| matches!(kind, 45 | 46) && deletion == 0)
-            && !self.data_services.native_profile.and_then(|profile| profile.feature(index))
-                .is_some_and(|feature| matches!(feature.kind,
-                    cs2_runtime::native_profile::NativeFeatureKind::ExactConstant(_)))
+            && feature_constant.is_none()
         {
             return self.export_task_native(index, arguments, vm);
         }
@@ -3961,39 +4022,19 @@ impl LoggingHost<'_> {
         if let Some(result) = self.css_owner_lifecycle_native(index, arguments)? {
             return Ok(result);
         }
-        if achievement_native::AchievementState::supports(index)
-            && !self.data_services.native_profile.and_then(|profile| profile.feature(index))
-                .is_some_and(|feature| matches!(feature.kind,
-                    cs2_runtime::native_profile::NativeFeatureKind::ExactConstant(_)))
-        {
+        if achievement_native::AchievementState::supports(index) && feature_constant.is_none() {
             return self.achievement_native(index, arguments, vm);
         }
-        if matches!(index, 1018..=1023)
-            && !self.data_services.native_profile.and_then(|profile| profile.feature(index))
-                .is_some_and(|feature| matches!(feature.kind,
-                    cs2_runtime::native_profile::NativeFeatureKind::ExactConstant(_)))
-        {
+        if matches!(index, 1018..=1023) && feature_constant.is_none() {
             return self.tweet_native(index, arguments, vm);
         }
-        if let Some(feature) = self.data_services.native_profile.and_then(|profile| profile.feature(index)) {
-            match feature.kind {
-                cs2_runtime::native_profile::NativeFeatureKind::ExactConstant(result) => {
-                    return Ok(result.native_return());
-                }
-                cs2_runtime::native_profile::NativeFeatureKind::RequiresImplementation => {
-                    return Err(cs2_script::ScriptError::UnimplementedNativeCall { index });
-                }
-            }
-        }
-        if let Some(result) = legacy_native925::happiness2_companion_native(
-            index, arguments, self.data_services.particle_message_pe_sha256,
-        ) {
-            return Ok(result);
-        }
-        if let Some(result) = legacy_native925::rebellions_native(index, arguments, self.resources) {
-            return Ok(result);
+        if let Some(result) = feature_constant {
+            return Ok(result.native_return());
         }
         if index == 925 && arguments.is_empty() {
+            if self.data_services.startup_companion_natives.as_ref().is_some_and(|companion| companion.native925_zero) {
+                return Ok(NativeReturn::Value(0));
+            }
             const KANMI_SSCRIPT_SHA256: &str =
                 "17de548390b8c2b15a4f413418bbf1b408d6dee6ab830879f09cf305f5c128fd";
             let verified = match self.data_services.kanmi_native925_verified {
@@ -4011,7 +4052,7 @@ impl LoggingHost<'_> {
                 return Ok(NativeReturn::Value(0));
             }
         }
-        if matches!(index, 906..=933 | 965 | 966 | 1025 | 1027..=1030 | 1047 | 1048) {
+        if cs2_runtime::native_table::OrdinaryNativeTable::is_feature_slot(index) {
             return Err(cs2_script::ScriptError::UnimplementedNativeCall { index });
         }
         if matches!(index, 430 | 460 | 681 | 682) {
@@ -4069,6 +4110,9 @@ impl LoggingHost<'_> {
             1052 => self.dictionary_prefix_native(arguments, vm),
             651 => self.reset_task_property_native(arguments),
             739 => self.doubled_device_offset_native(arguments, vm),
+            700 if self.data_services.ordinary_native_table.as_ref()
+                .is_some_and(|table| table.has_legacy_display_rectangle()) =>
+                self.display_rectangle_native(arguments, vm),
             787 => self.display_rectangle_native(arguments, vm),
             874 => self.pack_words_native(arguments),
             875 => self.unpack_words_native(arguments, vm),
@@ -4078,9 +4122,9 @@ impl LoggingHost<'_> {
             1009 => self.image_export_native1009(arguments, vm),
             257..=259 | 263 | 339 | 455 | 462 | 463 | 464 | 622..=625 | 657 | 663 | 732 | 862 | 879..=881 =>
                 self.list_batch_native(index, arguments, vm),
-            626 if self.css_task_sha() == Some(particle_external::CAMPANELLA_SHA) =>
+            626 | 627 if self.data_services.ordinary_native_table.as_ref()
+                .is_some_and(|table| table.has_legacy_list_affine(index)) =>
                 self.list_contract_native(index, arguments),
-            627 if self.legacy_list_profile()? => self.list_contract_native(index, arguments),
             113 | 118 | 119 | 121 | 241 | 251 | 362..=364 | 369..=376 | 536..=538 | 558 | 641 | 1026 => {
                 self.image_wrapper_native(index, arguments, vm)
             }
@@ -4114,6 +4158,11 @@ impl LoggingHost<'_> {
             9 => Err(native_state_error(
                 "native 9 requires exactly 4 argument bytes",
             )),
+            439 if self.data_services.ordinary_native_table.is_none()
+                && self.data_services.startup_companion_natives.as_ref()
+                    .is_some_and(|companion| companion.native439_continue)
+                && arguments.len() == 8 && read_u32(arguments, 4)? <= 1 =>
+                Ok(NativeReturn::Continue),
             // The packed Kanmi producer uses the reserved slot as a statement
             // with an owner ID and a Boolean. Bind only the verified producer.
             439 if self.data_services.particle_message_pe_sha256 == Some(
@@ -4122,15 +4171,10 @@ impl LoggingHost<'_> {
                 "7a068090a8d37c7a446a74e98448458e3d6ed75d94bb1a00022eaeb07d7a3921",
             ) && arguments.len() == 8 && read_u32(arguments, 4)? <= 1 =>
                 Ok(NativeReturn::Continue),
-            // Slot 439 in Djibril5.exe (RVA 0x80980) and Grisaia.exe
-            // (RVA 0x79660) returns status 2 without touching the result slot.
-            439 if matches!(self.css_task_sha(),
-                Some(story_trace::story_trace_10::PE | story_trace::story_trace_14::PE)) =>
-                Ok(NativeReturn::Continue),
             429 | 439 | 543..=548 | 550..=556 | 559..=563 | 573 | 575
             | 578..=581 | 626 | 627 | 642..=644 | 652 | 660 | 661
             | 670..=673 | 686 | 687 => reserved_native::call(
-                self.data_services.native_profile.map_or("", |profile| profile.pe_sha256), index,
+                self.data_services.ordinary_native_table.as_ref(), index,
             ),
             141
             | 169
@@ -4370,15 +4414,18 @@ impl LoggingHost<'_> {
             567 => self.write_text_file_native567(arguments, vm),
             934 => self.cst_alias_native(arguments, vm),
             451 | 645 | 646 | 649 | 650 | 882 | 883 => self.fes_data_native(index, arguments, vm),
-            1045 | 1046 | 1051 => utf8_text_native(index, arguments, vm),
-            696..=700 | 785 | 850 | 851 | 876 | 977 | 1034 => {
+            1045 | 1046 => utf8_text_native(index, arguments, vm),
+            1051 => self.cst_speaker_search_native(arguments, vm),
+            696..=700 | 785 | 850 | 851 | 876 | 977 | 1034 | 1081 | 1082 => {
                 self.backlog_native(index, arguments, vm)
             }
+            // The EX-era movie query is registered as a constant-zero callback.
+            1080 if arguments.len() == 8 => Ok(NativeReturn::Value(0)),
             1063 => cp932_utf8_native(vm, arguments),
             265 => self.load_movie_native(arguments, vm),
             201 | 214 | 215 | 903..=905 => self.media_family_native(index, arguments, vm),
             674 => self.resource_category_native674(arguments, vm),
-            266..=270 => self.control_movie_native(index, arguments),
+            266..=270 | 1083..=1085 => self.control_movie_native(index, arguments),
             417 | 788 | 997 | 998 => self.movie_options_native(index, arguments),
             271 | 669 | 693 => self.load_particle_native(index, arguments, vm),
             272 | 273 | 274 | 275 | 426 | 427 => self.control_particle_native(index, arguments, vm),
@@ -4774,16 +4821,6 @@ impl LoggingHost<'_> {
             164 => self.control_sound_native(164, arguments, vm),
             165 => self.control_sound_native(165, arguments, vm),
             166..=168 | 347..=349 => self.control_sound_native(index, arguments, vm),
-            400 if arguments.len() >= 8 => {
-                let slot = word(0).unwrap();
-                let name = String::from_utf8_lossy(&vm.read_string(word(4).unwrap())?).to_string();
-                if let Some(event) = self.events.last_mut() {
-                    event
-                        .detail
-                        .push_str(&format!(" sound_loop slot={slot} name={name:?}"));
-                }
-                Ok(NativeReturn::Continue)
-            }
             207 if arguments.len() == 4 => {
                 let mut matrix = [0.0_f32; 16];
                 for index in [0, 5, 10, 15] {
@@ -5086,7 +5123,19 @@ impl LoggingHost<'_> {
                 self.string_values.insert(index, value);
                 Ok(NativeReturn::Continue)
             }
-            277 if arguments.len() >= 8 => self.read_shared_string_native277(arguments, vm),
+            277 if arguments.len() >= 8 => {
+                let result = self.read_shared_string_native277(arguments, vm)?;
+                if self.data_services.story_trace {
+                    let slot = read_u32(arguments, 0)?;
+                    let length = self.string_values.get(&slot).map(Vec::len);
+                    self.events.push(LogicEvent {
+                        frame: self.frame,
+                        kind: "shared-string-read".into(),
+                        detail: format!("slot={slot} length={length:?}"),
+                    });
+                }
+                Ok(result)
+            }
             278 if arguments.len() >= 4 => self.expand_shared_string_native278(arguments, vm),
             242 | 243 | 244 | 245 | 248 | 252 | 253 | 254 | 389 if word(0) == Some(0) =>
                 Ok(NativeReturn::Value(0)),
@@ -5122,13 +5171,18 @@ impl LoggingHost<'_> {
                     None
                 };
                 let (file, digest) = match read_save_css(self.save_root, &filename) {
-                    Ok(bytes) => {
-                        let file = CssFile::from_css(&bytes)
-                            .map_err(|_| audio_script_error("CSS file structure or capacity is invalid"))?;
-                        let digest = (file.is_some() && slot_event.is_some())
-                            .then(|| particle_plugin_digest::sha256(&bytes));
-                        (file, digest)
-                    }
+                    Ok(bytes) => match CssFile::from_css(&bytes) {
+                        Ok(file) => {
+                            let digest = (file.is_some() && slot_event.is_some())
+                                .then(|| particle_plugin_digest::sha256(&bytes));
+                            (file, digest)
+                        }
+                        Err(error) => {
+                            self.events.push(LogicEvent { frame: self.frame, kind: "save-file-error".into(),
+                                detail: format!("native247 {filename:?}: {error}") });
+                            (None, None)
+                        }
+                    },
                     Err(_) => (None, None),
                 };
                 let handle = file
@@ -5138,6 +5192,13 @@ impl LoggingHost<'_> {
                         handle
                     })
                     .unwrap_or(0);
+                if let Some(slot) = filename.strip_prefix("save").and_then(|name| name.strip_suffix(".dat"))
+                    && let Ok(slot) = slot.parse::<u32>()
+                {
+                    self.events.push(LogicEvent { frame: self.frame, kind: "save-slot-read".into(),
+                        detail: format!("task={} pc={:#x} slot={slot} handle={handle}",
+                            self.current_task_id, vm.instruction_pointer) });
+                }
                 if let (Some(kind), Some(digest)) = (slot_event, digest) {
                     self.events.push(LogicEvent { frame: self.frame, kind: kind.into(),
                         detail: format!("native=247 slot=0 file={filename:?} handle={handle} sha256={digest}") });
@@ -5175,10 +5236,13 @@ impl LoggingHost<'_> {
                 let data = file
                     .to_css()
                     .map_err(|_| audio_script_error("CSS serialization failed"))?;
-                if write_save_css(self.save_root, &filename, &data).is_ok() {
-                    Ok(NativeReturn::Value(1))
-                } else {
-                    Ok(NativeReturn::Value(0))
+                match write_save_css(self.save_root, &filename, &data) {
+                    Ok(()) => Ok(NativeReturn::Value(1)),
+                    Err(error) => {
+                        self.events.push(LogicEvent { frame: self.frame, kind: "save-file-error".into(),
+                            detail: format!("native245 {filename:?}: {error:#}") });
+                        Ok(NativeReturn::Value(0))
+                    }
                 }
             }
             242 if arguments.len() >= 12 => {
@@ -5376,8 +5440,9 @@ impl LoggingHost<'_> {
             )),
             1002 if arguments.len() == 8 => {
                 let target = word(0).unwrap();
-                let source = expand_kcs_format(vm, &vm.read_string(word(4).unwrap())?, 0)?;
-                let mut output = source;
+                let source = word(4).unwrap();
+                let input = vm.read_string(source)?;
+                let mut output = expand_kcs_format(vm, &input, 0)?;
                 for (find, replacement) in self.script_replacements {
                     if find.is_empty() {
                         return Err(native_state_error("native 1002 replacement key is empty"));
@@ -5385,38 +5450,17 @@ impl LoggingHost<'_> {
                     output = replace_all_non_overlapping(&output, find, replacement);
                 }
                 write_kcs_terminated(vm, target, &output, 1)?;
+                self.data_services.cst_text_origins.note_speaker_replacement(
+                    self.current_task_id, target, source, &input, &output,
+                );
                 Ok(NativeReturn::Continue)
             }
             1002 => Err(native_state_error(
                 "native 1002 requires exactly 8 argument bytes",
             )),
             605..=607 | 844 => self.legacy_sound_native(index, arguments, vm),
-            359 if arguments.len() == 16
-                && self.css_task_sha() == Some(particle_external::CAMPANELLA_SHA) =>
-            {
-                self.campanella_configuration_export(arguments, vm)
-            }
-            359 if arguments.len() == 16 => {
-                self.ensure_legacy_sound_settings()?;
-                for (index, block) in self.system_config_blocks.iter().enumerate() {
-                    let address = word(index * 4).unwrap();
-                    if vm.read(address, 1).is_ok() {
-                        vm.write(address, block)?;
-                    }
-                }
-                Ok(NativeReturn::Continue)
-            }
-            360 if arguments.len() == 12 => {
-                self.ensure_legacy_sound_settings()?;
-                for (index, block) in self.system_config_blocks.iter_mut().take(3).enumerate() {
-                    let address = word(index * 4).unwrap();
-                    if vm.read(address, 1).is_ok() {
-                        let bytes = vm.read(address, block.len())?;
-                        block.copy_from_slice(&bytes);
-                    }
-                }
-                Ok(NativeReturn::Continue)
-            }
+            359 if arguments.len() == 16 => self.configuration_export(arguments, vm),
+            360 if arguments.len() == 12 => self.configuration_import(arguments, vm),
             359 | 360 => Err(cs2_script::ScriptError::InvalidStructuredText {
                 offset: 0,
                 message: "system native argument byte count is invalid",
@@ -5433,21 +5477,16 @@ impl LoggingHost<'_> {
                     Err(RuntimeError::ResourceNotFound(_)) => return Ok(NativeReturn::Value(0)),
                     Err(_) => return Err(native_state_error("XML resource read failed")),
                 };
-                let first_path = configuration::campanella_boot_first_path(
-                    self.css_task_sha(), &name, || particle_plugin_digest::sha256(&bytes),
-                );
+                let first_path = configuration::adv_boot_first_path(&name);
                 let Ok(document) = ConfigXml::parse_runtime_with_first_path(&bytes, first_path) else {
                     return Ok(NativeReturn::Value(0));
                 };
                 let handle = *self.next_xml_handle;
                 *self.next_xml_handle = self.next_xml_handle.saturating_add(1).max(1);
                 self.xml_handles.insert(handle, document);
-                if self.css_task_sha() == Some(particle_external::CAMPANELLA_SHA)
-                    && name.eq_ignore_ascii_case("config.int/adv.xml")
-                    && let Some(event) = self.events.last_mut()
+                if first_path.is_some() && let Some(event) = self.events.last_mut()
                 {
-                    let policy = if first_path.is_some() { "first" } else { "last" };
-                    event.detail.push_str(&format!(" xml_handle={handle} xml_boot_policy={policy}"));
+                    event.detail.push_str(&format!(" xml_handle={handle} xml_boot_policy=first"));
                 }
                 Ok(NativeReturn::Value(handle))
             }
@@ -5484,8 +5523,7 @@ impl LoggingHost<'_> {
                     parts.insert(0, b"document");
                 }
                 let value = document.integer(&parts, default as i32) as u32;
-                if self.css_task_sha() == Some(particle_external::CAMPANELLA_SHA)
-                    && parts.as_slice() == configuration::CAMPANELLA_BOOT_PATH
+                if parts.as_slice() == configuration::ADV_BOOT_PATH
                     && let Some(event) = self.events.last_mut()
                 {
                     let hit = document.text(&parts).is_some();
@@ -7073,6 +7111,12 @@ pub struct HeadlessPlayer {
     save_root: PathBuf,
     default_entry: Option<String>,
     frame_phase: PlayerFramePhase,
+    visual_progress: visual_progress::VisualProgress,
+    host_work_budget: Option<std::time::Duration>,
+    host_frame_budget_yielded: bool,
+    host_tick_pacer: Option<host_pacing::TickPacer>,
+    fast_forward_presented_at: Option<std::time::Instant>,
+    fast_forward_preview_skipped: bool,
     particle_frame_cursor: Option<i32>,
     external_size: usize,
     configured_shared_slots: usize,
@@ -7104,6 +7148,8 @@ pub struct HeadlessPlayer {
     message_wait_address: Option<u32>,
     pending_messages: VecDeque<[u32; 4]>,
     pending_fes_events: VecDeque<PendingFesInput>,
+    audio_input_deferred: bool,
+    audio_configuration_deferred: bool,
     canvas: Canvas,
     graphics_canvas: Canvas,
     scene_compositor: scene_compositor::SceneCompositor,
@@ -7135,7 +7181,7 @@ pub struct HeadlessPlayer {
 impl HeadlessPlayer {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::open_internal(path.as_ref(), None, cs2_runtime::resource_router::GameLanguage::Automatic,
-            ScriptRandom::default())
+            ScriptRandom::default(), None)
     }
 
     /// Open an isolated diagnostic player with a repeatable random stream.
@@ -7143,7 +7189,7 @@ impl HeadlessPlayer {
         path: impl AsRef<Path>, save_root: impl AsRef<Path>,
     ) -> Result<Self> {
         Self::open_internal(path.as_ref(), Some(save_root.as_ref().to_path_buf()),
-            cs2_runtime::resource_router::GameLanguage::Automatic, ScriptRandom::default())
+            cs2_runtime::resource_router::GameLanguage::Automatic, ScriptRandom::default(), None)
     }
 
     /// Open an interactive session with a caller-owned save directory.
@@ -7151,12 +7197,20 @@ impl HeadlessPlayer {
         path: impl AsRef<Path>, save_root: impl AsRef<Path>, language: cs2_runtime::resource_router::GameLanguage,
     ) -> Result<Self> {
         Self::open_internal(path.as_ref(), Some(save_root.as_ref().to_path_buf()), language,
-            ScriptRandom::for_session())
+            ScriptRandom::for_session(), None)
+    }
+
+    pub fn open_with_android_memory(
+        path: impl AsRef<Path>, save_root: impl AsRef<Path>, language: cs2_runtime::resource_router::GameLanguage,
+        available_memory_bytes: u64,
+    ) -> Result<Self> {
+        Self::open_internal(path.as_ref(), Some(save_root.as_ref().to_path_buf()), language,
+            ScriptRandom::for_session(), Some(available_memory_bytes))
     }
 
     fn open_internal(
         path: &Path, save_root: Option<PathBuf>, language: cs2_runtime::resource_router::GameLanguage,
-        script_random: ScriptRandom,
+        script_random: ScriptRandom, available_memory_bytes: Option<u64>,
     ) -> Result<Self> {
         let (root, scan) = measure_host_operation(HostPhase::OpenScan, || -> Result<_> {
             let root = GameRoot::open(path).context("open game directory")?;
@@ -7172,7 +7226,18 @@ impl HeadlessPlayer {
         } else {
             1
         };
-        let save_root = save_root.unwrap_or_else(|| save_root_for(&scan.engine.signature));
+        let save_root = save_root.unwrap_or_else(|| {
+            let current = save_root_for(&scan.engine.signature);
+            if current.is_dir() {
+                return current;
+            }
+            scan.engine
+                .legacy_save_signature
+                .as_deref()
+                .map(save_root_for)
+                .filter(|previous| previous.is_dir())
+                .unwrap_or(current)
+        });
         let mut sound_config = sound_config;
         sound_config.load_overrides(&save_root);
         let audio_host = audio_host_for_resources(&scan.resources);
@@ -7193,6 +7258,12 @@ impl HeadlessPlayer {
             save_root,
             default_entry: None,
             frame_phase: PlayerFramePhase::Start,
+            visual_progress: visual_progress::VisualProgress::default(),
+            host_work_budget: None,
+            host_frame_budget_yielded: false,
+            host_tick_pacer: None,
+            fast_forward_presented_at: None,
+            fast_forward_preview_skipped: false,
             particle_frame_cursor: None,
             external_size: 0,
             configured_shared_slots: 512,
@@ -7224,6 +7295,8 @@ impl HeadlessPlayer {
             message_wait_address: None,
             pending_messages: VecDeque::new(),
             pending_fes_events: VecDeque::new(),
+            audio_input_deferred: false,
+            audio_configuration_deferred: false,
             canvas,
             graphics_canvas,
             scene_compositor: scene_compositor::SceneCompositor::default(),
@@ -7270,22 +7343,67 @@ impl HeadlessPlayer {
             player.log.push(format_diagnostic(diagnostic));
         }
         player.default_entry = discover_start_entry(&player.scan.resources);
-        player.data_services.newton_legacy_gbk =
-            cst_context_native::verified_newton_text_profile(&player.scan.resources);
+        player.data_services.loose_scene_encoding =
+            cst_context_native::LooseSceneEncoding::detect(&player.scan.resources);
         player.external_size = discover_heap_size(&player.scan.resources);
-        player.configured_shared_slots =
-            fes_tasks::startup_shared_slots(&player.scan, player.default_entry.as_deref());
         player.auto_select = discover_auto_select(&player.scan.resources);
         player.data_services.native_profile = player.scan.engine.primary_executable.as_ref()
             .and_then(|binary| cs2_runtime::native_profile::profile_for_pe_sha256(&binary.sha256, None));
-        if let Some(binary) = player.scan.engine.primary_executable.as_ref() {
-            player.data_services.tasks.message_lists.identify(&binary.sha256);
-            player.data_services.ordinary.identify(&binary.sha256);
-            player.data_services.css_task_pe_sha256 = css_task_native::identified_pe_sha256(&binary.sha256);
-            player.data_services.particle_external.identify(&binary.sha256);
-            player.data_services.emote.initialize(&player.scan.resources, &binary.sha256)
-                .context("initialize identified E-mote CPU backend")?;
+        if let Some(available) = available_memory_bytes {
+            player.enable_host_fast_forward(available);
+            player.data_services.image_list_memory = fes_task_platform::ImageListMemory::new(available);
         }
+        #[cfg(windows)]
+        if available_memory_bytes.is_none() {
+            player.data_services.image_list_memory = fes_task_platform::ImageListMemory::for_windows_host();
+        }
+        let executable_table = cs2_runtime::native_table::OrdinaryNativeTable::from_game_executable(&player.scan);
+        player.data_services.ordinary_native_table_from_executable = executable_table.is_some();
+        player.data_services.ordinary_native_table = executable_table.or_else(|| {
+            cs2_runtime::native_table::OrdinaryNativeTable::flat_companion_natives(
+                &player.scan, player.default_entry.as_deref()?,
+            )
+        });
+        if player.data_services.ordinary_native_table.is_none() {
+            player.data_services.startup_companion_natives = player.default_entry.as_deref().and_then(|entry| {
+                cs2_runtime::native_table::OrdinaryNativeTable::startup_companion_natives(&player.scan, entry)
+            });
+        }
+        player.configured_shared_slots = discover_shared_slots(&player.scan.resources)
+            .or_else(|| {
+                player.data_services.ordinary_native_table.as_ref()
+                    .and_then(|table| table.shared_slots_default())
+            })
+            .or_else(|| {
+                player.data_services.startup_companion_natives.as_ref()
+                    .and_then(|contract| contract.shared_slots_default)
+            })
+            .unwrap_or(512);
+        player.data_services.ordinary.sequence_file_category = player
+            .data_services.ordinary_native_table.as_ref()
+            .and_then(|table| table.sequence_resource_category());
+        if let Some(binary) = player.scan.engine.primary_executable.as_ref() {
+            player.data_services.css_task_pe_sha256 = css_task_native::identified_pe_sha256(&binary.sha256);
+        }
+        let legacy_kc_view = player.data_services.ordinary_native_table.as_ref()
+            .is_some_and(|table| table.kc_view_binding())
+            || player.data_services.startup_companion_natives.as_ref()
+                .is_some_and(|table| table.kc_view_binding);
+        player.data_services.particle_external.set_legacy_kc_view(legacy_kc_view);
+        if player.data_services.ordinary_native_table.as_ref()
+            .is_some_and(|table| table.emote_task_family())
+            || player.data_services.startup_companion_natives.as_ref()
+                .is_some_and(|table| table.emote_task_family)
+        {
+            player.data_services.emote.initialize(&player.scan.resources)
+                .context("initialize registered E-mote CPU backend")?;
+        }
+        player.data_services.tasks.message_lists.identify(
+            player.data_services.ordinary_native_table.as_ref()
+                .and_then(|table| table.message_list_base()),
+            player.data_services.startup_companion_natives.as_ref()
+                .and_then(|contract| contract.message_list_base),
+        );
         player.data_services.tasks.fes.install_cpu_hooks();
         player.data_services.tasks.install_buffer_receiver(15, list_native::receive);
         player.data_services.tasks.install_buffer_receiver(54, emote_native::receive);
@@ -7317,6 +7435,7 @@ impl HeadlessPlayer {
             &player.scan.resources,
             Arc::clone(&player.font),
         );
+        player.log.push(player.data_services.message_device.font_prewarm_report());
         player.initialize_message_timing().context("initialize message settings")?;
         player.apply_media_settings().context("initialize movie settings")?;
         if let Some(entry) = &player.default_entry {
@@ -7327,8 +7446,14 @@ impl HeadlessPlayer {
             .push(format!("startup heap: {} bytes", player.external_size));
         player.with_host(|host| host.ensure_fes_settings())?;
         player.initialize_configuration_host()?;
-        player.with_host(|host| Ok(host.initialize_root_sound_service()?))?;
+        let entry = player.default_entry.clone();
+        player.with_host(|host| Ok(host.initialize_root_sound_service(entry.as_deref())?))?;
         player.initialize_enabled_speech().context("initialize enabled speech provider")?;
+        // Prepare one immutable index snapshot during startup. A cold material
+        // request must not deep-clone the archive index on the game frame.
+        let material_resources = Arc::new(player.scan.resources.clone());
+        player.data_services.sound_async.resources = Some(Arc::clone(&material_resources));
+        player.data_services.emote.set_material_resources(material_resources);
         Ok(player)
     }
 
@@ -7509,7 +7634,7 @@ impl HeadlessPlayer {
 
     pub fn load_entry(&mut self, name: impl AsRef<str>) -> Result<&LoadedEntry> {
         let name = name.as_ref();
-        let bytes = read_entry_with_fallback(&self.scan.resources, name)
+        let (bytes, resolved_name) = read_resolved_entry(&self.scan.resources, name)
             .with_context(|| format!("read script/resource entry {name}"))?;
         let loaded = if bytes.starts_with(b"KCS\0") {
             let program = measure_host_operation(HostPhase::ScriptParse, || KcsProgram::parse(&bytes))
@@ -7653,6 +7778,20 @@ impl HeadlessPlayer {
             "loaded {} {} ({} bytes): {}",
             loaded.kind, loaded.name, loaded.byte_length, loaded.detail
         ));
+        if matches!(loaded.kind.as_str(), "KCS" | "CST" | "FES")
+            && !self.data_services.ordinary_native_table_from_executable
+        {
+            self.data_services.active_scene_tool_commands = if self.default_entry.as_deref() == Some(resolved_name.as_str()) {
+                None
+            } else {
+                use cs2_runtime::native_table::OrdinaryNativeTable;
+                Some(OrdinaryNativeTable::flat_companion_natives(&self.scan, &resolved_name)
+                    .map(|table| table.scene_tool_commands())
+                    .or_else(|| OrdinaryNativeTable::startup_companion_natives(&self.scan, &resolved_name)
+                        .map(|table| table.scene_tool_commands))
+                    .unwrap_or_default())
+            };
+        }
         self.frame_phase = PlayerFramePhase::Start;
         self.particle_frame_cursor = None;
         self.loaded = Some(loaded);
@@ -7670,17 +7809,29 @@ impl HeadlessPlayer {
             // Keep an interrupted frame/VM continuation and the game's pause
             // state intact. Background audio-device failures still propagate.
             self.audio_host.poll().context("poll host-paused audio")?;
+            self.trace_visual_progress();
             return Ok(());
         }
         let mut completed_frames = 0;
+        self.fast_forward_preview_skipped = false;
         for _ in 0..frames {
             // A graph native yields with its VM/task/frame continuation intact.
             // All LoggingHost and VM borrows have returned at this safe point.
             self.service_object_graph_request().context("service object graph transaction")?;
             if self.frame_phase == PlayerFramePhase::Start {
+            if perf_detail::enabled() {
+                self.visual_progress.frame_clock_sampled = self.data_services.top_clock.sampled;
+            }
+            self.audio_host.poll().context("poll asynchronous audio completions")?;
+            if !self.audio_input_deferred {
+                self.apply_pending_host_input().context("consume queued platform input")?;
+            }
+            self.sync_host_fast_forward().context("apply fast-forward resource policy")?;
+            self.update_script_prefetch();
             #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
-            self.data_services.ordinary.stage_preloaded_model();
-            self.apply_pending_host_input().context("consume queued platform input")?;
+            if !self.data_services.fast_forward {
+                self.data_services.ordinary.stage_preloaded_model();
+            }
             self.particle_frame_cursor = None;
             self.state.clock.frame = self.state.clock.frame.saturating_add(1);
             if self.data_services.top_clock.sampled == 0 {
@@ -7698,9 +7849,14 @@ impl HeadlessPlayer {
             }
             if self.frame_phase == PlayerFramePhase::Input {
             let _timing = measure_host_phase(HostPhase::ScriptInput);
-            if !self.advance_host_device_keys_scan(instruction_budget)
-                .context("scan configured keys and finish input callbacks")?
-            { continue; }
+            let input_complete = self.advance_host_device_keys_scan(instruction_budget)
+                .context("scan configured keys and finish input callbacks")?;
+            if !input_complete {
+                if !self.input_dispatch_waits_for_audio()? { continue; }
+                self.audio_input_deferred = true;
+                self.frame_phase = PlayerFramePhase::Children;
+            } else {
+            self.audio_input_deferred = false;
             let frame = self.state.clock.frame;
             self.dispatch_pending_task_input().context("route input to FES tasks")?;
             if let Some(cst) = self.cst.as_mut() {
@@ -7726,6 +7882,7 @@ impl HeadlessPlayer {
                 )?;
             }
             self.frame_phase = PlayerFramePhase::Children;
+            }
             }
             let frame = self.state.clock.frame;
             let waiting_for_input = self.message_wait_address.is_some();
@@ -7802,7 +7959,7 @@ impl HeadlessPlayer {
                     movie_resources: &mut self.movie_resources,
                     sound_channels: &mut self.sound_channels,
                     sound_groups: &self.sound_groups,
-                    sound_config: &self.sound_config,
+                    sound_config: &mut self.sound_config,
                     script_random: &mut self.script_random,
                     menu_item_requests: &mut self.menu_item_requests,
                     debug_mode: self.debug_mode,
@@ -7811,6 +7968,7 @@ impl HeadlessPlayer {
                 let execution = (|| -> cs2_script::Result<Option<cs2_script::ResumeStep>> {
                     // Child clocks update before child bodies, then the root
                     // body resumes. Continuations reuse this frame's time.
+                    let mut callback_waiting = self.audio_input_deferred || self.audio_configuration_deferred;
                     if self.frame_phase == PlayerFramePhase::Children {
                         if let Some((target, mut packet)) = host.data_services.tasks.pending_root_dispatch() {
                             if target != host.current_task_id {
@@ -7818,7 +7976,10 @@ impl HeadlessPlayer {
                             }
                             let original = packet;
                             match host.dispatch_external_task_message(vm, &mut packet, instruction_budget)? {
-                                Some(cs2_script::ResumeStep::Yield) => return Ok(None),
+                                Some(cs2_script::ResumeStep::Yield) => {
+                                    if !host.task_waits_for_audio(target) { return Ok(None); }
+                                    callback_waiting = true;
+                                }
                                 step => host.data_services.tasks.complete_root_dispatch_step(target, original, packet, step)?,
                             }
                         }
@@ -7828,6 +7989,15 @@ impl HeadlessPlayer {
                             return Ok(None);
                         }
                         self.frame_phase = PlayerFramePhase::Root;
+                    }
+                    if callback_waiting {
+                        // An input/configuration callback may be parked behind
+                        // this already-running root invocation's FES call.
+                        // Let its producer finish; a new root entry still waits.
+                        if vm.has_pending_ordinary_resume() {
+                            return host.resume_external_task(vm, instruction_budget).map(Some);
+                        }
+                        return Ok(Some(cs2_script::ResumeStep::Yield));
                     }
                     self.pending_messages.extend(
                         host.drain_root_task_messages_with_vm(host.current_task_id, vm)?,
@@ -7847,6 +8017,8 @@ impl HeadlessPlayer {
                     }
                     host.resume_external_task(vm, instruction_budget).map(Some)
                 })();
+                let root_audio_waiting = host.task_waits_for_audio(host.current_task_id)
+                    || self.audio_input_deferred || self.audio_configuration_deferred;
                 if execution.is_ok() && self.data_services.tasks.object_graph_request_pending() {
                     // Retry is a native event, not an instruction-budget
                     // result. Freeze this exact Root stage before consuming
@@ -7938,7 +8110,7 @@ impl HeadlessPlayer {
                     self.state.script = ScriptState::from_vm(vm);
                     self.state.script.current_script = self.state.scene.current_script.clone();
                 }
-                if root_budget_yield {
+                if root_budget_yield && !root_audio_waiting {
                     continue;
                 }
             }
@@ -7949,7 +8121,8 @@ impl HeadlessPlayer {
             if self.data_services.tasks.fes.is_direct_entry(self.current_task_id) {
                 let root = self.current_task_id;
                 let now = self.state.clock.elapsed_ticks as u32;
-                if !self.with_host(|host| Ok(host.advance_direct_fes_entry(root, now, instruction_budget)?))? {
+                if !self.with_host(|host| Ok(host.advance_direct_fes_entry(root, now, instruction_budget)?
+                    || host.task_waits_for_audio(root)))? {
                     continue;
                 }
             } else if self.fes.is_some() {
@@ -7962,6 +8135,14 @@ impl HeadlessPlayer {
                 continue;
             }
             for released in self.data_services.tasks.take_released_task_ids() {
+                self.data_services.image_manager.cancel_image_load(released);
+                self.with_host(|host| Ok(host.emote_release_task_hook(released)?))?;
+                let channels = self.sound_channels.iter().filter_map(|(&channel, state)|
+                    state.pending_start.as_ref().filter(|pending| pending.owner == released).map(|_| channel)).collect::<Vec<_>>();
+                for channel in channels { self.with_host(|host| Ok(host.cancel_audio_channel_start(channel)?))?; }
+                self.data_services.sound_async.cancelled.remove(&released);
+                self.data_services.sound_async.loads.remove(&released);
+                self.data_services.sound_async.task_loads.remove(&released);
                 self.data_services.messages.release(released);
                 self.data_services.message_device.release(released as i32);
                 self.release_plane_state(released);
@@ -7984,22 +8165,60 @@ impl HeadlessPlayer {
             {
                 let _timing = measure_host_phase(HostPhase::Script);
                 if !self.service_pending_root_dispatch(instruction_budget)? {
-                    continue;
+                    if !self.root_dispatch_waits_for_audio()? { continue; }
+                    self.audio_configuration_deferred = true;
+                    self.frame_phase = PlayerFramePhase::Render;
                 }
             }
+            if self.frame_phase == PlayerFramePhase::Configuration {
             if !self.finish_language_frame().context("refresh language and configuration")? {
-                continue;
+                if !self.root_dispatch_waits_for_audio()? { continue; }
+                self.audio_configuration_deferred = true;
+            } else {
+                self.audio_configuration_deferred = false;
             }
             self.frame_phase = PlayerFramePhase::Render;
             }
-            self.render_scene().context("render logical scene")?;
-            self.capture_completed_frame();
+            }
+            let retain_scene = !self.data_services.tasks.new_visible_list_sources.is_empty()
+                && self.with_host(|host| Ok(host.retain_scene_during_list_setup()))?;
+            let exact_scene = self.data_services.frame_capture.enabled != 0
+                || self.data_services.tasks.render.has_composition();
+            let fast_forward_preview = self.data_services.fast_forward && !exact_scene
+                && self.movie_playbacks.is_empty();
+            let preview_due = !fast_forward_preview || self.fast_forward_presented_at
+                .is_none_or(|presented| presented.elapsed() >= host_pacing::TICK * 2);
+            if !retain_scene && preview_due {
+                #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
+                let pose_ready = self.preflight_scene_emote_poses(exact_scene)?;
+                #[cfg(not(all(feature = "gpu-raster", any(windows, target_os = "android"))))]
+                let pose_ready = true;
+                if pose_ready {
+                    if self.render_scene().context("render logical scene")? {
+                        self.capture_completed_frame();
+                        if self.data_services.fast_forward {
+                            self.fast_forward_presented_at = Some(std::time::Instant::now());
+                        }
+                    } else {
+                        self.fast_forward_preview_skipped = true;
+                    }
+                } else if !fast_forward_preview {
+                    // Keep the last complete canvas until a new or incompatible
+                    // actor's first pose arrives. All earlier phases ran already.
+                    break;
+                } else {
+                    self.fast_forward_preview_skipped = true;
+                }
+            } else if fast_forward_preview {
+                self.fast_forward_preview_skipped = true;
+            }
             self.commit_host_device_keys_frame();
             self.data_services.top_clock.sampled = self.data_services.top_clock.requested;
             self.frame_phase = PlayerFramePhase::Start;
             completed_frames += 1;
         }
         self.log.push(format!("ran {completed_frames} logical frame(s)"));
+        self.trace_visual_progress();
         Ok(())
     }
 
@@ -8010,6 +8229,10 @@ impl HeadlessPlayer {
             let Some(mut state) = self.sound_channels.remove(&channel) else {
                 continue;
             };
+            if state.pending_start.is_some() {
+                self.sound_channels.insert(channel, state);
+                continue;
+            }
             let active = match state.handle {
                 Some(handle) => match self.audio_host.is_active(handle) {
                     Ok(active) => active,
@@ -8071,7 +8294,13 @@ impl HeadlessPlayer {
         })?;
         if !self.host_input_selection_routed() && selected != self.input_task.selected_region {
             if let Some(previous) = self.input_task.selected_region {
-                if !self.queue_control_region_focus(previous, false)? {
+                // The typed picker drops disabled buttons without an UNFOCUS
+                // callback. The fallback must not notify a stale selection.
+                if !self.queue_control_region_focus(previous, false)?
+                    && self.input_task.regions.iter().any(|region| {
+                        region.id() == previous && region.words[8] != 0
+                    })
+                {
                     self.data_services.tasks.fes.queue_region_focus(previous, false)?;
                 }
             }
@@ -8144,7 +8373,83 @@ impl HeadlessPlayer {
         self.scene_compositor.revision
     }
 
-    fn render_scene(&mut self) -> Result<()> {
+    #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
+    fn preflight_scene_emote_poses(&mut self, exact: bool) -> Result<bool> {
+        let _timing = measure_host_phase(HostPhase::ComposeEmote);
+        self.data_services.emote.preflight_scene_pose_jobs(
+            &self.scene_nodes, self.state.clock.frame, exact,
+        )
+            .context("check interactive E-mote scene dependencies")
+    }
+
+    fn render_scene(&mut self) -> Result<bool> {
+        #[cfg(all(windows, feature = "gpu-raster"))]
+        let result = if gpu_raster::windows_device_output_requested() {
+            let defer = self.data_services.frame_capture.enabled == 0
+                && self.movie_playbacks.is_empty()
+                && !self.movie_host.frame_surface().displaying_movie()
+                && gpu_raster::deferred_scene_readback_enabled();
+            let _readback = defer.then(gpu_raster::DeferredSceneReadback::begin);
+            self.compose_scene_with_readback_recovery(Self::compose_scene)
+        } else {
+            self.compose_scene().map(|()| true)
+        };
+        #[cfg(not(all(windows, feature = "gpu-raster")))]
+        let result = self.compose_scene().map(|()| true);
+        #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
+        self.data_services.emote.finish_scene_pose_jobs();
+        result
+    }
+
+    #[cfg(all(windows, feature = "gpu-raster"))]
+    fn compose_scene_with_readback_recovery(
+        &mut self, compose: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<bool> {
+        let (width, height) = self.canvas.dimensions();
+        let mut previous = match self.scene_compositor.back_buffer.take()
+            .filter(|canvas| canvas.dimensions() == (width, height))
+        {
+            Some(canvas) => canvas,
+            None => Canvas::new(width, height)?,
+        };
+        if previous.device_pixels().is_some() {
+            previous.clear(Color::rgba(0, 0, 0, 255));
+        }
+        std::mem::swap(&mut self.canvas, &mut previous);
+        let revision = self.scene_compositor.revision;
+        let result = compose(self).and_then(|()| {
+            let _timing = measure_host_phase(HostPhase::Compose);
+            self.canvas.try_pixels()?;
+            Ok(())
+        });
+        match result {
+            Ok(()) => {
+                self.scene_compositor.back_buffer = Some(previous);
+                Ok(true)
+            }
+            Err(error) => {
+                std::mem::swap(&mut self.canvas, &mut previous);
+                self.scene_compositor.back_buffer = Some(previous);
+                self.scene_compositor.revision = revision;
+                self.movie_host.planes.presentations.clear();
+                if matches!(error.downcast_ref::<cs2_renderer::RendererError>(),
+                    Some(cs2_renderer::RendererError::DeviceReadbackFailed))
+                    || matches!(error.downcast_ref::<cs2_runtime::emote::EmoteError>(),
+                        Some(cs2_runtime::emote::EmoteError::CanvasReadback))
+                {
+                    gpu_raster::discard_scene_plane_output();
+                    perf_detail::emote_fallback("scene_readback_failed");
+                    gpu_raster::report("scene_preview state=retained reason=readback_failed");
+                    return Ok(false);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn compose_scene(&mut self) -> Result<()> {
+        use scene_snapshot::SceneSnapshot;
+
         let _timing = measure_host_phase(HostPhase::Compose);
         let previous_revision = self.scene_compositor.revision.take();
         let mut graphics_snapshot = self.scene_compositor.graphics_frame.take().filter(|buffer| {
@@ -8169,9 +8474,21 @@ impl HeadlessPlayer {
             let mut output = Canvas::new(self.canvas.width(), self.canvas.height())?;
             output.clear(Color::rgba(0, 0, 0, 255));
             let mut effects = std::mem::take(&mut self.data_services.tasks.render);
+            let mut snapshot = None;
             let result = effects.compose(&mut output, &mut |target, lower, upper| {
+                if snapshot.is_none() {
+                    snapshot = Some(SceneSnapshot::capture(self, false)?);
+                }
+                let snapshot = snapshot.as_ref().unwrap();
                 std::mem::swap(&mut self.canvas, target);
-                let result = self.render_scene_depth_range(lower, upper, false, &mut graphics_snapshot);
+                let result = self.render_scene_depth_range(snapshot, lower..upper, &mut graphics_snapshot)
+                    .and_then(|()| {
+                        #[cfg(all(windows, feature = "gpu-raster"))]
+                        if !gpu_raster::DeferredSceneReadback::active() {
+                            self.canvas.try_pixels()?;
+                        }
+                        Ok(())
+                    });
                 std::mem::swap(&mut self.canvas, target);
                 result
             });
@@ -8201,7 +8518,10 @@ impl HeadlessPlayer {
                 }
                 return Ok(());
             }
-            self.render_scene_depth_range(f32::NEG_INFINITY, f32::INFINITY, prefix_cached, &mut graphics_snapshot)?;
+            let snapshot = SceneSnapshot::capture(self, prefix_cached)?;
+            self.render_scene_depth_range(
+                &snapshot, f32::NEG_INFINITY..f32::INFINITY, &mut graphics_snapshot,
+            )?;
         }
         self.movie_host.draw_exclusive_movie(&mut self.canvas)
             .context("compose exclusive movie surface")?;
@@ -8225,146 +8545,17 @@ impl HeadlessPlayer {
     /// Draw a normal scene slice into the already selected back/work buffer.
     /// Persistent logical VRAM is sampled separately and never cleared here.
     fn render_scene_depth_range(
-        &mut self, lower: f32, upper: f32, prefix_cached: bool,
+        &mut self, snapshot: &scene_snapshot::SceneSnapshot,
+        range: std::ops::Range<f32>,
         graphics_snapshot: &mut Option<RgbaFrame>,
     ) -> Result<()> {
-        if !prefix_cached && let Some(frame) = &self.image_frame {
-            let _timing = measure_host_phase(HostPhase::ComposeLayers);
-            self.canvas
-                .draw_frame(frame, &ImageDrawOptions::new(Point::new(0, 0)))
-                .map_err(|error| anyhow::anyhow!(error))?;
-        }
-        if let Some(fes) = &self.fes {
-            let _timing = measure_host_phase(HostPhase::ComposeLayers);
-            let mut fes_queue = RenderQueue::new();
-            for layer in fes.media.values() {
-                let animation_visible = layer
-                    .animation_display
-                    .is_none_or(|display| display.visible != 0);
-                if !layer.visible || !animation_visible || !layer.is_drawable() {
-                    continue;
-                }
-                let opacity = layer
-                    .animation_display
-                    .map(|display| {
-                        display
-                            .compose((0.0, 0.0), i32::from(layer.opacity), 1)
-                            .blend
-                            .clamp(0, 255) as u8
-                    })
-                    .unwrap_or(layer.opacity);
-                let Some(plane) = layer.plane.as_ref().and_then(|name| fes.planes.get(name)) else {
-                    if layer.plane.is_some() {
-                        continue;
-                    }
-                    let Some(image) = layer.image.as_ref() else {
-                        continue;
-                    };
-                    let mut options = ImageDrawOptions::new(layer.draw_position(&fes.planes));
-                    options.opacity = opacity;
-                    fes_queue.push(RenderNode::new(
-                        layer.priority,
-                        RenderCommand::Frame {
-                            frame: image.clone(),
-                            options,
-                        },
-                    ));
-                    continue;
-                };
-                if !plane.visible {
-                    continue;
-                }
-                let Some(image) = layer.image.as_ref() else {
-                    continue;
-                };
-                let mut options = ImageDrawOptions::new(layer.draw_position(&fes.planes));
-                options.opacity =
-                    ((u16::from(opacity) * u16::from(plane.opacity) + 127) / 255) as u8;
-                options.clip = Some(Rect::new(
-                    plane.position.x,
-                    plane.position.y,
-                    plane.size[0],
-                    plane.size[1],
-                ));
-                fes_queue.push(RenderNode::new(
-                    layer.priority,
-                    RenderCommand::Frame {
-                        frame: image.clone(),
-                        options,
-                    },
-                ));
-            }
-            self.canvas
-                .render_queue(&fes_queue)
-                .map_err(|error| anyhow::anyhow!(error))?;
-        }
-        if !prefix_cached {
-            let _timing = measure_host_phase(HostPhase::ComposeLayers);
-            let mut image_queue = RenderQueue::new();
-            for ((kind, bank), layers) in &self.cst_images {
-                for image in layers {
-                    let mut options = ImageDrawOptions::new(image.draw_position());
-                    options.opacity = image.opacity;
-                    image_queue.push(RenderNode::new(
-                        image_priority(*kind, *bank),
-                        RenderCommand::Frame {
-                            frame: image.image.clone(),
-                            options,
-                        },
-                    ));
-                }
-            }
-            self.canvas
-                .render_queue(&image_queue)
-                .map_err(|error| anyhow::anyhow!(error))?;
-        }
-        if let Some(cst) = &self.cst
-            && !self.font.is_empty()
-        {
-            let _timing = measure_host_phase(HostPhase::ComposeText);
-            let (speaker, text) = cst.display_text();
-            draw_message_text(&mut self.canvas, &self.font, &speaker, &text, cst.display_encoding())?;
-        }
-        let mut drawable_depths = BTreeMap::new();
-        for node in self.scene_nodes.values() {
-            if node.kind == 61 {
-                let base = self.data_services.effekseer.manager.plane_base(node.id)?;
-                drawable_depths.insert(node.id, base[2]);
-                continue;
-            }
-            if self.movie_host.plane_target_handle(node.id).is_none() {
-                continue;
-            }
-            let mut depth = self
-                .movie_host
-                .movie_plane_depth(node.id)
-                .unwrap_or(5000.);
-            if let Some(properties) = self.movie_host.planes.properties.get(&node.id)
-                && let Some(offset) = properties.parent_offset
-                && let Some(parent) = self.scene_nodes.get(&node.parent)
-            {
-                let parent_base = self
-                    .movie_host
-                    .planes
-                    .properties
-                    .get(&parent.id)
-                    .map_or(5000., |properties| properties.base[2]);
-                depth = parent_base + offset[2];
-            }
-            drawable_depths.insert(node.id, depth);
-        }
-        let nodes = self
-            .data_services
-            .planes
-            .draw_order_with_depths(&self.scene_nodes, &drawable_depths);
+        let nodes = snapshot.drawables(&range);
         #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
         let mut emote_batch = if gpu_raster::emote_batch_requested() {
-            let candidates: Vec<_> = nodes.iter().filter_map(|id| {
-                let node = self.scene_nodes.get(id)?;
-                if node.kind != 54 || !node.visible || !node.initialized { return None }
-                let depth = drawable_depths.get(id).copied().unwrap_or(node.position[2]);
-                (lower <= depth && depth < upper).then_some(node)
-            }).collect();
+            let candidates: Vec<_> = nodes.clone()
+                .filter(|drawable| drawable.kind == 54)
+                .map(|drawable| &self.scene_nodes[&drawable.id])
+                .collect();
             if candidates.is_empty() {
                 None
             } else {
@@ -8377,24 +8568,17 @@ impl HeadlessPlayer {
                 Some(batch)
             }
         } else { None };
-        let mut scene_text = measure_host_operation(HostPhase::ComposeText, || {
-            fes_text::scene_projections(&self.data_services, lower, upper)
-        }).into_iter().peekable();
+        snapshot.draw_legacy_layers(&mut self.canvas)?;
+        let mut scene_text = snapshot.text(&range).peekable();
         #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
         let (gpu_planes, mut pending_planes) = (gpu_raster::available(), Vec::new());
-        for id in nodes {
-            let Some(node) = self.scene_nodes.get(&id) else {
-                continue;
-            };
-            if !node.visible || !node.initialized {
-                continue;
-            }
-            if matches!(node.kind, 35..=39) { continue; }
-            let depth = drawable_depths.get(&id).copied().unwrap_or_else(|| {
-                if node.kind == 2 { plane_native::plane_depth(node, &self.data_services.planes) }
-                else { node.position[2] }
-            });
-            if !(lower <= depth && depth < upper) { continue; }
+        #[cfg(all(windows, feature = "gpu-raster"))]
+        let verify_cpu_input = gpu_raster::windows_device_output_requested();
+        #[cfg(all(target_os = "android", feature = "gpu-raster"))]
+        let verify_cpu_input = false;
+        for drawable in nodes {
+            let id = drawable.id;
+            let depth = drawable.depth;
             while scene_text.peek().is_some_and(|layer| (layer.priority as f32) < depth) {
                 #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
                 self.flush_plane_group(&mut pending_planes, graphics_snapshot)?;
@@ -8402,34 +8586,38 @@ impl HeadlessPlayer {
                 let layer = scene_text.next().unwrap();
                 layer.draw(&mut self.canvas)?;
                 if self.data_services.story_trace {
-                    self.data_services.fes_text.note_rebellions_novel_composed(&layer, self.state.clock.frame);
+                    self.data_services.fes_text.note_rebellions_novel_composed(layer, self.state.clock.frame);
                 }
             }
             #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
-            if gpu_planes {
-                let node = &self.scene_nodes[&id];
-                let independent = !drawable_depths.contains_key(&id)
+            if gpu_planes || verify_cpu_input {
+                let independent = !drawable.foreign_depth
                     && !self.particles.contains_key(&id)
                     && !self.data_services.css_models.owners.contains_key(&id)
                     && !self.data_services.css_models.utate_models.contains_key(&id)
                     && !self.data_services.particle_external.canvases.contains_key(&id)
                     && !self.data_services.tasks.javascript.owns_plane(id)
                     && self.kx_geometry(id).is_none();
-                if independent {
-                    if node.kind == 2 {
+                if independent && gpu_planes {
+                    if drawable.kind == 2 {
                         pending_planes.push(id);
                         continue;
                     }
-                    if matches!(node.kind, 0 | 1 | 6 | 8 | 11..=13 | 15 | 16 | 32..=34 | 40..=49 | 55 | 62 | 63) {
+                    if matches!(drawable.kind, 0 | 1 | 6 | 8 | 11..=13 | 15 | 16 | 32..=34 | 40..=49 | 55 | 62 | 63) {
                         continue;
                     }
                 }
                 self.flush_plane_group(&mut pending_planes, graphics_snapshot)?;
+                if verify_cpu_input && (!independent || drawable.kind == 61) {
+                    self.canvas.try_pixels()?;
+                }
             }
+            #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
+            let _scene_draw = gpu_raster::scene_draw_scope(id, drawable.kind);
             if particle_native::draw_ordinary_task(
                 id, &mut self.canvas, &self.particles,
                 &self.movie_host.planes.projection, &self.movie_host.planes.cameras,
-                lower, upper,
+                range.start, range.end,
             )? { continue; }
             if self.data_services.css_models.draw(id, &mut self.canvas, &self.scan.resources, self.script_encoding)? { continue; }
             if self.data_services.particle_external.draw(id, &mut self.canvas, &self.particles)? { continue; }
@@ -8468,7 +8656,7 @@ impl HeadlessPlayer {
             {
                 continue;
             }
-            let phase = if node.kind == 2 { HostPhase::ComposePlane } else { HostPhase::ComposeLayers };
+            let phase = if drawable.kind == 2 { HostPhase::ComposePlane } else { HostPhase::ComposeLayers };
             let drew_plane = measure_host_operation(phase, || {
                 let canvas_source = if node.kind == 2 && self.data_services.planes.state(id)
                     .is_some_and(|state| state.shape == plane_native::PlaneShape::Canvas)
@@ -8507,10 +8695,10 @@ impl HeadlessPlayer {
         for layer in scene_text {
             layer.draw(&mut self.canvas)?;
             if self.data_services.story_trace {
-                self.data_services.fes_text.note_rebellions_novel_composed(&layer, self.state.clock.frame);
+                self.data_services.fes_text.note_rebellions_novel_composed(layer, self.state.clock.frame);
             }
         }
-        self.render_message_objects_range(lower, upper).context("compose message object depth range")?;
+        self.render_message_objects_range(range.start, range.end).context("compose message object depth range")?;
         Ok(())
     }
 
@@ -8664,13 +8852,16 @@ pub fn run() -> Result<()> {
 fn open_window_player(path: &Path) -> Result<HeadlessPlayer> {
     HeadlessPlayer::enable_host_gpu_raster();
     let mut player = HeadlessPlayer::open_internal(
-        path, None, cs2_runtime::resource_router::GameLanguage::Automatic, ScriptRandom::for_session(),
+        path, None, cs2_runtime::resource_router::GameLanguage::Automatic, ScriptRandom::for_session(), Some(0),
     ).with_context(|| format!("open game directory `{}`", path.display()))?;
     player.capture_script_evidence = false;
     player.enable_host_window_requests();
     player.initialize_general_window_host(1)?;
     // Both Windows presenters consume one logical input tick at 60 Hz.
     player.set_host_input_update_rate(60);
+    player.set_host_iteration_work_budget(Some(std::time::Duration::from_millis(4)));
+    player.enable_host_async_images();
+    player.enable_host_emote_pose_jobs();
     player.load_startup()?;
     Ok(player)
 }
@@ -8743,7 +8934,18 @@ fn apply_window_pointer_request(
     player: &mut HeadlessPlayer,
     window: &winit::window::Window,
     input: &mut WindowInputState,
+    event_loop: &winit::event_loop::ActiveEventLoop,
 ) -> Result<()> {
+    if let Some(image) = player.take_host_cursor_image() {
+        if let Some(image) = image {
+            let cursor = winit::window::CustomCursor::from_rgba(
+                image.rgba, image.width, image.height, image.hotspot[0], image.hotspot[1],
+            )?;
+            window.set_cursor(event_loop.create_custom_cursor(cursor));
+        } else {
+            window.set_cursor(winit::window::CursorIcon::Default);
+        }
+    }
     if let Some(visible) = player.take_host_cursor_visibility_request() {
         window.set_cursor_visible(visible);
     }
@@ -8766,6 +8968,11 @@ fn apply_window_pointer_request(
 fn apply_window_control_requests(
     player: &mut HeadlessPlayer, window: &winit::window::Window, fullscreen: &mut bool,
 ) -> Result<()> {
+    if let Some(request) = player.take_host_text_entry() {
+        let result = settings_menu_windows::hwnd(window)
+            .and_then(|owner| fes_window_windows::show(owner, &request));
+        player.finish_host_text_entry(request.id, result);
+    }
     settings_menu_windows::apply_general_policy(player, window)?;
     settings_menu_windows::consume_menu_commands(player, window)?;
     while let Some(request) = player.take_host_window_request() {
@@ -8785,6 +8992,7 @@ fn apply_window_control_requests(
             HostWindowRequest::Menu => settings_menu_windows::install_menu(player, window)?,
             HostWindowRequest::MenuConfirmation => settings_menu_windows::confirm_menu(player, window)?,
             HostWindowRequest::SystemVolume => settings_menu_windows::open_system_volume(player, window)?,
+            HostWindowRequest::MenuInfo => settings_menu_windows::show_fes_menu_info(player, window)?,
         }
     }
     Ok(())
@@ -9270,7 +9478,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 
 #[cfg(all(windows, feature = "gpu"))]
 pub fn run_windowed(path: impl AsRef<Path>) -> Result<()> {
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
     use winit::application::ApplicationHandler;
     use winit::event::WindowEvent;
     use winit::event_loop::{ActiveEventLoop, ControlFlow};
@@ -9279,8 +9487,8 @@ pub fn run_windowed(path: impl AsRef<Path>) -> Result<()> {
     struct WindowApp {
         player: Option<HeadlessPlayer>,
         path: PathBuf,
-        window: Option<std::sync::Arc<Window>>,
-        gpu: Option<WindowGpu>,
+        presenter: Option<window_media::WindowPresenter>,
+        window: Option<Arc<Window>>,
         input: WindowInputState,
         pacer: window_media::WindowPacer,
         diagnostics: WindowDiagnostics,
@@ -9322,7 +9530,7 @@ pub fn run_windowed(path: impl AsRef<Path>) -> Result<()> {
                     return;
                 }
             };
-            let gpu = match WindowGpu::new(window.clone(), [width, height]) {
+            let mut gpu = match WindowGpu::new(window.clone(), [width, height]) {
                 Ok(gpu) => gpu,
                 Err(error) => {
                     self.error = Some(format!("initialize GPU host: {error:#}"));
@@ -9330,9 +9538,26 @@ pub fn run_windowed(path: impl AsRef<Path>) -> Result<()> {
                     return;
                 }
             };
+            let target = Arc::clone(&window);
+            let presenter = match window_media::WindowPresenter::start(move |frame| {
+                let size = target.inner_size();
+                if size.width == 0 || size.height == 0 { return Ok(false); }
+                if [size.width, size.height] != [gpu.config.width, gpu.config.height] {
+                    gpu.resize(size.width, size.height);
+                }
+                let Ok(pixels) = frame.try_rgba() else { return Ok(false); };
+                gpu.draw(pixels)
+            }) {
+                Ok(presenter) => presenter,
+                Err(error) => {
+                    self.error = Some(format!("{error:#}"));
+                    event_loop.exit();
+                    return;
+                }
+            };
             window.set_ime_allowed(true);
             self.player = Some(player);
-            self.gpu = Some(gpu);
+            self.presenter = Some(presenter);
             self.window = Some(window);
         }
 
@@ -9376,10 +9601,13 @@ pub fn run_windowed(path: impl AsRef<Path>) -> Result<()> {
             }
             match event {
                 WindowEvent::CloseRequested => event_loop.exit(),
-                WindowEvent::Resized(size) => {
-                    if let Some(gpu) = self.gpu.as_mut() {
-                        gpu.resize(size.width, size.height);
-                    }
+                WindowEvent::Focused(_) => {
+                    self.pacer.reset(Instant::now());
+                    window.request_redraw();
+                }
+                WindowEvent::Resized(_) => {
+                    if let Some(presenter) = &self.presenter { presenter.discard_pending(); }
+                    window.request_redraw();
                 }
                 WindowEvent::RedrawRequested => {
                     if size.width == 0 || size.height == 0 { return; }
@@ -9387,7 +9615,8 @@ pub fn run_windowed(path: impl AsRef<Path>) -> Result<()> {
                     if let Some(player) = self.player.as_mut() {
                         match advance_window_frame(player, window, &mut self.diagnostics) {
                             Ok(true) => self.pacer.completed(Instant::now()),
-                            Ok(false) => self.pacer.retry(Instant::now(), player.frame_in_progress()),
+                            Ok(false) => self.pacer.retry(Instant::now(),
+                                player.frame_in_progress(), player.host_frame_retry_delay_ms()),
                             Err(error) => {
                                 self.error = Some(format!("{error:#}"));
                                 event_loop.exit();
@@ -9400,10 +9629,9 @@ pub fn run_windowed(path: impl AsRef<Path>) -> Result<()> {
                         }
                         let presentation = (|| -> Result<()> {
                             apply_window_control_requests(player, window, &mut self.fullscreen)?;
-                            apply_window_pointer_request(player, window, &mut self.input)?;
-                            let frame = window_media::prepare(player);
-                            if let Some(gpu) = self.gpu.as_mut() {
-                                if gpu.draw(frame.rgba)? { frame.acknowledge()?; }
+                            apply_window_pointer_request(player, window, &mut self.input, event_loop)?;
+                            if let Some(presenter) = &self.presenter && !player.fast_forward_preview_skipped() {
+                                presenter.publish(window_media::prepare(player))?;
                             }
                             Ok(())
                         })();
@@ -9420,6 +9648,11 @@ pub fn run_windowed(path: impl AsRef<Path>) -> Result<()> {
         }
 
         fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+            if let Some(presenter) = &self.presenter && let Err(error) = presenter.check() {
+                self.error = Some(format!("present frame: {error:#}"));
+                event_loop.exit();
+                return;
+            }
             event_loop.set_control_flow(ControlFlow::WaitUntil(self.pacer.next));
             if let Some(window) = self.window.as_ref() {
                 if Instant::now() >= self.pacer.next {
@@ -9437,7 +9670,7 @@ pub fn run_windowed(path: impl AsRef<Path>) -> Result<()> {
         player: None,
         path: path.as_ref().to_path_buf(),
         window: None,
-        gpu: None,
+        presenter: None,
         input: WindowInputState::default(),
         pacer: window_media::WindowPacer::default(),
         diagnostics: WindowDiagnostics::default(),
@@ -9451,12 +9684,17 @@ pub fn run_windowed(path: impl AsRef<Path>) -> Result<()> {
     if let Some(error) = app.error {
         bail!("{error}");
     }
+    if let Some(player) = app.player.as_mut()
+        && let Err(error) = player.persist_host_configuration()
+    {
+        eprintln!("save configuration on window close: {error:#}");
+    }
     Ok(())
 }
 
 #[cfg(all(windows, not(feature = "gpu")))]
 pub fn run_windowed(path: impl AsRef<Path>) -> Result<()> {
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
     use winit::application::ApplicationHandler;
     use winit::event::WindowEvent;
     use winit::event_loop::{ActiveEventLoop, ControlFlow};
@@ -9465,7 +9703,8 @@ pub fn run_windowed(path: impl AsRef<Path>) -> Result<()> {
     struct WindowApp {
         player: Option<HeadlessPlayer>,
         path: PathBuf,
-        window: Option<Window>,
+        presenter: Option<window_media::WindowPresenter>,
+        window: Option<Arc<Window>>,
         input: WindowInputState,
         pacer: window_media::WindowPacer,
         diagnostics: WindowDiagnostics,
@@ -9501,7 +9740,22 @@ pub fn run_windowed(path: impl AsRef<Path>) -> Result<()> {
                 .with_inner_size(winit::dpi::LogicalSize::new(f64::from(width), f64::from(height)));
             match event_loop.create_window(attributes) {
                 Ok(window) => {
+                    let window = Arc::new(window);
+                    let target = Arc::clone(&window);
+                    let mut bgra = Vec::new();
+                    let presenter = match window_media::WindowPresenter::start(move |frame| {
+                        let Ok(pixels) = frame.try_rgba() else { return Ok(false); };
+                        blit_rgba_to_window(&target, pixels, frame.size(), &mut bgra)
+                    }) {
+                        Ok(presenter) => presenter,
+                        Err(error) => {
+                            self.error = Some(format!("{error:#}"));
+                            event_loop.exit();
+                            return;
+                        }
+                    };
                     window.set_ime_allowed(true);
+                    self.presenter = Some(presenter);
                     self.window = Some(window);
                     self.player = Some(player);
                 }
@@ -9552,14 +9806,22 @@ pub fn run_windowed(path: impl AsRef<Path>) -> Result<()> {
             }
             match event {
                 WindowEvent::CloseRequested => event_loop.exit(),
-                WindowEvent::Resized(_) => window.request_redraw(),
+                WindowEvent::Focused(_) => {
+                    self.pacer.reset(Instant::now());
+                    window.request_redraw();
+                }
+                WindowEvent::Resized(_) => {
+                    if let Some(presenter) = &self.presenter { presenter.discard_pending(); }
+                    window.request_redraw();
+                }
                 WindowEvent::RedrawRequested => {
                     if size.width == 0 || size.height == 0 { return; }
                     if Instant::now() < self.pacer.next { return; }
                     if let Some(player) = self.player.as_mut() {
                         match advance_window_frame(player, window, &mut self.diagnostics) {
                             Ok(true) => self.pacer.completed(Instant::now()),
-                            Ok(false) => self.pacer.retry(Instant::now(), player.frame_in_progress()),
+                            Ok(false) => self.pacer.retry(Instant::now(),
+                                player.frame_in_progress(), player.host_frame_retry_delay_ms()),
                             Err(error) => {
                                 self.error = Some(format!("{error:#}"));
                                 event_loop.exit();
@@ -9572,10 +9834,11 @@ pub fn run_windowed(path: impl AsRef<Path>) -> Result<()> {
                         }
                         let presentation = (|| -> Result<()> {
                             apply_window_control_requests(player, window, &mut self.fullscreen)?;
-                            apply_window_pointer_request(player, window, &mut self.input)?;
-                            let frame = window_media::prepare(player);
-                            blit_rgba_to_window(window, frame.rgba, player.logical_size())?;
-                            frame.acknowledge()
+                            apply_window_pointer_request(player, window, &mut self.input, event_loop)?;
+                            if let Some(presenter) = &self.presenter && !player.fast_forward_preview_skipped() {
+                                presenter.publish(window_media::prepare(player))?;
+                            }
+                            Ok(())
                         })();
                         if let Err(error) = presentation {
                             self.error = Some(format!("present frame: {error:#}"));
@@ -9590,6 +9853,11 @@ pub fn run_windowed(path: impl AsRef<Path>) -> Result<()> {
         }
 
         fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+            if let Some(presenter) = &self.presenter && let Err(error) = presenter.check() {
+                self.error = Some(format!("present frame: {error:#}"));
+                event_loop.exit();
+                return;
+            }
             event_loop.set_control_flow(ControlFlow::WaitUntil(self.pacer.next));
             if let Some(window) = self.window.as_ref() {
                 if Instant::now() >= self.pacer.next {
@@ -9607,6 +9875,7 @@ pub fn run_windowed(path: impl AsRef<Path>) -> Result<()> {
         player: None,
         path: path.as_ref().to_path_buf(),
         window: None,
+        presenter: None,
         input: WindowInputState::default(),
         pacer: window_media::WindowPacer::default(),
         diagnostics: WindowDiagnostics::default(),
@@ -9619,6 +9888,11 @@ pub fn run_windowed(path: impl AsRef<Path>) -> Result<()> {
         .context("run Windows event loop")?;
     if let Some(error) = app.error {
         bail!("{error}");
+    }
+    if let Some(player) = app.player.as_mut()
+        && let Err(error) = player.persist_host_configuration()
+    {
+        eprintln!("save configuration on window close: {error:#}");
     }
     Ok(())
 }
@@ -9655,7 +9929,9 @@ fn pointer_message_for_surface(
 }
 
 #[cfg(all(windows, not(feature = "gpu")))]
-fn blit_rgba_to_window(window: &winit::window::Window, rgba: &[u8], logical_size: [u32; 2]) -> Result<()> {
+fn blit_rgba_to_window(
+    window: &winit::window::Window, rgba: &[u8], logical_size: [u32; 2], bgra: &mut Vec<u8>,
+) -> Result<bool> {
     use windows_sys::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, GetDC, ReleaseDC, SRCCOPY,
         StretchDIBits, PatBlt, BLACKNESS,
@@ -9665,7 +9941,7 @@ fn blit_rgba_to_window(window: &winit::window::Window, rgba: &[u8], logical_size
     let size = window.inner_size();
     let [width, height] = logical_size;
     if size.width == 0 || size.height == 0 || width == 0 || height == 0 {
-        return Ok(());
+        return Ok(false);
     }
     if rgba.len() != width as usize * height as usize * 4 {
         bail!("frame pixel count does not match logical canvas dimensions")
@@ -9675,14 +9951,9 @@ fn blit_rgba_to_window(window: &winit::window::Window, rgba: &[u8], logical_size
         bail!("winit did not provide a Win32 HWND")
     };
     let hwnd = handle.hwnd.get() as windows_sys::Win32::Foundation::HWND;
-    let hdc = unsafe { GetDC(hwnd) };
-    if hdc == 0 {
-        bail!("GetDC failed")
-    }
-
-    let mut bgra = Vec::with_capacity(rgba.len());
-    for pixel in rgba.chunks_exact(4) {
-        bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+    bgra.resize(rgba.len(), 0);
+    for (target, pixel) in bgra.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
+        target.copy_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
     }
     let bitmap = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -9703,6 +9974,10 @@ fn blit_rgba_to_window(window: &winit::window::Window, rgba: &[u8], logical_size
     let viewport = cs2_renderer::Viewport::new(size.width, size.height, width, height,
         cs2_renderer::ViewportMode::Fit).map_err(|error| anyhow::anyhow!(error))?;
     let [left, top, view_width, view_height] = viewport.destination();
+    let hdc = unsafe { GetDC(hwnd) };
+    if hdc == 0 {
+        bail!("GetDC failed")
+    }
     let result = unsafe {
         PatBlt(hdc, 0, 0, size.width as i32, size.height as i32, BLACKNESS);
         StretchDIBits(
@@ -9725,7 +10000,7 @@ fn blit_rgba_to_window(window: &winit::window::Window, rgba: &[u8], logical_size
     if result == 0 || result == -1 {
         bail!("StretchDIBits failed")
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(windows)]
@@ -9994,6 +10269,10 @@ fn format_diagnostic(diagnostic: &cs2_runtime::ScanDiagnostic) -> String {
 }
 
 fn read_entry_with_fallback(resources: &ResourceIndex, name: &str) -> Result<Vec<u8>> {
+    read_resolved_entry(resources, name).map(|(bytes, _)| bytes)
+}
+
+fn read_resolved_entry(resources: &ResourceIndex, name: &str) -> Result<(Vec<u8>, String)> {
     let _timing = measure_host_phase(HostPhase::ScriptRead);
     // A mounted virtual prefix already describes all permitted fallbacks.
     // Stripping it could load an unrelated same-named script or image.
@@ -10003,7 +10282,9 @@ fn read_entry_with_fallback(resources: &ResourceIndex, name: &str) -> Result<Vec
                 || router.groups.iter().any(|group| String::from_utf16_lossy(&group.prefix).eq_ignore_ascii_case(prefix))
         })
     {
-        return resources.read(name).map_err(anyhow::Error::new);
+        return resources.read(name)
+            .map(|bytes| (bytes, name.to_owned()))
+            .map_err(anyhow::Error::new);
     }
     let mut candidates = vec![name.to_string()];
     if !name.starts_with("system/") && !name.starts_with("system\\") {
@@ -10025,7 +10306,7 @@ fn read_entry_with_fallback(resources: &ResourceIndex, name: &str) -> Result<Vec
     let mut first_error = None;
     for candidate in candidates {
         match resources.read(&candidate) {
-            Ok(bytes) => return Ok(bytes),
+            Ok(bytes) => return Ok((bytes, candidate)),
             Err(error @ RuntimeError::ResourceNotFound(_)) => first_error = Some(error),
             Err(error) => return Err(anyhow::Error::new(error)),
         }
@@ -10236,15 +10517,25 @@ fn save_path(root: &Path, name: &str) -> Result<PathBuf> {
 }
 
 fn read_save_css(root: &Path, name: &str) -> Result<Vec<u8>> {
+    use std::io::Read;
+
     let path = save_path(root, name)?;
-    fs::read(&path).with_context(|| format!("read save file {}", path.display()))
+    let mut file = fs::File::open(&path).with_context(|| format!("open save file {}", path.display()))?;
+    let mut header = Vec::with_capacity(4);
+    (&mut file).take(4).read_to_end(&mut header)?;
+    let limit = CssFile::file_size_limit(&header);
+    if file.metadata()?.len() > limit as u64 { bail!("save file exceeds its CSS size limit"); }
+    file.take((limit + 1 - header.len()) as u64).read_to_end(&mut header)?;
+    if header.len() > limit { bail!("save file exceeds its CSS size limit"); }
+    Ok(header)
 }
 
 fn write_save_css(root: &Path, name: &str, data: &[u8]) -> Result<()> {
     let path = save_path(root, name)?;
     fs::create_dir_all(root)
         .with_context(|| format!("create save directory {}", root.display()))?;
-    fs::write(&path, data).with_context(|| format!("write save file {}", path.display()))
+    cs2_runtime::write_private_file(&path, data)
+        .with_context(|| format!("write save file {}", path.display()))
 }
 
 fn read_u32(bytes: &[u8], offset: usize) -> cs2_script::Result<u32> {
@@ -10719,7 +11010,7 @@ fn parse_desktop_sound_config(bytes: &[u8]) -> Result<DesktopSoundConfig> {
         })
         .transpose()?
         .unwrap_or_default();
-    Ok(DesktopSoundConfig {
+    let mut config = DesktopSoundConfig {
         source_loaded: true,
         parts,
         master_volume: master.and_then(|node| sound_integer(sound_child(node, b"volume"))),
@@ -10733,8 +11024,18 @@ fn parse_desktop_sound_config(bytes: &[u8]) -> Result<DesktopSoundConfig> {
         master_voice_mute: master
             .and_then(|node| sound_integer(sound_child(node, b"voicemute")))
             .unwrap_or(0),
+        defaults: DesktopSoundDefaults::default(),
         user_overrides: BTreeMap::new(),
-    })
+    };
+    config.defaults = DesktopSoundDefaults {
+        volume: config.master_volume,
+        play: config.master_play_enabled,
+        system_voice: config.master_system_voice,
+        voice_volume: config.master_voice_volume,
+        mute: Some(config.master_mute),
+        voice_mute: Some(config.master_voice_mute),
+    };
+    Ok(config)
 }
 
 fn parse_desktop_sound_part(
@@ -10761,6 +11062,7 @@ fn parse_desktop_sound_part(
         play_enabled: sound_integer(sound_child(node, b"play")).unwrap_or(-1),
         mute: sound_integer(sound_child(node, b"mute")).unwrap_or(0),
         voice_mute: sound_integer(sound_child(node, b"voicemute")).unwrap_or(0),
+        defaults: DesktopSoundDefaults::default(),
         children: Vec::new(),
     };
     if let Some(parent) = parent {
@@ -10788,6 +11090,14 @@ fn parse_desktop_sound_part(
             }
         }
     }
+    part.defaults = DesktopSoundDefaults {
+        volume: Some(part.volume),
+        play: Some(part.play_enabled),
+        system_voice: Some(part.system_voice),
+        voice_volume: Some(part.voice_volume),
+        mute: Some(part.mute),
+        voice_mute: Some(part.voice_mute),
+    };
     if let Some(children) = sound_child(node, b"part") {
         part.children = children
             .children
@@ -10975,6 +11285,12 @@ fn kcs_format_preserves_literal_percent_and_checks_explicit_fields() {
 }
 
 fn expand_kcs_format(vm: &Vm, input: &[u8], depth: usize) -> cs2_script::Result<Vec<u8>> {
+    expand_kcs_format_observed(vm, input, depth, &mut |_, _| {})
+}
+
+fn expand_kcs_format_observed(
+    vm: &Vm, input: &[u8], depth: usize, observe: &mut impl FnMut(u32, &[u8]),
+) -> cs2_script::Result<Vec<u8>> {
     if depth >= 32 {
         return Err(cs2_script::ScriptError::InvalidStructuredText {
             offset: 0,
@@ -11060,7 +11376,8 @@ fn expand_kcs_format(vm: &Vm, input: &[u8], depth: usize) -> cs2_script::Result<
         let rendered = match kind {
             b's' => {
                 let source = vm.read_string(address)?;
-                let mut text = expand_kcs_format(vm, &source, depth + 1)?;
+                let mut text = expand_kcs_format_observed(vm, &source, depth + 1, observe)?;
+                observe(address, &source);
                 if let Some(limit) = precision {
                     text.truncate(limit);
                 }
@@ -12618,8 +12935,6 @@ impl LoggingHost<'_> {
                 let value = value.unwrap_or_default();
                 particle.transform_source = if value == 0 { u32::MAX } else { value };
             }
-            591 => particle.coordinate_group = value.unwrap_or_default(),
-            592 => particle.coordinate_group = 0,
             _ => {}
         }
         Ok(None)
@@ -12661,6 +12976,9 @@ impl LoggingHost<'_> {
         }
         let mut first_channel = None;
         for channel in first..=last.min(63) {
+            if self.sound_channels.get(&channel).is_some_and(|state| state.pending_start.is_some()) {
+                continue;
+            }
             first_channel.get_or_insert(channel);
             let active = match self
                 .sound_channels
@@ -12690,13 +13008,424 @@ impl LoggingHost<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_work_budget_retains_real_kcs_invocation_and_tick() {
+        let root = std::env::temp_dir().join(format!("cs2-native-budget-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut player = HeadlessPlayer::open_with_save_root(&root, root.join("profile")).unwrap();
+        let mut code = vec![0x2b];
+        for value in [0, 0] { let operand = cs2_script::Operand::immediate(value);
+            code.push(operand.flags.bits()); code.extend_from_slice(&operand.payload.to_le_bytes()); }
+        code.push(0x3b);
+        let vm = Vm::from_program(KcsProgram::from_code(&code, vec![0; 64], 32).unwrap()).unwrap();
+        player.data_services.tasks.register_external_task(player.current_task_id, 0, &player.data_services.language.languages).unwrap();
+        player.vm = Some(vm);
+        player.set_host_iteration_work_budget(Some(std::time::Duration::ZERO));
+        assert!(!player.advance_host_frame_with_retries(1000).unwrap());
+        assert_eq!(player.host_frame_retry_delay_ms(), 0);
+        assert!(player.frame_in_progress(), "deadline must leave the invocation unfinished");
+        assert_eq!(player.vm.as_ref().unwrap().instruction_pointer, 0);
+        let tick = player.state.clock.elapsed_ticks;
+        player.set_host_iteration_work_budget(None);
+        assert!(player.advance_host_frame(1000).unwrap());
+        assert_eq!(player.host_frame_retry_delay_ms(), 1);
+        assert!(!player.frame_in_progress());
+        assert_eq!(player.state.clock.elapsed_ticks, tick, "retry cannot consume another game tick");
+        assert_eq!(player.events.iter().filter(|event| event.kind == "native-call" && event.detail.starts_with("index=0 ")).count(), 1);
+        drop(player);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn visual_progress_reports_real_player_clock_and_hold_without_changing_ticks() {
+        let root = std::env::temp_dir().join(format!("cs2-visual-clock-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut player = HeadlessPlayer::open_with_save_root(&root, root.join("profile")).unwrap();
+        player.run_frames(1, 1000).unwrap();
+        assert!(player.visual_progress.last.is_none(), "unprofiled frames must not create trace state");
+        let (_, detail) = perf_detail::HostPerfDetails::capture(false, || player.run_frames(1, 1000).unwrap());
+        let rows = detail.rows(91, player.state.clock.frame, 1);
+        assert!(rows.contains("visual_clock session=91"), "{rows}");
+        assert!(rows.contains("clock_sampled=0"), "{rows}");
+        let (_, quiet) = perf_detail::HostPerfDetails::capture(false, || player.run_frames(1, 1000).unwrap());
+        assert!(!quiet.rows(91, player.state.clock.frame, 2).contains("visual_clock"), "stable clocks must be rate limited");
+        let tick = player.state.clock.elapsed_ticks;
+        player.data_services.top_clock.sampled = 1;
+        player.data_services.top_clock.requested = 1;
+        let (_, detail) = perf_detail::HostPerfDetails::capture(false, || player.run_frames(1, 1000).unwrap());
+        let rows = detail.rows(91, player.state.clock.frame, 2);
+        assert!(rows.contains("clock_sampled=1"), "{rows}");
+        assert!(rows.contains("tick_delta=1"), "{rows}");
+        assert_eq!(player.state.clock.elapsed_ticks, tick);
+        std::thread::sleep(std::time::Duration::from_millis(510));
+        let (_, detail) = perf_detail::HostPerfDetails::capture(false, || player.run_frames(1, 1000).unwrap());
+        let rows = detail.rows(91, player.state.clock.frame, 3);
+        assert!(rows.contains("tick_delta=0"), "held game time needs a continuing wall-clock heartbeat: {rows}");
+        drop(player);
+        std::fs::remove_dir_all(root).unwrap();
+    }
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    #[cfg(all(windows, feature = "gpu-raster"))]
     #[test]
-    fn kanmi_native925_keeps_verified_profiles_and_arity() {
-        use cs2_runtime::native_profile::{ConstantNativeReturn, known_profiles};
+    fn scene_readback_failure_retains_completed_canvas_and_allows_next_frame() -> Result<()> {
+        #[derive(Debug)]
+        struct FailingReadback;
 
+        impl cs2_renderer::CanvasReadback for FailingReadback {
+            fn read_rgba(&self, output: &mut [u8]) -> bool {
+                output.fill(99);
+                false
+            }
+
+            fn as_any(&self) -> &dyn std::any::Any { self }
+        }
+
+        let temp = TempDir::new();
+        let mut player = HeadlessPlayer::open_with_save_root(&temp.0, temp.0.join("profile"))?;
+        player.canvas = Canvas::new(2, 1)?;
+        let completed = Color::rgb(10, 20, 30);
+        player.canvas.clear(completed);
+        player.scene_compositor.record_static(None, false);
+        let revision = player.stable_frame_revision();
+
+        let published = player.compose_scene_with_readback_recovery(|player| {
+            player.canvas.set_deferred_device_pixels(std::sync::Arc::new(FailingReadback));
+            player.scene_compositor.revision = None;
+            Ok(())
+        })?;
+        assert!(!published);
+        assert_eq!(player.canvas.pixel(0, 0)?, completed);
+        assert_eq!(player.stable_frame_revision(), revision);
+
+        let next = Color::rgb(40, 50, 60);
+        assert!(player.compose_scene_with_readback_recovery(|player| {
+            player.canvas.clear(next);
+            Ok(())
+        })?);
+        assert_eq!(player.canvas.pixel(0, 0)?, next);
+        Ok(())
+    }
+
+    #[test]
+    fn scene_snapshot_preserves_feedback_depth_and_completed_capture() -> Result<()> {
+        let temp = TempDir::new();
+        let profile = temp.0.join("profile");
+        let mut player = HeadlessPlayer::open_with_save_root(&temp.0, profile.clone())?;
+        let size = [8, 4];
+        player.canvas = Canvas::new(size[0], size[1])?;
+        player.graphics_canvas = Canvas::new(size[0], size[1])?;
+        let previous = Color::rgba(255, 0, 255, 255);
+        let live = Color::rgba(0, 255, 0, 255);
+        let foreground = Color::rgba(255, 255, 0, 255);
+        player.graphics_canvas.clear(previous);
+
+        let mut lower = SceneNode::new(90, 2, 0, "logical canvas".into());
+        player.data_services.planes.initialize_list_plane(&mut lower, [4, 4]);
+        player.data_services.planes.set_list_plane_visible(&mut lower, true);
+        player.scene_nodes.insert(lower.id, lower);
+        for (id, x, width, color) in [(91, 4., 4., 0xff00_00ff), (92, 6., 2., 0xffff_0000)] {
+            let mut node = SceneNode::new(id, 2, 0, "foreground".into());
+            node.position[0] = x;
+            node.size = [width, 4.];
+            node.color = color;
+            node.visible = true;
+            node.initialized = true;
+            player.scene_nodes.insert(id, node);
+        }
+        player.render_scene()?;
+        assert_eq!(player.canvas.pixel(1, 1)?, previous);
+        assert_eq!(player.canvas.pixel(7, 1)?, Color::rgba(255, 0, 0, 255));
+
+        player.graphics_canvas.clear(live);
+        player.scene_nodes.get_mut(&92).unwrap().color = 0xffff_ff00;
+        fs::create_dir_all(profile.join("capture"))?;
+        let (effect, origin) = player.with_host(|host| {
+            let id = host.create_task_object(38, 0, b"feedback", b"")?;
+            let source = host.back_buffer.context("previous completed frame")?;
+            let source = RgbaFrame::from_rgba8(size[0], size[1], source.pixels().to_vec())?;
+            host.data_services.tasks.render.replace_auxiliary_target(0, source)?;
+            let mut vm = Vm::from_program(KcsProgram::from_code(&[0x3b], Vec::new(), 0)?)?;
+            let record = [id, 0, 5000f32.to_bits(), 2].map(u32::to_le_bytes).concat();
+            host.render_tasks_native(527, &record, &mut vm)?;
+            host.render_tasks_native(528, &[id, 1].map(u32::to_le_bytes).concat(), &mut vm)?;
+            let name = vm.allocate_region(b"capture\0")?;
+            host.frame_capture_native(&[1, name, 0].map(u32::to_le_bytes).concat(), &vm)?;
+            Ok((id, host.data_services.tasks.task_clock(id).unwrap().origin))
+        })?;
+
+        player.render_scene()?;
+        assert_eq!(player.canvas.pixel(1, 1)?, previous);
+        assert_eq!(player.canvas.pixel(7, 1)?, foreground);
+        player.capture_completed_frame();
+        assert_eq!(
+            fs::read(profile.join("capture/capture_0000000000.bmp"))?,
+            cs2_renderer::encode_capture_bmp(&player.canvas)?,
+        );
+
+        player.data_services.tasks.set_task_clock(effect, origin.wrapping_add(2))?;
+        player.with_host(|host| {
+            host.render_tasks_native(529, &effect.to_le_bytes(), &mut Vm::new())?;
+            Ok(())
+        })?;
+        player.render_scene()?;
+        assert_eq!(player.canvas.pixel(1, 1)?, live);
+        assert_eq!(player.canvas.pixel(7, 1)?, foreground);
+        player.capture_completed_frame();
+        assert_eq!(player.data_services.frame_capture.next_index, 2);
+        let completed = fs::read(profile.join("capture/capture_0000000001.bmp"))?;
+
+        player.data_services.tasks.render = Default::default();
+        player.render_scene()?;
+        assert_eq!(completed, cs2_renderer::encode_capture_bmp(&player.canvas)?);
+        Ok(())
+    }
+
+    fn gated_audio_player(channel_type: AudioChannel) -> (TempDir, HeadlessPlayer, std::sync::mpsc::Sender<cs2_runtime::RuntimeResult<()>>) {
+        let temp = TempDir::new();
+        let mut player = HeadlessPlayer::open_with_save_root(&temp.0, temp.0.join("profile")).unwrap();
+        let (completion, gate) = std::sync::mpsc::channel();
+        let request = AudioRequest { channel: channel_type, resource: "mock.ogg".into(), volume: 1.0, pan: 0.0, looped: false };
+        let cs2_runtime::AudioStart::Pending(ticket) = player.audio_host.begin_test_pending_start(request, gate).unwrap() else { panic!("driver must be pending"); };
+        player.sound_channels.insert(6, SoundChannelState { resource: Some("mock.ogg".into()),
+            pending_start: Some(sound_async::PendingSoundStart { started: std::time::Instant::now(), owner: player.current_task_id,
+                index: 157, value: 1, configured: Some(channel_type), transition: None,
+                operation: sound_async::Operation::Start(ticket) }), ..Default::default() });
+        let mut code = Vec::new();
+        for (opcode, operands) in [(0x25, vec![6]), (0x25, vec![1]), (0x2b, vec![157, 8])] {
+            code.push(opcode);
+            for value in operands {
+                let operand = cs2_script::Operand::immediate(value);
+                code.push(operand.flags.bits()); code.extend_from_slice(&operand.payload.to_le_bytes());
+            }
+        }
+        code.push(0x3b);
+        let vm = Vm::from_program(KcsProgram::from_code(&code, vec![0; 256], 64).unwrap()).unwrap();
+        player.data_services.tasks.set_factory_external(vm.external_binding());
+        player.data_services.tasks.register_external_task(player.current_task_id, 0, &player.data_services.language.languages).unwrap();
+        player.vm = Some(vm);
+        (temp, player, completion)
+    }
+
+    #[test]
+    fn async_audio_wait_keeps_frames_and_script_order_until_completion() {
+        let (_temp, mut player, completion) = gated_audio_player(AudioChannel::SoundEffect);
+        let before = player.state.clock.frame;
+        for _ in 0..5 {
+            assert!(player.advance_host_frame_with_retries(1_000).unwrap(), "pending audio must not retain the entire frame");
+            assert!(player.sound_channels[&6].handle.is_none());
+            assert_eq!(player.vm.as_ref().unwrap().instruction_pointer, 12, "the next script opcode must not run early");
+        }
+        assert_eq!(player.state.clock.frame, before + 5);
+        completion.send(Ok(())).unwrap();
+        for _ in 0..100 {
+            player.advance_host_frame_with_retries(1_000).unwrap();
+            if player.sound_channels[&6].pending_start.is_none() { break; }
+            std::thread::yield_now();
+        }
+        assert!(player.sound_channels[&6].pending_start.is_none());
+        assert!(player.sound_channels[&6].handle.is_some());
+        assert!(player.vm.as_ref().unwrap().instruction_pointer > 12);
+    }
+
+    #[test]
+    fn async_audio_half_second_driver_wait_keeps_submitting_frames() {
+        let (_temp, mut player, completion) = gated_audio_player(AudioChannel::SoundEffect);
+        let started = std::time::Instant::now();
+        let driver = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            completion.send(Ok(())).unwrap();
+        });
+        let mut frames_while_pending = 0;
+        let mut slowest_frame = std::time::Duration::ZERO;
+        while player.sound_channels[&6].pending_start.is_some() {
+            let tick = std::time::Instant::now();
+            assert!(player.advance_host_frame_with_retries(1_000).unwrap());
+            slowest_frame = slowest_frame.max(tick.elapsed());
+            if player.sound_channels[&6].pending_start.is_some() {
+                frames_while_pending += 1;
+                assert_eq!(player.vm.as_ref().unwrap().instruction_pointer, 12);
+            }
+            assert!(started.elapsed() < std::time::Duration::from_secs(3));
+            std::thread::yield_now();
+        }
+        driver.join().unwrap();
+        assert!(frames_while_pending >= 3, "device confirmation must not serialize the rendering frame");
+        eprintln!("async_audio_mock driver_delay_ms=500 completed_frames_while_pending={frames_while_pending} wall_us={} max_frame_us={}",
+            started.elapsed().as_micros(), slowest_frame.as_micros());
+    }
+
+    #[test]
+    fn async_audio_independent_tasks_complete_without_global_barrier() {
+        let (_temp, mut player, root_completion) = gated_audio_player(AudioChannel::SoundEffect);
+        let child = player.with_host(|host| Ok(host.create_unloaded_ordinary_task(0, b"")?)).unwrap();
+        let mut code = player.vm.as_ref().unwrap().program().unwrap().code.to_vec();
+        code[2..6].copy_from_slice(&7u32.to_le_bytes());
+        player.register_task_vm(child, Vm::from_program(KcsProgram::from_code(&code, vec![0; 256], 64).unwrap()).unwrap()).unwrap();
+        let (completion, gate) = std::sync::mpsc::channel();
+        let request = AudioRequest { channel: AudioChannel::Voice, resource: "second.ogg".into(), volume: 1.0, pan: 0.0, looped: false };
+        let cs2_runtime::AudioStart::Pending(ticket) = player.audio_host.begin_test_pending_start(request, gate).unwrap() else { panic!("pending driver"); };
+        player.sound_channels.insert(7, SoundChannelState { resource: Some("second.ogg".into()),
+            pending_start: Some(sound_async::PendingSoundStart { started: std::time::Instant::now(), owner: child,
+                index: 157, value: 1, configured: Some(AudioChannel::Voice), transition: None,
+                operation: sound_async::Operation::Start(ticket) }), ..Default::default() });
+        for _ in 0..3 { assert!(player.advance_host_frame_with_retries(1_000).unwrap()); }
+        assert_eq!(player.vm.as_ref().unwrap().instruction_pointer, 12);
+        assert_eq!(player.task_vms[&child].instruction_pointer, 12);
+        completion.send(Ok(())).unwrap();
+        for _ in 0..100 {
+            assert!(player.advance_host_frame_with_retries(1_000).unwrap());
+            if player.sound_channels[&7].pending_start.is_none() { break; }
+            std::thread::yield_now();
+        }
+        assert!(player.sound_channels[&7].handle.is_some());
+        assert!(player.task_vms[&child].instruction_pointer > 12);
+        assert_eq!(player.vm.as_ref().unwrap().instruction_pointer, 12, "unrelated root keeps its own pending native");
+        let _ = root_completion.send(Ok(()));
+    }
+
+    #[test]
+    fn async_audio_synchronous_sound_message_retains_its_dispatch_cursor() {
+        let (_temp, mut player, completion) = gated_audio_player(AudioChannel::SoundEffect);
+        let root = player.current_task_id;
+        let sound = player.with_host(|host| Ok(host.create_task_object(13, root, b"sound", b"")?)).unwrap();
+        let mut code = Vec::new();
+        for value in [sound, 183, 6, 1] {
+            let operand = cs2_script::Operand::immediate(value);
+            code.push(0x25); code.push(operand.flags.bits()); code.extend_from_slice(&operand.payload.to_le_bytes());
+        }
+        code.push(0x2b);
+        for value in [69, 16] {
+            let operand = cs2_script::Operand::immediate(value);
+            code.push(operand.flags.bits()); code.extend_from_slice(&operand.payload.to_le_bytes());
+        }
+        code.push(0x3b);
+        player.vm = Some(Vm::from_program(KcsProgram::from_code(&code, vec![0; 256], 64).unwrap()).unwrap());
+        for _ in 0..3 {
+            assert!(player.advance_host_frame_with_retries(1_000).unwrap());
+            assert_eq!(player.vm.as_ref().unwrap().instruction_pointer, 24);
+        }
+        completion.send(Ok(())).unwrap();
+        for _ in 0..100 {
+            assert!(player.advance_host_frame_with_retries(1_000).unwrap());
+            if player.sound_channels[&6].pending_start.is_none() { break; }
+            std::thread::yield_now();
+        }
+        assert!(player.sound_channels[&6].handle.is_some());
+        assert!(player.vm.as_ref().unwrap().instruction_pointer > 24);
+    }
+
+    #[test]
+    fn async_audio_linked_operation_waits_for_every_owned_channel() {
+        let (_temp, mut player, first) = gated_audio_player(AudioChannel::SoundEffect);
+        let (second, gate) = std::sync::mpsc::channel();
+        let request = AudioRequest { channel: AudioChannel::SoundEffect, resource: "linked.ogg".into(), volume: 1.0, pan: 0.0, looped: false };
+        let cs2_runtime::AudioStart::Pending(ticket) = player.audio_host.begin_test_pending_start(request, gate).unwrap() else { panic!("pending driver"); };
+        player.sound_channels.insert(38, SoundChannelState { resource: Some("linked.ogg".into()),
+            pending_start: Some(sound_async::PendingSoundStart { started: std::time::Instant::now(), owner: player.current_task_id,
+                index: 157, value: 1, configured: Some(AudioChannel::SoundEffect), transition: None,
+                operation: sound_async::Operation::Start(ticket) }), ..Default::default() });
+        first.send(Ok(())).unwrap();
+        for _ in 0..100 {
+            assert!(player.advance_host_frame_with_retries(1_000).unwrap());
+            if player.sound_channels[&6].pending_start.is_none() { break; }
+            std::thread::yield_now();
+        }
+        assert!(player.sound_channels[&6].handle.is_some());
+        assert!(player.sound_channels[&38].pending_start.is_some());
+        assert_eq!(player.vm.as_ref().unwrap().instruction_pointer, 12, "the first completion must not acknowledge both channels");
+        second.send(Ok(())).unwrap();
+        for _ in 0..100 {
+            assert!(player.advance_host_frame_with_retries(1_000).unwrap());
+            if player.sound_channels[&38].pending_start.is_none() { break; }
+            std::thread::yield_now();
+        }
+        assert!(player.sound_channels[&38].handle.is_some());
+        assert!(player.vm.as_ref().unwrap().instruction_pointer > 12);
+    }
+
+    #[test]
+    fn async_audio_resume_handles_an_endpoint_finishing_before_ack_consumption() {
+        let (_temp, mut player, completion) = gated_audio_player(AudioChannel::SoundEffect);
+        let ticket = match player.sound_channels[&6].pending_start.as_ref().unwrap().operation {
+            sound_async::Operation::Start(ticket) => ticket, _ => unreachable!(),
+        };
+        completion.send(Ok(())).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let playback = loop {
+            if let Some(playback) = player.audio_host.poll_play(ticket).unwrap() { break playback; }
+            assert!(std::time::Instant::now() < deadline); std::thread::yield_now();
+        };
+        let cs2_runtime::AudioControl::Pending(resume) = player.audio_host.begin_pause(playback.handle, false).unwrap()
+            else { panic!("pending resume"); };
+        // The fake endpoint stays alive until Stop; this simulates it retiring
+        // after accepting Resume but before the game consumes its reply.
+        let cs2_runtime::AudioControl::Pending(retired) = player.audio_host.begin_stop(playback.handle).unwrap()
+            else { panic!("pending retirement"); };
+        {
+            let state = player.sound_channels.get_mut(&6).unwrap();
+            state.handle = Some(playback.handle);
+            state.paused = true;
+            state.pending_start.as_mut().unwrap().operation = sound_async::Operation::Resume(resume, 0);
+        }
+        for _ in 0..100 {
+            assert!(player.advance_host_frame_with_retries(1_000).unwrap());
+            if player.sound_channels[&6].pending_start.is_none() { break; }
+            std::thread::yield_now();
+        }
+        assert!(player.sound_channels[&6].pending_start.is_none());
+        assert!(player.sound_channels[&6].handle.is_none());
+        assert!(!player.sound_channels[&6].paused);
+        assert!(player.vm.as_ref().unwrap().instruction_pointer > 12);
+        player.audio_host.cancel_control(retired).unwrap();
+    }
+
+    #[test]
+    fn async_audio_timeout_keeps_sound_effect_nonfatal() {
+        let (_temp, mut player, completion) = gated_audio_player(AudioChannel::SoundEffect);
+        assert!(player.advance_host_frame_with_retries(1_000).unwrap());
+        completion.send(Err(RuntimeError::AudioStartTimeout("mock 500ms device startup".into()))).unwrap();
+        for _ in 0..100 {
+            player.advance_host_frame_with_retries(1_000).unwrap();
+            if player.sound_channels[&6].pending_start.is_none() { break; }
+            std::thread::yield_now();
+        }
+        assert!(player.sound_channels[&6].pending_start.is_none());
+        assert!(player.sound_channels[&6].handle.is_none());
+        assert!(player.vm.as_ref().unwrap().instruction_pointer > 12);
+    }
+
+    #[test]
+    fn async_audio_timeout_preserves_voice_failure() {
+        let (_temp, mut player, completion) = gated_audio_player(AudioChannel::Voice);
+        assert!(player.advance_host_frame_with_retries(1_000).unwrap());
+        completion.send(Err(RuntimeError::AudioStartTimeout("mock voice failure".into()))).unwrap();
+        let mut failure = None;
+        for _ in 0..100 {
+            if let Err(error) = player.advance_host_frame_with_retries(1_000) { failure = Some(error); break; }
+            std::thread::yield_now();
+        }
+        assert!(failure.unwrap().to_string().contains("KCS"));
+    }
+
+    #[test]
+    fn async_audio_cancellation_does_not_reissue_start() {
+        let (_temp, mut player, completion) = gated_audio_player(AudioChannel::SoundEffect);
+        assert!(player.advance_host_frame_with_retries(1_000).unwrap());
+        let owner = player.current_task_id;
+        player.with_host(|host| Ok(host.cancel_audio_channel_start(6)?)).unwrap();
+        assert!(player.data_services.sound_async.cancelled.contains(&owner));
+        assert!(player.advance_host_frame_with_retries(1_000).unwrap());
+        assert!(player.sound_channels[&6].pending_start.is_none());
+        assert!(player.sound_channels[&6].handle.is_none());
+        assert!(player.vm.as_ref().unwrap().instruction_pointer > 12);
+        let _ = completion.send(Ok(()));
+    }
+
+    #[test]
+    fn kanmi_native925_requires_verified_legacy_signature_and_arity() {
         let scratch = TempDir::new();
         let mut player =
             HeadlessPlayer::open_with_save_root(&scratch.0, scratch.0.join("profile")).unwrap();
@@ -12713,17 +13442,13 @@ mod tests {
             assert!(matches!(host.call(909, &[], &mut vm),
                 Err(cs2_script::ScriptError::UnimplementedNativeCall { index: 909 })));
 
-            host.data_services.native_profile = Some(known_profiles().iter()
-                .find(|profile| profile.constant(925) == Some(ConstantNativeReturn::Value(1)))
-                .expect("known E-mote profile with native 925 enabled"));
-            assert!(matches!(host.call(925, &[], &mut vm), Ok(NativeReturn::Value(1))));
             Ok(())
         }).unwrap();
     }
 
-    struct TempDir(PathBuf);
+    pub(super) struct TempDir(pub(super) PathBuf);
     impl TempDir {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let suffix = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
@@ -12804,6 +13529,117 @@ mod tests {
     }
 
     #[test]
+    fn cst_language_modes_choose_valid_scenes_with_preload() -> Result<()> {
+        use cs2_runtime::resource_router::GameLanguage;
+
+        let root = TempDir::new();
+        let path = &root.0;
+        fs::create_dir(path.join("scene"))?;
+        fs::write(path.join("startup.xml"), concat!(
+            "<?xml version='1.0' encoding='UTF-8'?>",
+            "<document><INT><int00><name>scene</name><int>scene.int</int>",
+            "<dir>scene</dir><ext>cst</ext></int00></INT></document>"
+        ))?;
+
+        let write_archive = |name: &str, entry: &[u8], data: &[u8]| -> Result<()> {
+            let mut archive = vec![0; 80];
+            archive[..8].copy_from_slice(b"KIF\0\x01\0\0\0");
+            archive[8..8 + entry.len()].copy_from_slice(entry);
+            archive[72..76].copy_from_slice(&80u32.to_le_bytes());
+            archive[76..80].copy_from_slice(&u32::try_from(data.len())?.to_le_bytes());
+            archive.extend_from_slice(data);
+            fs::write(path.join(name), archive)?;
+            Ok(())
+        };
+        let original = packed_cst(&[vec![(0x20, b"\x82\xa0")]]);
+        let update = packed_cst(&[vec![(0x20, b"\x82\xa2")]]);
+        let translated = packed_cst(&[vec![(0x20, b"\xd6\xd0\xb9\xfa")]]);
+        let original_text = packed_cst(&[vec![(0x20, b"\x82\xa0\x82\xa2")]]);
+        let bad_text = packed_cst(&[vec![(0x20, b"\x81")]]);
+        let bad_command = packed_cst(&[vec![(0x20, b"valid text"), (0x30, b"\x81")]]);
+        let bad_container = b"CatScene\0\0";
+        write_archive("scene.int", b"opening.cst", &original)?;
+        write_archive("update01.int", b"official.cst", &update)?;
+        fs::write(path.join("scene/opening.cst"), &translated)?;
+        fs::write(path.join("scene/official.cst"), &translated)?;
+        fs::write(path.join("scene/extra.cst"), &original_text)?;
+
+        for language in [GameLanguage::Automatic, GameLanguage::Japanese, GameLanguage::Localized] {
+            let mut player = HeadlessPlayer::open_with_game_language(path, path.join("profile"), language)?;
+            player.with_host(|host| {
+                let mut vm = Vm::new();
+                vm.bind_external(vec![0; 4096])?;
+                let scene_name = 0x8000_0100u32;
+                let category = 0x8000_0200u32;
+                vm.write(scene_name, b"opening.cst\0")?;
+                vm.write(category, b"scene\0")?;
+                let preload_args = [scene_name, category, 1].map(u32::to_le_bytes).concat();
+                host.call(435, &preload_args, &mut vm)?;
+                host.call(436, &[], &mut vm)?;
+                let cached = host.data_services.ordinary.cached_resource_with_source("scene.int/opening.cst")
+                    .context("expected preloaded scene")?;
+                assert_eq!(cached.bytes, translated);
+
+                let expected = if language == GameLanguage::Japanese { &original } else { &translated };
+                for name in [b"opening".as_slice(), b"scene.int/opening.cst"] {
+                    let (_, scene) = host.cst_resource_with_source(b"scene", name)?.context("scene is missing")?;
+                    assert_eq!(&scene.bytes, expected);
+                    assert_eq!(host.cst_scene_encoding_override(&scene), (language != GameLanguage::Japanese)
+                        .then_some(ScriptTextEncoding::Gbk));
+                }
+                for (name, expected) in [
+                    (b"official.cst".as_slice(), &update),
+                    (b"extra.cst", &original_text),
+                    (b"scene\\extra.cst", &original_text),
+                ] {
+                    let (_, scene) = host.cst_resource_with_source(b"scene", name)?.context("scene is missing")?;
+                    assert_eq!(&scene.bytes, expected);
+                    assert_eq!(host.cst_scene_encoding_override(&scene), None);
+                }
+                Ok(())
+            })?;
+        }
+
+        for (invalid_loose, invalid_archive) in [
+            (bad_container.as_slice(), bad_container.as_slice()),
+            (bad_text.as_slice(), bad_command.as_slice()),
+        ] {
+            fs::write(path.join("scene/opening.cst"), invalid_loose)?;
+            fs::write(path.join("scene/opening.cstl"), b"broken table")?;
+            write_archive("translation.int", b"official.cst", invalid_archive)?;
+            fs::write(path.join("cs2-localization.json"),
+                br#"{"patches":[{"archive":"translation.int","scene_encoding":"gbk"}]}"#)?;
+            let mut player = HeadlessPlayer::open_with_save_root(path, path.join("profile"))?;
+            player.with_host(|host| {
+                let mut vm = Vm::new();
+                vm.bind_external(vec![0; 4096])?;
+                let scene_name = 0x8000_0100u32;
+                let category = 0x8000_0200u32;
+                vm.write(scene_name, b"opening.cst\0")?;
+                vm.write(category, b"scene\0")?;
+                let preload_args = [scene_name, category, 1].map(u32::to_le_bytes).concat();
+                host.call(435, &preload_args, &mut vm)?;
+                host.call(436, &[], &mut vm)?;
+                let cached = host.data_services.ordinary.cached_resource_with_source("scene.int/opening.cst")
+                    .context("expected preloaded scene")?;
+                assert_eq!(&cached.bytes, invalid_loose);
+                for (name, expected) in [(b"opening.cst".as_slice(), &original), (b"official.cst", &update)] {
+                    let (_, scene) = host.cst_resource(b"scene", name)?.context("fallback is missing")?;
+                    assert_eq!(&scene, expected);
+                }
+                let NativeReturn::Value(handle) = host.call(323, &[], &mut vm)? else {
+                    anyhow::bail!("native 323 did not return a CST handle");
+                };
+                let args = [handle, scene_name].map(u32::to_le_bytes).concat();
+                assert_eq!(host.call(325, &args, &mut vm)?, NativeReturn::Value(1));
+                assert!(host.cst_contexts[&handle].localization.is_none());
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn cst_table_current_and_legacy_formats_round_trip() {
         let mut name = [0; 32];
         name[..4].copy_from_slice(b"slot");
@@ -12843,6 +13679,36 @@ mod tests {
         let loaded = CssFile::parse(&read_save_css(&save_root, "save0001.dat").unwrap()).unwrap();
         assert_eq!(loaded.record(0x55), Some(b"saved payload".as_slice()));
         assert!(save_path(&save_root, "../outside.dat").is_err());
+    }
+
+    #[test]
+    fn css_native_read_recovers_after_a_truncated_slot() -> Result<()> {
+        let temp = TempDir::new();
+        let save_root = temp.0.join("save");
+        fs::create_dir(&save_root)?;
+        let mut player = HeadlessPlayer::open_with_save_root(&temp.0, &save_root)?;
+        let program = cs2_script::KcsProgram::from_code(&[0x3b], Vec::new(), 0)?;
+        let mut vm = Vm::from_program(program)?;
+        let filename = vm.allocate_region(b"save0001.dat\0")?.to_le_bytes();
+        let path = save_root.join("save0001.dat");
+        fs::write(&path, b"CSS\0")?;
+        let read = |player: &mut HeadlessPlayer, vm: &mut Vm| {
+            player.with_host(|host| Ok(host.call(247, &filename, vm)?))
+        };
+
+        assert_eq!(read(&mut player, &mut vm)?, NativeReturn::Value(0));
+        assert!(player.events().iter().any(|event| event.kind == "save-file-error"
+            && event.detail.starts_with("native247 \"save0001.dat\":")));
+        assert_eq!(fs::read(&path)?, b"CSS\0");
+
+        let mut file = CssFile::new(7);
+        file.append(9, b"saved payload")?;
+        write_save_css(&save_root, "save0001.dat", &file.to_css()?)?;
+        let NativeReturn::Value(handle) = read(&mut player, &mut vm)? else {
+            anyhow::bail!("native 247 did not return a CSS handle");
+        };
+        assert_eq!(player.css_handles[&handle].record(9), Some(b"saved payload".as_slice()));
+        Ok(())
     }
 
     #[test]
@@ -12969,7 +13835,7 @@ mod tests {
             movie_resources: &mut BTreeMap::new(),
             sound_channels: &mut sound_channels,
             sound_groups: &[],
-            sound_config: &DesktopSoundConfig::default(),
+            sound_config: &mut DesktopSoundConfig::default(),
             script_random: &mut script_random,
             menu_item_requests: &mut Vec::new(),
             debug_mode: 0,
@@ -13148,7 +14014,7 @@ mod tests {
 
         let mut player = HeadlessPlayer::open(&temp.0).unwrap();
         player.load_entry("main.cst").unwrap();
-        player.run_frames(2, 100).unwrap();
+        player.run_frames(2, 10_000).unwrap();
         assert!(player.events().iter().any(|event| {
             event.kind == "cst-scene-transfer" && event.detail.contains("second.cst")
         }));
@@ -13189,7 +14055,7 @@ mod tests {
 
         let mut player = HeadlessPlayer::open(&temp.0).unwrap();
         player.load_entry("main.cst").unwrap();
-        player.run_frames(1, 100).unwrap();
+        player.run_frames(1, 10_000).unwrap();
         assert!(
             player.events().iter().any(|event| {
                 event.kind == "cst-scene-transfer" && event.detail.contains("call")
@@ -13274,7 +14140,7 @@ mod tests {
         let mut player = HeadlessPlayer::open(&temp.0).unwrap();
         player.set_script_encoding(ScriptTextEncoding::Utf8);
         player.load_entry("main.cst").unwrap();
-        player.run_frames(1, 100).unwrap();
+        player.run_frames(1, 10_000).unwrap();
         assert!(player
             .events()
             .iter()
@@ -13306,7 +14172,7 @@ mod tests {
 
         let mut player = HeadlessPlayer::open(&temp.0).unwrap();
         player.load_entry("main.cst").unwrap();
-        player.run_frames(1, 100).unwrap();
+        player.run_frames(1, 10_000).unwrap();
         assert!(
             player
                 .events()
@@ -13314,7 +14180,7 @@ mod tests {
                 .any(|event| event.kind == "cst-choices" && event.detail.contains("Right"))
         );
         player.queue_message([2, 1, 0, 0]);
-        player.run_frames(1, 100).unwrap();
+        player.run_frames(1, 10_000).unwrap();
         assert!(player.events().iter().any(|event| {
             event.kind == "cst-choice-transfer" && event.detail.contains("right.cst")
         }));
@@ -13364,7 +14230,7 @@ mod tests {
         let mut player = HeadlessPlayer::open(&temp.0).unwrap();
         player.set_script_encoding(ScriptTextEncoding::Utf8);
         player.load_entry("main.cst").unwrap();
-        player.run_frames(1, 100).unwrap();
+        player.run_frames(1, 10_000).unwrap();
         assert!(player.events().iter().any(|event| {
             event.kind == "cst-choices" && event.detail.contains("本地化选项")
         }));
@@ -13469,7 +14335,7 @@ mod tests {
             movie_resources: &mut BTreeMap::new(),
             sound_channels: &mut sound_channels,
             sound_groups: &[],
-            sound_config: &DesktopSoundConfig::default(),
+            sound_config: &mut DesktopSoundConfig::default(),
             script_random: &mut script_random,
             menu_item_requests: &mut menu_item_requests,
             debug_mode: 0x1234_5678,
@@ -13590,159 +14456,76 @@ mod tests {
     }
 
     #[test]
-    fn particle_natives_cover_create_control_query_release_and_unknown_plugin() {
+    fn particle_natives_cover_create_control_query_release_and_unknown_plugin() -> Result<()> {
         let temp = TempDir::new();
-        let resources = ResourceIndex::scan(&temp.0).unwrap();
-        let mut events = Vec::new();
-        let mut xml_handles = BTreeMap::new();
-        let mut next_xml_handle = 1;
-        let mut shared_values = Vec::new();
-        let mut current_parameter = 0;
-        let mut string_values = BTreeMap::new();
-        let mut next_task_id = 1;
-        let mut task_parents = BTreeMap::new();
-        let mut scene_nodes = BTreeMap::new();
-        let mut image_handles = BTreeMap::new();
-        let script_replacements = BTreeMap::new();
-        let mut particles = BTreeMap::new();
-        let mut css_handles = BTreeMap::new();
-        let mut integer_maps = BTreeMap::new();
-        let mut cst_contexts = BTreeMap::new();
-        let mut motion_controllers = BTreeMap::new();
-        let mut motion_snapshots = BTreeMap::new();
-        let mut message_wait_address = None;
-        let mut audio_host =
-            OggAudioHost::new(|_| Err(RuntimeError::Host("unexpected audio resolution".into())));
-        let mut sound_channels = BTreeMap::new();
-        let mut script_random = ScriptRandom::default();
-        let mut system_config_blocks = [vec![0; 5628], vec![0; 72], vec![0; 32], vec![0; 12]];
-        let mut menu_item_requests = Vec::new();
-        let mut host = LoggingHost {
-            events: &mut events,
-            frame: 3,
-            resources: &resources,
-            xml_handles: &mut xml_handles,
-            next_xml_handle: &mut next_xml_handle,
-            configured_shared_slots: 0,
-            text_encoding: ScriptTextEncoding::Cp932,
-            shared_values: &mut shared_values,
-            current_parameter: &mut current_parameter,
-            current_task_id: 7,
-            pointer_position: [0, 0],
-            task_time: 0,
-            task_origin: 0,
-            auto_select: 0,
-            scene_animation_enabled: 1,
-            fullscreen: 0,
-            fullscreen_mw_pos: 0,
-            string_values: &mut string_values,
-            next_task_id: &mut next_task_id,
-            task_parents: &mut task_parents,
-            scene_nodes: &mut scene_nodes,
-            image_handles: &mut image_handles,
-            image_resources: &mut BTreeMap::new(),
-            backlogs: &mut BTreeMap::new(),
-            canvas: None,
-            back_buffer: None,
-            particles: &mut particles,
-            record_stacks: &mut BTreeMap::new(),
-            input_task: &mut DesktopInputTask::default(),
-            task_vms: &mut BTreeMap::new(),
-            script_replacements: &script_replacements,
-            system_config_blocks: &mut system_config_blocks,
-            css_handles: &mut css_handles,
-            integer_maps: &mut integer_maps,
-            data_services: &mut data_services::DataServices::default(),
-            cst_contexts: &mut cst_contexts,
-            motion_controllers: &mut motion_controllers,
-            motion_snapshots: &mut motion_snapshots,
-            save_root: &temp.0.join("save"),
-            message_wait_address: &mut message_wait_address,
-            audio_host: &mut audio_host,
-            movie_host: None,
-            movie_playbacks: &mut BTreeMap::new(),
-            movie_resources: &mut BTreeMap::new(),
-            sound_channels: &mut sound_channels,
-            sound_groups: &[],
-            sound_config: &DesktopSoundConfig::default(),
-            script_random: &mut script_random,
-            menu_item_requests: &mut menu_item_requests,
-            debug_mode: 0,
-            sound_config_enabled: 0,
-        };
-        let program = cs2_script::KcsProgram::from_code(&[0x3b], vec![0; 1024], 512).unwrap();
-        let mut vm = Vm::from_program(program).unwrap();
-        vm.write(64, b"particle.kcs\0").unwrap();
-        vm.write(96, b"particle.hg3\0").unwrap();
-        vm.write(512, &[0x5a; 128]).unwrap();
-
-        let mut load = Vec::new();
-        for word in [42_u32, 64, 96, 3, 0x4120_0000, 512] {
-            load.extend_from_slice(&word.to_le_bytes());
+        let mut program = b"KCS\0".to_vec();
+        for word in [2_u32, 1, 52, 1, 53, 0, 0, 0, 64, 53, 0, 1] {
+            program.extend_from_slice(&word.to_le_bytes());
         }
-        assert_eq!(
-            host.call(271, &load, &mut vm).unwrap(),
-            NativeReturn::Value(1)
-        );
-        assert_eq!(host.particles[&42].program_name, "particle.kcs");
-        assert_eq!(host.particles[&42].image_name, "particle.hg3");
-        assert_eq!(host.particles[&42].depth_bits, 0x4120_0000);
-        assert_eq!(host.particles[&42].parameters, [0x5a; 128]);
+        // Zlib stream containing one KCS return instruction (0x3b).
+        program.extend_from_slice(&[0x78, 0x9c, 0xb3, 0x06, 0, 0, 0x3c, 0, 0x3c]);
+        fs::write(temp.0.join("startup.xml"), br#"<?xml version="1.0" encoding="UTF-8"?><document><INT><int00><name>ptcl</name><int>ptcl.int</int><ext>kcs</ext><dir>ptcl</dir></int00></INT></document>"#)?;
+        fs::create_dir(temp.0.join("ptcl"))?;
+        fs::write(temp.0.join("ptcl/particle.kcs"), program)?;
+        fs::create_dir(temp.0.join("plugins"))?;
+        fs::write(temp.0.join("plugins/unknown.ppi"), b"invalid particle plugin")?;
+        let mut player = HeadlessPlayer::open_with_save_root(&temp.0, temp.0.join("save"))?;
 
-        assert_eq!(
-            host.call(274, &42_u32.to_le_bytes(), &mut vm).unwrap(),
-            NativeReturn::Value(0)
-        );
-        assert_eq!(
-            host.call(272, &42_u32.to_le_bytes(), &mut vm).unwrap(),
-            NativeReturn::Continue
-        );
-        assert_eq!(
-            host.call(274, &42_u32.to_le_bytes(), &mut vm).unwrap(),
-            NativeReturn::Value(1)
-        );
-        assert_eq!(
-            host.call(273, &42_u32.to_le_bytes(), &mut vm).unwrap(),
-            NativeReturn::Continue
-        );
-        assert_eq!(
-            host.call(274, &42_u32.to_le_bytes(), &mut vm).unwrap(),
-            NativeReturn::Value(0)
-        );
+        player.with_host(|host| {
+            let target = host.create_task_object(16, 0, b"particle", b"")?;
+            let caller = KcsProgram::from_code(&[0x3b], vec![0; 1024], 512)?;
+            let mut vm = Vm::from_program(caller)?;
+            vm.write(64, b"particle.kcs\0")?;
+            vm.write(512, &[0x5a; 128])?;
+            let load = [target, 64, 96, 3, 0x4120_0000, 512].map(u32::to_le_bytes).concat();
+            assert!(host.call(271, &load, &mut vm).unwrap_err().to_string()
+                .contains("particle message numbering requires an identified PE profile"));
+            host.data_services.particle_message_pe_sha256 = Some(crate::css_model::SHA);
 
-        let mut set_parameters = 42_u32.to_le_bytes().to_vec();
-        set_parameters.extend_from_slice(&512_u32.to_le_bytes());
-        vm.write(512, &[0xa5; 128]).unwrap();
-        host.call(275, &set_parameters, &mut vm).unwrap();
-        assert_eq!(host.particles[&42].parameters, [0xa5; 128]);
+            assert_eq!(host.call(271, &load, &mut vm)?, NativeReturn::Value(1));
+            let particle = &host.particles[&target];
+            assert_eq!(particle.program_name, "ptcl.int/particle.kcs");
+            assert!(particle.image_name.is_empty());
+            assert_eq!(particle.depth_bits, 0x4120_0000);
+            assert_eq!(particle.parameters, [0x5a; 128]);
 
-        let mut opacity = 42_u32.to_le_bytes().to_vec();
-        opacity.extend_from_slice(&127_u32.to_le_bytes());
-        host.call(426, &opacity, &mut vm).unwrap();
-        assert_eq!(host.particles[&42].opacity, 127);
-        let mut source = 42_u32.to_le_bytes().to_vec();
-        source.extend_from_slice(&99_u32.to_le_bytes());
-        host.call(427, &source, &mut vm).unwrap();
-        assert_eq!(host.particles[&42].transform_source, 99);
-        host.apply_particle_command(42, 591, Some(4));
-        assert_eq!(host.particles[&42].coordinate_group, 4);
-        host.apply_particle_command(42, 592, None);
-        assert_eq!(host.particles[&42].coordinate_group, 0);
-        host.apply_particle_command(42, 323, None);
-        assert!(!host.particles.contains_key(&42));
+            let receiver = target.to_le_bytes();
+            assert_eq!(host.call(274, &receiver, &mut vm)?, NativeReturn::Value(0));
+            assert_eq!(host.call(272, &receiver, &mut vm)?, NativeReturn::Continue);
+            assert_eq!(host.call(274, &receiver, &mut vm)?, NativeReturn::Value(1));
+            assert_eq!(host.call(273, &receiver, &mut vm)?, NativeReturn::Continue);
+            assert_eq!(host.call(274, &receiver, &mut vm)?, NativeReturn::Value(0));
 
-        vm.write(64, b"unknown.ppi\0").unwrap();
-        let error = host.call(693, &load, &mut vm).unwrap_err();
-        assert!(matches!(
-            error,
-            cs2_script::ScriptError::InvalidStructuredText {
-                message: "particle plugin type or version is unknown",
-                ..
-            }
-        ));
-        assert!(host.events.iter().any(|event| {
-            event.kind == "particle-error" && event.detail.contains("unknown.ppi")
-        }));
+            vm.write(512, &[0xa5; 128])?;
+            let parameters = [target, 512].map(u32::to_le_bytes).concat();
+            host.call(275, &parameters, &mut vm)?;
+            assert_eq!(host.particles[&target].parameters, [0xa5; 128]);
+            let opacity = [target, 127].map(u32::to_le_bytes).concat();
+            host.call(426, &opacity, &mut vm)?;
+            assert_eq!(host.particles[&target].opacity, 127);
+            let source = [target, 99].map(u32::to_le_bytes).concat();
+            host.call(427, &source, &mut vm)?;
+            assert_eq!(host.particles[&target].transform_source, 99);
+
+            host.data_services.particle_message_pe_sha256 =
+                Some("1f3288d5fd5408bee4d395faab708aca78c9eeaa6c172dc06dcce09c844ba9d5");
+            let camera = host.create_task_object(65, 0, b"camera", b"")?;
+            let coordinates = [target, camera].map(u32::to_le_bytes).concat();
+            assert_eq!(host.call(1068, &coordinates, &mut vm)?, NativeReturn::Continue);
+            assert_eq!(host.particles[&target].coordinate_group, camera);
+            assert_eq!(host.call(1069, &receiver, &mut vm)?, NativeReturn::Continue);
+            assert_eq!(host.particles[&target].coordinate_group, 0);
+            host.apply_particle_command(target, 323, None)?;
+            let released = &host.particles[&target];
+            assert!(released.runner.is_none() && !released.enabled);
+            assert_eq!(released.opacity, 127);
+
+            vm.write(64, b"plugins/unknown.ppi\0")?;
+            let error = host.call(693, &load, &mut vm).unwrap_err();
+            assert!(error.to_string().contains("invalid particle plugin PE or SDK export family"));
+            assert!(host.particles.get(&target).is_none_or(|particle| particle.plugin.is_none()));
+            Ok(())
+        })
     }
 
     #[test]
@@ -13750,7 +14533,7 @@ mod tests {
         let temp = TempDir::new();
         fs::write(temp.0.join("readme.txt"), b"fixture").unwrap();
         let mut player = HeadlessPlayer::open(&temp.0).unwrap();
-        player.run_frames(3, 8).unwrap();
+        player.run_frames(3, 10_000).unwrap();
         assert_eq!(player.state().clock.frame, 3);
         assert_eq!(player.report().current_task_id, 0);
         assert!(
@@ -13797,6 +14580,41 @@ mod tests {
     }
 
     #[test]
+    fn disabled_fes_button_does_not_receive_fallback_unfocus() {
+        for enabled in [false, true] {
+            let temp = TempDir::new();
+            let mut player = HeadlessPlayer::open_with_save_root(&temp.0, temp.0.join("save")).unwrap();
+            let owner = player.current_task_id;
+            let document = FesDocument {
+                sections: [
+                    (b"DEFINE".as_slice(), b"BUTTON button".as_slice()),
+                    (b"START", b"wait 20"),
+                    (b"button.UNFOCUS", b"exit 42"),
+                ].into_iter().enumerate().map(|(offset, (header, line))| cs2_script::FesSection {
+                    header: header.to_vec(),
+                    lines: vec![cs2_script::FesLine { offset, bytes: line.to_vec() }],
+                }).collect(),
+            };
+            player.with_host(|host| {
+                Ok(host.begin_direct_fes_entry(owner, document, Default::default())?)
+            }).unwrap();
+            player.run_frames(1, 10_000).unwrap();
+            let button = player.with_host(|host| {
+                Ok(fes_task_platform::navigation_binding(host, owner, b"button", 0).unwrap().0.value as u32)
+            }).unwrap();
+            let region = player.input_task.regions.iter_mut().find(|region| region.id() == button).unwrap();
+            region.words[3..7].copy_from_slice(&[10, 10, 20, 20]);
+            region.words[8] = u32::from(enabled);
+            player.input_task.selected_region = Some(button);
+
+            player.dispatch_pending_task_input().unwrap();
+            assert_ne!(player.input_task.selected_region, Some(button));
+            player.run_frames(2, 10_000).unwrap();
+            assert_eq!(player.data_services.tasks.fes.direct_exit_code(owner), enabled.then_some(42));
+        }
+    }
+
+    #[test]
     fn held_mouse_down_only_queues_one_click_and_fast_separate_taps_survive() {
         let temp = TempDir::new();
         let mut player = HeadlessPlayer::open_with_save_root(&temp.0, temp.0.join("save")).unwrap();
@@ -13838,7 +14656,7 @@ mod tests {
                 section(b"START", &[
                     b"if (_CLICK_L_==button[1])",
                     b"button[1] delete",
-                    b"if (button[1]==0 && button[0]!=0)",
+                    b"if (button[1]==_CLICK_L_ && button[0]!=0)",
                     b"exit 42",
                     b"else",
                     b"exit 99",
@@ -13854,7 +14672,7 @@ mod tests {
         assert_eq!(player.data_services.tasks.fes.direct_exit_code(owner), None);
 
         let auxiliary = player.data_services.tasks.fes.platform.auxiliary_button(owner).unwrap();
-        player.with_host(|host| {
+        let region = player.with_host(|host| {
             let (target, _, _) = fes_task_platform::navigation_binding(host, owner, b"button", 1)
                 .expect("Start bank has a live region");
             let region = target.value as u32;
@@ -13872,11 +14690,17 @@ mod tests {
             let driver = host.data_services.tasks.fes.runtime(owner).unwrap().driver.as_ref().unwrap();
             assert_eq!(driver.interpreter.named["_CLICK_L_"][&0], region as i32);
             assert_eq!(driver.interpreter.named["button"][&1], region as i32);
-            Ok(())
+            Ok(region)
         }).unwrap();
 
         player.run_frames(1, 10_000).unwrap();
         assert_eq!(player.data_services.tasks.fes.direct_exit_code(owner), Some(42));
+        assert!(player.input_task.regions.iter().all(|entry| entry.id() != region));
+        player.with_host(|host| {
+            assert!(fes_task_platform::navigation_binding(host, owner, b"button", 1).is_none());
+            assert!(fes_task_platform::navigation_binding(host, owner, b"button", 0).is_some());
+            Ok(())
+        }).unwrap();
     }
 
     #[test]
@@ -13894,7 +14718,8 @@ mod tests {
             return;
         }
 
-        let mut player = HeadlessPlayer::open(&v401).unwrap();
+        let startup_profile = TempDir::new();
+        let mut player = HeadlessPlayer::open_with_save_root(&v401, &startup_profile.0).unwrap();
         let entry = player.default_entry().unwrap().to_owned();
         player.load_entry(entry).unwrap();
         player.run_frames(12, 10_000).unwrap();
@@ -13925,100 +14750,60 @@ mod tests {
         );
         assert!(player.message_wait_address.is_some());
 
-        let mut title = HeadlessPlayer::open(&v401).unwrap();
-        title.load_entry("system/fes/title.fes").unwrap();
-        title.run_frames(7, 10_000).unwrap();
-        let title_hash_before_image = title.report().frame_hash;
-        title.run_frames(3, 10_000).unwrap();
-        let title_hash_after_image = title.report().frame_hash;
-        assert_ne!(
-            title_hash_before_image, title_hash_after_image,
-            "FES image command should change the final RGBA frame"
-        );
-        title.run_frames(4, 10_000).unwrap();
-        let title_fes = title.fes.as_ref().expect("title FES should be active");
-        assert!(
-            title_fes
-                .media
-                .get("img_bg")
-                .and_then(|layer| layer.image.as_ref())
-                .is_some(),
-            "title FES should decode sys_title.hg3 for img_bg"
-        );
-        assert!(
-            title.events().iter().any(|event| {
-                event.kind == "fes-media" && event.detail.contains("object=img_bg")
-            })
-        );
-        assert!(title.fes.as_ref().unwrap().exit_code.is_none());
-        for _ in 0..60 {
-            if title.fes.as_ref().is_some_and(|fes| {
-                fes.media
-                    .get("btn1[0]")
-                    .is_some_and(|button| button.enabled)
-            }) {
-                break;
+        let title_profile = TempDir::new();
+        let mut title = HeadlessPlayer::open_with_save_root(&v401, &title_profile.0).unwrap();
+        title.enable_host_window_requests();
+        title.initialize_general_window_host(1).unwrap();
+        title.set_host_input_update_rate(60);
+        title.load_startup().unwrap();
+        title.apply_host_input(InputEvent::FocusChanged(true)).unwrap();
+        let advance_title = |title: &mut HeadlessPlayer, frames| {
+            for _ in 0..frames {
+                assert!((0..4096).any(|_| title.advance_host_frame(20_000).unwrap()),
+                    "title frame stalled: {}", title.host_tick_state());
             }
-            title.run_frames(1, 10_000).unwrap();
-        }
-        assert!(
-            title.fes.as_ref().unwrap().exit_code.is_none(),
-            "title wait section should remain active across frame boundaries"
-        );
-        let button_point = {
-            let fes = title.fes.as_ref().unwrap();
-            let button = fes.media.get("btn1[0]").unwrap();
-            let image = button.image.as_ref().expect("visible title button image");
-            let position = button.draw_position(&fes.planes);
-            Point::new(
-                position.x + image.width() as i32 / 2,
-                position.y + image.height() as i32 / 2,
-            )
         };
-        assert!(
-            title
-                .fes
-                .as_ref()
-                .unwrap()
-                .media
-                .get("btn1[0]")
-                .unwrap()
-                .enabled
-        );
-        assert_eq!(
-            title.fes.as_ref().unwrap().hit_test_button(button_point),
-            Some("btn1[0]".to_string())
-        );
-        title.state.apply_input(InputEvent::MouseMove {
-            x: button_point.x,
-            y: button_point.y,
-        });
-        title.queue_fes_event(2);
-        title.run_frames(1, 10_000).unwrap();
-        let title_section = title
-            .fes
-            .as_ref()
-            .and_then(|fes| fes.document.sections.get(fes.section))
-            .map(|section| String::from_utf8_lossy(&section.header).into_owned());
-        assert_eq!(title_section.as_deref(), Some("GO_STORY"));
-        assert!(
-            title.events().iter().any(|event| {
-                event.kind == "fes-event-command" && event.detail.contains("setid")
-            })
-        );
-        assert_eq!(
-            title
-                .events()
-                .iter()
-                .filter(|event| {
-                    event.kind == "fes-event-command" && event.detail == "@ setid 2"
-                })
-                .count(),
-            1,
-            "one queued click should dispatch one FES PUSH_L handler"
-        );
+        advance_title(&mut title, 12);
+        let title_hash_before_image = title.report().frame_hash;
+        advance_title(&mut title, 183);
+        assert_ne!(title_hash_before_image, title.report().frame_hash);
 
-        let mut newton = HeadlessPlayer::open(&newton).unwrap();
+        let title_owner = {
+            let (owner, _, runtime, _) = title.data_services.tasks.fes.story_runtimes()
+                .find(|(_, name, _, _)| *name == b"title").expect("title FES should be active");
+            assert!(runtime.media["img_bg"].image.is_some());
+            assert!(runtime.media["btn1[0]"].image.is_some());
+            owner
+        };
+        assert!(title.events().iter().any(|event| {
+            event.kind == "fes-media" && event.detail.contains("object=\"img_bg\"")
+        }));
+        let button_point = [399, 328];
+        advance_title(&mut title, 3);
+        title.apply_host_input(InputEvent::MouseMove { x: button_point[0], y: button_point[1] }).unwrap();
+        advance_title(&mut title, 7);
+        let region = title.masked_input_region_at(button_point).unwrap()
+            .expect("start button should be active under the pointer");
+        assert_eq!(region[1], 220);
+        assert_ne!(region[8], 0);
+        title.apply_host_input(InputEvent::KeyDown(InputKey::MouseButton(0))).unwrap();
+        let mut start_consumed = false;
+        for _ in 0..3 {
+            advance_title(&mut title, 1);
+            start_consumed |= title.host_input_route_receipts().iter().any(|receipt| {
+                receipt.region == region[0] && receipt.receiver == title_owner
+                    && receipt.pressed == 1 && receipt.response == 0
+            });
+        }
+        assert!(start_consumed, "title task should consume the start click");
+        title.apply_host_input(InputEvent::KeyUp(InputKey::MouseButton(0))).unwrap();
+        advance_title(&mut title, 11);
+        let runtime = title.data_services.tasks.fes.runtime(title_owner).unwrap();
+        assert_eq!(runtime.driver.as_ref().unwrap().interpreter.current_block(), b"GO_STORY");
+        assert_eq!(title.string_values.get(&200).map(Vec::as_slice), Some(b"start".as_slice()));
+
+        let newton_profile = TempDir::new();
+        let mut newton = HeadlessPlayer::open_with_save_root(&newton, &newton_profile.0).unwrap();
         assert!(newton.sound_groups.len() >= 4);
         assert_eq!(newton.sound_config_enabled, 1);
         let entry = newton.default_entry().unwrap().to_owned();
@@ -14033,97 +14818,40 @@ mod tests {
         let mut group_vm =
             Vm::from_program(KcsProgram::from_code(&[0x3b], vec![0; 256], 0).unwrap()).unwrap();
         group_vm.write(64, b"B_lav_004_004.ogg\0").unwrap();
-        let mut group_arguments = Vec::new();
-        for word in [0_u32, 0, 64, 0, 1, 60] {
-            group_arguments.extend_from_slice(&word.to_le_bytes());
-        }
-        {
-            let mut group_host = LoggingHost {
-                events: &mut newton.events,
-                frame: 0,
-                resources: &newton.scan.resources,
-                xml_handles: &mut newton.xml_handles,
-                next_xml_handle: &mut newton.next_xml_handle,
-                configured_shared_slots: newton.configured_shared_slots,
-                text_encoding: newton.script_encoding,
-                shared_values: &mut newton.shared_values,
-                current_parameter: &mut newton.current_parameter,
-                current_task_id: 0,
-                pointer_position: [0, 0],
-                task_time: 0,
-                task_origin: 0,
-                auto_select: 0,
-                scene_animation_enabled: 1,
-                fullscreen: 0,
-                fullscreen_mw_pos: 0,
-                string_values: &mut newton.string_values,
-                next_task_id: &mut newton.next_task_id,
-                task_parents: &mut newton.task_parents,
-                scene_nodes: &mut newton.scene_nodes,
-                image_handles: &mut newton.image_handles,
-                image_resources: &mut newton.image_resources,
-                backlogs: &mut newton.backlogs,
-                canvas: Some(&mut newton.graphics_canvas),
-                back_buffer: Some(&newton.canvas),
-                particles: &mut newton.particles,
-                record_stacks: &mut newton.record_stacks,
-                input_task: &mut newton.input_task,
-                task_vms: &mut newton.task_vms,
-                script_replacements: &newton.script_replacements,
-                system_config_blocks: &mut newton.system_config_blocks,
-                css_handles: &mut newton.css_handles,
-                integer_maps: &mut newton.integer_maps,
-                data_services: &mut newton.data_services,
-                cst_contexts: &mut newton.cst_contexts,
-                motion_controllers: &mut newton.motion_controllers,
-                motion_snapshots: &mut newton.motion_snapshots,
-                save_root: &newton.save_root,
-                message_wait_address: &mut newton.message_wait_address,
-                audio_host: &mut newton.audio_host,
-                movie_host: Some(&mut newton.movie_host),
-                movie_playbacks: &mut newton.movie_playbacks,
-                movie_resources: &mut newton.movie_resources,
-                sound_channels: &mut newton.sound_channels,
-                sound_groups: &newton.sound_groups,
-                sound_config: &newton.sound_config,
-                script_random: &mut newton.script_random,
-                menu_item_requests: &mut newton.menu_item_requests,
-                debug_mode: newton.debug_mode,
-                sound_config_enabled: newton.sound_config_enabled,
-            };
-            assert_eq!(
-                group_host
-                    .call(936, &group_arguments, &mut group_vm)
-                    .unwrap(),
-                NativeReturn::Value(0)
-            );
-            let mut keyed_arguments = Vec::new();
-            for word in [2_u32, 0, 64, 1, 2, 60] {
-                keyed_arguments.extend_from_slice(&word.to_le_bytes());
+        let mut load_group = |arguments: [u32; 6]| {
+            let bytes = arguments.map(u32::to_le_bytes).concat();
+            let started = std::time::Instant::now();
+            loop {
+                newton.audio_host.poll().unwrap();
+                let result = newton.with_host(|host| Ok(host.call(936, &bytes, &mut group_vm)?))
+                    .unwrap();
+                if result != NativeReturn::Retry {
+                    break result;
+                }
+                assert!(started.elapsed() < std::time::Duration::from_secs(10),
+                    "sound group {} did not finish loading", arguments[0]);
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            assert_eq!(
-                group_host
-                    .call(936, &keyed_arguments, &mut group_vm)
-                    .unwrap(),
-                NativeReturn::Value(15)
-            );
-        }
+        };
+        assert_eq!(load_group([0, 0, 64, 0, 1, 60]), NativeReturn::Value(0));
+        assert_eq!(load_group([2, 0, 64, 1, 2, 60]), NativeReturn::Value(15));
         assert_eq!(
             newton
                 .sound_channels
                 .get(&0)
                 .and_then(|state| state.resource.as_deref()),
-            Some("B_lav_004_004.ogg")
+            Some("pcm_b.int/B_lav_004_004.ogg")
         );
         assert_eq!(
             newton
                 .sound_channels
                 .get(&15)
                 .and_then(|state| state.resource.as_deref()),
-            Some("B_lav_004_004.ogg")
+            Some("pcm_b.int/B_lav_004_004.ogg")
         );
 
-        let mut newton_scene = HeadlessPlayer::open(&newton.root.path).unwrap();
+        let scene_profile = TempDir::new();
+        let mut newton_scene = HeadlessPlayer::open_with_save_root(&newton.root.path, &scene_profile.0).unwrap();
         newton_scene.set_script_encoding(ScriptTextEncoding::Gbk);
         newton_scene.load_entry("scene/ali_001A.cst").unwrap();
         newton_scene.run_frames(1, 10_000).unwrap();
@@ -14156,7 +14884,8 @@ mod tests {
                 .any(|event| { event.kind == "cst-image" && event.detail.contains("be01_a.hg3") })
         );
 
-        let mut neko = HeadlessPlayer::open(&neko).unwrap();
+        let neko_profile = TempDir::new();
+        let mut neko = HeadlessPlayer::open_with_save_root(&neko, &neko_profile.0).unwrap();
         let entry = neko.default_entry().unwrap().to_owned();
         neko.load_entry(entry).unwrap();
         neko.run_frames(2, 10_000).unwrap();

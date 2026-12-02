@@ -6,16 +6,14 @@ use anyhow::{Context, Result, bail};
 use cs2_formats::ConfigXml;
 use cs2_runtime::configuration::ConfigurationDocument;
 use cs2_script::{NativeReturn, Vm};
-use super::particle_external::CAMPANELLA_SHA;
 use super::{DesktopSoundConfig, DesktopSoundPart, HeadlessPlayer, LoggingHost, LogicEvent, native_state_error, xml_integer};
 
-pub(super) const CAMPANELLA_BOOT_PATH: &[&[u8]] = &[b"document", b"sysstr", b"boot"];
-const CAMPANELLA_ADV_SHA256: &str = "5e55b26f8c9637054486a3fe303e25f863a29ae5deda96554e2dc9517e320b22";
-const CAMPANELLA_CONFIG_LENGTHS: [usize; 4] = [0xb28, 0x20, 0x1c, 0x0c];
+pub(super) const ADV_BOOT_PATH: &[&[u8]] = &[b"document", b"sysstr", b"boot"];
+const DEFAULT_CONFIGURATION_LENGTHS: [usize; 4] = [0x15fc, 0x48, 0x20, 0x0c];
 
-fn campanella_sound_block(modern: &[u8]) -> cs2_script::Result<[u8; 0xb28]> {
+fn legacy_sound_block(modern: &[u8]) -> cs2_script::Result<[u8; 0xb28]> {
     let raw_volumes = modern.get(0x15d4..0x15e8)
-        .ok_or_else(|| native_state_error("Campanella sound configuration source is truncated"))?;
+        .ok_or_else(|| native_state_error("sound configuration source is truncated"))?;
     let mut legacy = [0; 0xb28];
     legacy[..20].copy_from_slice(&modern[..20]);
     for channel in 0..32 {
@@ -36,16 +34,46 @@ fn campanella_sound_block(modern: &[u8]) -> cs2_script::Result<[u8; 0xb28]> {
     Ok(legacy)
 }
 
-fn write_campanella_configuration(
-    blocks: &[Vec<u8>; 4], addresses: [u32; 4], vm: &mut Vm,
+fn write_system_configuration(
+    blocks: &[Vec<u8>; 4], addresses: [u32; 4], lengths: [usize; 4], vm: &mut Vm,
 ) -> cs2_script::Result<()> {
-    let sound = campanella_sound_block(&blocks[0])?;
+    let legacy_sound = (lengths[0] == 0xb28).then(|| legacy_sound_block(&blocks[0])).transpose()?;
     for (index, address) in addresses.into_iter().enumerate() {
-        let block = if index == 0 { sound.as_slice() } else { &blocks[index] };
+        let block = match (index, &legacy_sound) {
+            (0, Some(sound)) => sound.as_slice(),
+            _ => &blocks[index],
+        };
         if vm.read(address, 1).is_ok() {
-            let bytes = block.get(..CAMPANELLA_CONFIG_LENGTHS[index])
-                .ok_or_else(|| native_state_error("Campanella configuration source is truncated"))?;
+            let bytes = block.get(..lengths[index])
+                .ok_or_else(|| native_state_error("configuration source is truncated"))?;
             vm.write(address, bytes)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_system_configuration(
+    blocks: &mut [Vec<u8>; 4], addresses: [u32; 3], lengths: [usize; 4], vm: &Vm,
+) -> cs2_script::Result<()> {
+    for (index, address) in addresses.into_iter().enumerate() {
+        if vm.read(address, 1).is_err() {
+            continue;
+        }
+        let bytes = vm.read(address, lengths[index])?;
+        let modern = &mut blocks[index];
+        if index == 0 && lengths[0] == 0xb28 {
+            modern[..20].copy_from_slice(&bytes[..20]);
+            for channel in 0..32 {
+                let source = 20 + 0x58 * channel;
+                let target = 20 + 116 * channel;
+                modern[target..target + 40].copy_from_slice(&bytes[source..source + 40]);
+                modern[target + 40..target + 80].fill(0);
+                modern[target + 40..target + 56].copy_from_slice(&bytes[source + 40..source + 56]);
+                modern[target + 84..target + 116].copy_from_slice(&bytes[source + 56..source + 0x58]);
+            }
+            modern[0x15d4..0x15e8].copy_from_slice(&bytes[0xb14..]);
+        } else {
+            modern[..bytes.len()].copy_from_slice(&bytes);
         }
     }
     Ok(())
@@ -61,7 +89,7 @@ fn campanella_native359_preserves_motion_slots_and_copy_order() {
     vm.write(0x8000_1168, &0x15f_u32.to_le_bytes()).unwrap();
     let untouched = vm.read(0x8000_0bc8, 0x16a0 - 0xbc8).unwrap();
 
-    write_campanella_configuration(&blocks, [0x8000_0098, 0x8000_0b80, 0x8000_0ba0, 0x8000_0bbc], &mut vm).unwrap();
+    write_system_configuration(&blocks, [0x8000_0098, 0x8000_0b80, 0x8000_0ba0, 0x8000_0bbc], [0xb28, 0x20, 0x1c, 0x0c], &mut vm).unwrap();
 
     assert_eq!(vm.read(0x8000_0097, 2).unwrap(), [0xa5, 0x11]);
     assert_eq!(vm.read(0x8000_0b80, 0x20).unwrap(), [0x22; 0x20]);
@@ -84,7 +112,7 @@ fn campanella_native359_maps_sound_fields_to_legacy_offsets() {
     modern[0x15d4..0x15e8].fill(0x9a);
     modern[0x15e8..].fill(0xbc);
 
-    let legacy = campanella_sound_block(&modern).unwrap();
+    let legacy = legacy_sound_block(&modern).unwrap();
     let channel = 20 + 0x58 * 31;
     assert_eq!(&legacy[..20], &[0x12; 20]);
     assert_eq!(&legacy[channel..channel + 40], &[0x34; 40]);
@@ -94,35 +122,102 @@ fn campanella_native359_maps_sound_fields_to_legacy_offsets() {
     assert_eq!(&legacy[0xb14..], &[0x9a; 20]);
 }
 
-pub(super) fn campanella_boot_first_path(
-    pe_sha: Option<&str>,
-    name: &str,
-    member_sha256: impl FnOnce() -> String,
-) -> Option<&'static [&'static [u8]]> {
-    (pe_sha == Some(CAMPANELLA_SHA)
-        && name.eq_ignore_ascii_case("config.int/adv.xml")
-        && member_sha256() == CAMPANELLA_ADV_SHA256)
-        .then_some(CAMPANELLA_BOOT_PATH)
+#[cfg(test)]
+#[test]
+fn tunaban_configuration_preserves_scene_planes_and_modern_only_fields() {
+    let mut blocks = [vec![0x11; 5628], vec![0x22; 72], vec![0x33; 32], vec![0x44; 12]];
+    let mut vm = Vm::new();
+    vm.bind_external(vec![0xa5; 0x13400]).unwrap();
+    let addresses = [0x8001_1d88, 0x8001_2870, 0x8001_2890, 0x8001_28a8];
+    let planes = 0x8001_2ae8;
+    let plane_data = vm.read(planes, 0x20 * 56).unwrap();
+    let lengths = [0xb28, 0x20, 0x18, 0x0c];
+    write_system_configuration(&blocks, addresses, lengths, &mut vm).unwrap();
+    assert_eq!(vm.read(planes, plane_data.len()).unwrap(), plane_data);
+    assert_eq!(vm.read(addresses[1], 0x20).unwrap(), [0x22; 0x20]);
+    assert_eq!(vm.read(addresses[2], 0x18).unwrap(), [0x33; 0x18]);
+    assert_eq!(vm.read(addresses[3], 0x0c).unwrap(), [0x44; 0x0c]);
+    assert_eq!(vm.read(addresses[3] + 0x0c, 1).unwrap(), [0xa5]);
+
+    vm.write(0x8000_0100, &[0x55; 0xb28]).unwrap();
+    vm.write(addresses[1], &[0x66; 0x20]).unwrap();
+    vm.write(addresses[2], &[0x77; 0x18]).unwrap();
+    read_system_configuration(&mut blocks, [0x8000_0100, addresses[1], addresses[2]], lengths, &vm).unwrap();
+    let channel = 20 + 31 * 116;
+    assert_eq!(&blocks[0][channel..channel + 56], &[0x55; 56]);
+    assert_eq!(&blocks[0][channel + 56..channel + 80], &[0; 24]);
+    assert_eq!(&blocks[0][channel + 80..channel + 84], &[0x11; 4]);
+    assert_eq!(&blocks[0][channel + 84..channel + 116], &[0x55; 32]);
+    assert_eq!(&blocks[0][channel + 116..channel + 120], &[0x11; 4]);
+    assert_eq!(&blocks[0][0x15d4..0x15e8], &[0x55; 20]);
+    assert_eq!(&blocks[0][0x15e8..], &[0x11; 20]);
+    assert_eq!(&blocks[1][..0x20], &[0x66; 0x20]);
+    assert_eq!(&blocks[1][0x20..], &[0x22; 40]);
+    assert_eq!(&blocks[2][..0x18], &[0x77; 0x18]);
+    assert_eq!(&blocks[2][0x18..], &[0x33; 8]);
+}
+
+pub(super) fn adv_boot_first_path(name: &str) -> Option<&'static [&'static [u8]]> {
+    // The legacy XML query returns the first matching child. In ADV config
+    // a later boot node can name the movie using the same path.
+    name.eq_ignore_ascii_case("config.int/adv.xml").then_some(ADV_BOOT_PATH)
 }
 
 #[cfg(test)]
 #[test]
-fn campanella_boot_first_path_checks_game_and_member_identity() {
-    let adv = "config.int/adv.xml";
-    let verified = || CAMPANELLA_ADV_SHA256.to_owned();
-    assert_eq!(
-        campanella_boot_first_path(Some(CAMPANELLA_SHA), adv, verified),
-        Some(CAMPANELLA_BOOT_PATH)
+fn adv_boot_uses_first_node_for_revised_members() {
+    let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+        <document><sysstr><boot>210</boot><boot>510</boot></sysstr>
+        <save><count>2</count><count>3</count></save></document>"#;
+    let adv = ConfigXml::parse_runtime_with_first_path(xml, adv_boot_first_path("config.int/ADV.xml")).unwrap();
+    assert_eq!(adv.integer(ADV_BOOT_PATH, 0), 210);
+    assert_eq!(adv.integer(&[b"document", b"save", b"count"], 0), 3);
+    let other = ConfigXml::parse_runtime_with_first_path(xml, adv_boot_first_path("config.int/other.xml")).unwrap();
+    assert_eq!(other.integer(ADV_BOOT_PATH, 0), 510);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires installed games and an isolated profile directory"]
+fn native_configuration_and_adv_queries_use_original_samples() -> Result<()> {
+    use cs2_script::Host;
+
+    let games = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../games");
+    let saves = PathBuf::from(
+        std::env::var_os("CS2_CONFIGURATION_TEST_SAVES").context("isolated save root required")?,
     );
-    assert_eq!(campanella_boot_first_path(None, adv, || panic!("unexpected hash")), None);
-    assert_eq!(
-        campanella_boot_first_path(Some(CAMPANELLA_SHA), "adv.xml", || panic!("unexpected hash")),
-        None
-    );
-    assert_eq!(
-        campanella_boot_first_path(Some(CAMPANELLA_SHA), adv, || "changed".to_owned()),
-        None
-    );
+    for (game, lengths) in [
+        ("\u{795d}\u{798f}\u{306e}\u{30ab}\u{30f3}\u{30d1}\u{30cd}\u{30e9}", [0xb28, 0x20, 0x1c, 0x0c]),
+        ("ISLAND", [0x15fc, 0x3c, 0x1c, 0x0c]),
+    ] {
+        let mut player = HeadlessPlayer::open_with_save_root(games.join(game), saves.join(game))?;
+        let mut vm = Vm::new();
+        vm.bind_external(vec![0xa5; 0x2000])?;
+        player.with_host(|host| {
+            assert_eq!(host.configuration_lengths(), lengths, "{game}");
+            let addresses: [u32; 4] = [0x8000_0100, 0x8000_1700, 0x8000_1800, 0x8000_1900];
+            let export: Vec<_> = addresses.into_iter().flat_map(u32::to_le_bytes).collect();
+            assert_eq!(host.call(359, &export, &mut vm)?, NativeReturn::Continue);
+            for (address, length) in addresses.into_iter().zip(lengths) {
+                assert_eq!(vm.read(address + length as u32, 1)?, [0xa5], "{game} {address:#x}");
+            }
+            vm.write(addresses[1], &vec![0x31; lengths[1]])?;
+            assert_eq!(host.call(360, &export[..12], &mut vm)?, NativeReturn::Continue);
+            assert_eq!(host.system_config_blocks[1][..lengths[1]], vec![0x31; lengths[1]]);
+
+            let xml = 0x8000_0010_u32;
+            let path = 0x8000_0040_u32;
+            vm.write(xml, b"config.int/adv.xml\0")?;
+            vm.write(path, b"sysstr/boot\0")?;
+            let NativeReturn::Value(handle @ 1..) = host.call(590, &xml.to_le_bytes(), &mut vm)? else {
+                bail!("cannot load {game} ADV configuration");
+            };
+            let query: Vec<_> = [handle, 0, path].into_iter().flat_map(u32::to_le_bytes).collect();
+            assert_eq!(host.call(592, &query, &mut vm)?, NativeReturn::Value(200), "{game}");
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 // Public serialized field identities and initial values, not renderer feature
@@ -207,7 +302,13 @@ impl ConfigurationState {
 }
 
 impl LoggingHost<'_> {
-    pub(super) fn campanella_configuration_export(
+    fn configuration_lengths(&self) -> [usize; 4] {
+        self.data_services.ordinary_native_table.as_ref()
+            .and_then(|table| table.configuration_lengths())
+            .unwrap_or(DEFAULT_CONFIGURATION_LENGTHS)
+    }
+
+    pub(super) fn configuration_export(
         &mut self, arguments: &[u8], vm: &mut Vm,
     ) -> cs2_script::Result<NativeReturn> {
         self.ensure_legacy_sound_settings()?;
@@ -215,12 +316,29 @@ impl LoggingHost<'_> {
         for (index, address) in addresses.iter_mut().enumerate() {
             *address = super::read_u32(arguments, index * 4)?;
         }
-        write_campanella_configuration(self.system_config_blocks, addresses, vm)?;
-        self.events.push(LogicEvent {
-            frame: self.frame,
-            kind: "campanella-config-export".into(),
-            detail: format!("native=359 addresses={addresses:#x?} lengths={CAMPANELLA_CONFIG_LENGTHS:#x?}"),
-        });
+        let lengths = self.configuration_lengths();
+        write_system_configuration(self.system_config_blocks, addresses, lengths, vm)?;
+        if lengths != DEFAULT_CONFIGURATION_LENGTHS {
+            self.events.push(LogicEvent {
+                frame: self.frame,
+                kind: "game-config-export".into(),
+                detail: format!("native=359 addresses={addresses:#x?} lengths={lengths:#x?}"),
+            });
+        }
+        Ok(NativeReturn::Continue)
+    }
+
+    pub(super) fn configuration_import(
+        &mut self, arguments: &[u8], vm: &Vm,
+    ) -> cs2_script::Result<NativeReturn> {
+        self.ensure_legacy_sound_settings()?;
+        let addresses = [
+            super::read_u32(arguments, 0)?,
+            super::read_u32(arguments, 4)?,
+            super::read_u32(arguments, 8)?,
+        ];
+        let lengths = self.configuration_lengths();
+        read_system_configuration(self.system_config_blocks, addresses, lengths, vm)?;
         Ok(NativeReturn::Continue)
     }
 
@@ -378,8 +496,6 @@ impl HeadlessPlayer {
 
     pub(super) fn initialize_configuration_host(&mut self) -> Result<()> {
         self.with_host(|host| host.ensure_configuration_state())?;
-        // Own the mutable definition here; LoggingHost's live scripts borrow
-        // an immutable view of it during dispatch.
         if self.sound_config_enabled != 0 {
             let path = self.save_root.join(&self.data_services.configuration.sound_file);
             match std::fs::read(&path) {
@@ -401,6 +517,9 @@ impl HeadlessPlayer {
 impl ConfigurationState {
     pub(super) fn platform_value(&self,path:&str)->Option<u32> {
         self.values.get(path).copied()
+    }
+    pub(super) fn set_settings_mode(&mut self, mode: u32) {
+        self.values.insert("CONFIG/type", mode);
     }
     pub(super) fn general_defaults(&self) -> [u32; 4] { self.general_defaults }
     pub(super) fn plugin_sound_defaults(&self) -> [u32; 2] { self.plugin_sound_defaults }

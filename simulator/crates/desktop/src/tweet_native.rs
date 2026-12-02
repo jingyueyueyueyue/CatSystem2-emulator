@@ -1,4 +1,4 @@
-//! SHA-bound type62 / ordinary1018..1023, independent of Effekseer/Emote.
+//! Registered type62 / ordinary1018..1023, independent of Effekseer/Emote.
 //! All pointer payloads become owned bytes before task routing or threading.
 use std::collections::BTreeMap;
 use std::sync::{Arc, atomic::{AtomicU32, Ordering}};
@@ -8,8 +8,6 @@ use cs2_script::{NativeReturn, Result, Vm};
 use crate::{LoggingHost, ScriptTextEncoding, expand_kcs_format, native_state_error, read_u32, trim_nul};
 use crate::native_tasks::OwnedTaskBuffers;
 use crate::tweet_worker::{Media, Outcome, Request};
-
-const PE: &str = "63de0e14cd8ce11ad2d68e7ed6076641ff5e5b73d822603cc52764009d812976";
 
 #[derive(Default)]
 pub(super) struct TweetStore {
@@ -25,8 +23,7 @@ impl Drop for TweetStore {
 }
 struct TweetTask {
     config: Option<Vec<u8>>, images: [Vec<u8>; 4], tags: [Vec<u8>; 8], body: Vec<u8>,
-    status: Arc<AtomicU32>, started: bool, worker: Option<JoinHandle<anyhow::Result<Outcome>>>,
-    failure: Option<String>,
+    status: Arc<AtomicU32>, started: bool, worker: Option<JoinHandle<Outcome>>,
 }
 impl Drop for TweetTask {
     fn drop(&mut self) {
@@ -46,8 +43,7 @@ impl TweetStore {
         if !self.can_release(id) { return Err(native_state_error("Tweet destructor must await its actual worker")); }
         if let Some(mut task) = self.tasks.remove(&id) {
             if let Some(worker) = task.worker.take() {
-                worker.join().map_err(|_| native_state_error("Tweet worker panicked during release"))?
-                    .map_err(|_| native_state_error("Tweet worker failed during release"))?;
+                worker.join().map_err(|_| native_state_error("Tweet worker panicked during release"))?;
             }
         }
         Ok(())
@@ -60,22 +56,26 @@ fn receiver(host: &mut LoggingHost<'_>, command: TaskCommand, buffers: &mut Owne
 }
 
 impl LoggingHost<'_> {
+    fn has_registered_tweet_family(&self) -> bool {
+        self.data_services.ordinary_native_table.as_ref()
+            .is_some_and(cs2_runtime::native_table::OrdinaryNativeTable::has_tweet_family)
+    }
+
     pub(super) fn register_tweet_task(&mut self, id: u32) -> Result<()> {
-        if self.data_services.native_profile.map(|p| p.pe_sha256) != Some(PE) {
-            return Err(native_state_error("type62 Tweet layout requires its verified PE profile"));
+        if !self.has_registered_tweet_family() {
+            return Err(native_state_error("type62 Tweet layout requires its registered receivers"));
         }
         self.data_services.tweets.tasks.insert(id, TweetTask {
             config: None, images: Default::default(), tags: Default::default(), body: Vec::new(),
             status: Arc::new(AtomicU32::new(8)), started: false, worker: None,
-            failure: None,
         });
         self.data_services.tasks.install_buffer_receiver(62, receiver);
         Ok(())
     }
 
     pub(super) fn tweet_native(&mut self, index: u32, args: &[u8], vm: &Vm) -> Result<NativeReturn> {
-        if self.data_services.native_profile.map(|p| p.pe_sha256) != Some(PE) {
-            return Err(native_state_error("Tweet ordinary ABI requires its verified PE profile"));
+        if !self.has_registered_tweet_family() {
+            return Err(native_state_error("Tweet ordinary ABI requires its registered receivers"));
         }
         let expected = match index { 1018 => 16, 1019 | 1020 | 1023 => 8, 1021 | 1022 => 4,
             _ => return Err(native_state_error("not a Tweet native")) };
@@ -230,19 +230,11 @@ impl LoggingHost<'_> {
 
     pub(super) fn update_tweet_task(&mut self, id: u32) -> Result<()> {
         let Some(task) = self.data_services.tweets.tasks.get_mut(&id) else { return Ok(()); };
-        if task.failure.is_some() { return Err(native_state_error("Tweet worker has an unresolved host failure; see tweet-worker-error")); }
         if !task.worker.as_ref().is_some_and(JoinHandle::is_finished) { return Ok(()); }
         let worker = task.worker.take().unwrap();
-        let result = worker.join().unwrap_or_else(|_| Err(anyhow::anyhow!("Tweet worker panicked")));
-        match result {
-            Ok(outcome) => for detail in outcome.diagnostics {
-                self.events.push(crate::LogicEvent { frame: self.frame, kind: "tweet-worker".into(), detail: format!("task={id} {detail}") });
-            },
-            Err(error) => {
-                task.failure = Some(format!("{error:#}"));
-                self.events.push(crate::LogicEvent { frame: self.frame, kind: "tweet-worker-error".into(), detail: format!("task={id} {error:#}") });
-                return Err(native_state_error("Tweet worker failed; see tweet-worker-error"));
-            }
+        let outcome = worker.join().map_err(|_| native_state_error("Tweet worker panicked"))?;
+        for detail in outcome.diagnostics {
+            self.events.push(crate::LogicEvent { frame: self.frame, kind: "tweet-worker".into(), detail: format!("task={id} {detail}") });
         }
         Ok(())
     }

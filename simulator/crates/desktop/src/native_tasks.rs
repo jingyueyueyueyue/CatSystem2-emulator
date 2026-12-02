@@ -57,9 +57,9 @@ mod state_tree_native;
 
 #[derive(Default)]
 pub(super) struct NativeTaskStore {
+    audio_deletion_waiters: BTreeMap<u32, BTreeSet<u32>>,
+    pub(super) new_visible_list_sources: BTreeSet<u32>,
     graph: object_graph::GraphRequests,
-    hg_window_abi: Option<hg_window_native::HgWindowAbi>,
-    original_state_tree_abi: Option<state_tree_native::OriginalStateTreeAbi>,
     model_state_trees: BTreeMap<u32, (u32, cs2_formats::StateTree)>,
     pub(super) fes: super::fes_tasks::FesTaskStore,
     pub(super) javascript: super::javascript_native::JavaScriptStore,
@@ -94,6 +94,38 @@ pub(super) struct RootTaskDispatch {
 }
 
 impl NativeTaskStore {
+    /// Follow only retained synchronous invocations. A task's tree parent
+    /// does not imply that its script is waiting for the child's audio.
+    pub(super) fn audio_wait_reaches(&self, waiting_owner: u32, candidate_caller: u32) -> bool {
+        let mut pending = VecDeque::from([waiting_owner]);
+        let mut visited = BTreeSet::new();
+        while let Some(current) = pending.pop_front() {
+            if current == candidate_caller {
+                return true;
+            }
+            if !visited.insert(current) || visited.len() > self.records.len() { continue; }
+            let Some(record) = self.records.get(&current) else { continue; };
+            if let Some(caller) = record.message_owner
+                .or_else(|| record.loading.as_ref().map(|pending| pending.caller))
+            { pending.push_back(caller); }
+            pending.extend(self.fes.synchronous_callers(current));
+            if let Some(callers) = self.audio_deletion_waiters.get(&current) {
+                pending.extend(callers.iter().copied());
+            }
+            pending.extend(self.message_traversals.iter().filter_map(|(&caller, message)| {
+                (message.waiting_for_update() == Some(current)).then_some(caller)
+            }));
+        }
+        false
+    }
+
+    pub(super) fn waits_for_message_update(&self, owner: u32) -> bool {
+        self.message_traversals.iter().any(|(&caller, message)| {
+            matches!(message.stack.last(), Some((_, MessagePhase::WaitForUpdate | MessagePhase::Cancelled)))
+                && self.audio_wait_reaches(caller, owner)
+        })
+    }
+
     pub(crate) fn checkpoint_task_kinds(&self) -> BTreeMap<u32, u32> {
         self.records.iter().map(|(&id, record)| (id, record.kind)).collect()
     }
@@ -370,6 +402,32 @@ impl NativeTaskStore {
     }
 }
 
+impl super::HeadlessPlayer {
+    /// State of synchronous initializers and the ordinary child currently
+    /// suspended by the frame's instruction budget.
+    pub fn host_pending_ordinary_execution(&self) -> impl Iterator<Item = (u32, usize, u64)> {
+        use std::hash::{DefaultHasher, Hasher};
+
+        let tasks = &self.data_services.tasks;
+        let active_body = tasks.traversal.as_ref().and_then(|traversal| {
+            let &(id, phase) = traversal.stack.last()?;
+            if !matches!(phase, Phase::Body) { return None; }
+            let task = tasks.records.get(&id)?.ordinary.as_ref()?;
+            task.has_pending_update().then_some(id)
+        });
+        tasks.records.iter().filter_map(move |(&id, record)| {
+            let initializing = record.loading.as_ref().is_some_and(|loading| !loading.initialized);
+            if !initializing && active_body != Some(id) { return None; }
+            let vm = self.task_vms.get(&id)?;
+            let stack = vm.stack_bytes();
+            let mut state = DefaultHasher::new();
+            state.write_usize(stack.len());
+            state.write(&stack[stack.len().saturating_sub(256)..]);
+            Some((id, vm.instruction_pointer, state.finish()))
+        })
+    }
+}
+
 pub(super) struct Record {
     pub(super) kind: u32,
     clock: TaskClock,
@@ -389,6 +447,7 @@ pub(super) struct Record {
 }
 
 struct OrdinaryLoad {
+    caller: u32,
     name: Vec<u8>,
     initialize: u32,
     external: SharedExternalStorage,
@@ -461,6 +520,8 @@ impl NativeSubtreeContinuation {
 enum MessagePhase {
     Receiver,
     Children(Option<i32>),
+    WaitForUpdate,
+    Cancelled,
 }
 
 #[derive(Clone, cs2_runtime::graph_serde::Serialize, cs2_runtime::graph_serde::Deserialize)]
@@ -471,6 +532,21 @@ struct MessageTraversal {
     queued: bool,
     output: u32,
     stack: Vec<(u32, MessagePhase)>,
+}
+
+impl MessageTraversal {
+    fn waiting_for_update(&self) -> Option<u32> {
+        match self.stack.last() {
+            Some(&(id, MessagePhase::WaitForUpdate)) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn cancel_wait(&mut self, caller: u32) {
+        if let Some(receiver) = self.stack.last_mut() {
+            *receiver = (caller, MessagePhase::Cancelled);
+        }
+    }
 }
 
 pub(super) struct TaskValueScope {
@@ -485,6 +561,40 @@ fn ordinary_kind(kind: u32) -> bool {
 }
 
 impl LoggingHost<'_> {
+    pub(super) fn defer_audio_subtree_deletion(&mut self, target: u32) -> bool {
+        let caller = self.current_task_id;
+        self.data_services.tasks.audio_deletion_waiters.retain(|_, callers| {
+            callers.remove(&caller);
+            !callers.is_empty()
+        });
+        if target == 0 { return false; }
+        let mut subtree = BTreeSet::from([target]);
+        for _ in 0..self.task_parents.len() {
+            let before = subtree.len();
+            for (&child, parent) in self.task_parents.iter() {
+                if subtree.contains(parent) { subtree.insert(child); }
+            }
+            if subtree.len() == before { break; }
+        }
+        // A receiver deleting an already suspended sender must let that
+        // sender finish its update before the delete callback enters its VM.
+        let tasks = &mut self.data_services.tasks;
+        let blocked_senders: Vec<_> = tasks.message_traversals.iter().filter_map(|(&sender, message)| {
+            let receiver = message.waiting_for_update()?;
+            (tasks.audio_wait_reaches(caller, receiver)
+                && subtree.iter().any(|&id| tasks.audio_wait_reaches(sender, id))).then_some(sender)
+        }).collect();
+        for sender in blocked_senders {
+            if let Some(message) = tasks.message_traversals.get_mut(&sender) {
+                message.cancel_wait(sender);
+            }
+        }
+        let waiting: Vec<_> = subtree.into_iter().filter(|&id| self.task_waits_for_audio(id)).collect();
+        for &id in &waiting {
+            self.data_services.tasks.audio_deletion_waiters.entry(id).or_default().insert(caller);
+        }
+        !waiting.is_empty()
+    }
     /// Keep this aligned with create_task_object's allocation exclusions.
     /// External integrations can publish a VM/node before its record exists.
     pub(super) fn task_number_reserved_or_live(&self, number: u32) -> bool {
@@ -629,11 +739,13 @@ impl LoggingHost<'_> {
         if !self.task_is_reachable(parent) {
             return Err(native_state_error("native 66 parent task is unavailable"));
         }
-        if let Some(value) = self.data_services.native_profile.map(|profile| profile.pe_sha256)
-            .or(self.data_services.css_task_pe_sha256)
-            .and_then(|sha| cs2_runtime::native_factory::exact_factory_result(sha, kind))
+        if self.data_services.ordinary_native_table.as_ref()
+            .map(|table| table.null_task_factory())
+            .or_else(|| self.data_services.startup_companion_natives.as_ref()
+                .map(|companion| companion.null_task_factory))
+            .is_some_and(|factory| factory.returns_null(kind))
         {
-            return Ok(NativeReturn::Value(value));
+            return Ok(NativeReturn::Value(0));
         }
         let context = self
             .data_services
@@ -735,7 +847,7 @@ impl LoggingHost<'_> {
                 .and_then(|parent| parent.shared_area);
         }
         if kind == 13 {
-            self.register_sound_task(id, context)?;
+            self.register_sound_task(id)?;
         }
         if kind == 54 {
             self.emote_register_task_hook(id, kind)?;
@@ -917,7 +1029,7 @@ impl LoggingHost<'_> {
         }
         self.ensure_task_record(target)?;
         let record = &self.data_services.tasks.records[&target];
-        if record.deletion != 0 || !ordinary_kind(record.kind) {
+        if (record.deletion != 0 && record.loading.is_none()) || !ordinary_kind(record.kind) {
             return Ok(true);
         }
         if record.active || self.data_services.tasks.external_tasks.contains(&target) {
@@ -940,7 +1052,8 @@ impl LoggingHost<'_> {
             .take();
         let mut pending = match pending {
             Some(pending) => {
-                if pending.name != name
+                if pending.caller != self.current_task_id
+                    || pending.name != name
                     || pending.initialize != initialize
                     || !pending.external.same_storage(&external)
                 {
@@ -955,6 +1068,7 @@ impl LoggingHost<'_> {
                 pending
             }
             None => OrdinaryLoad {
+                caller: self.current_task_id,
                 name: name.to_vec(),
                 initialize,
                 external,
@@ -1145,33 +1259,37 @@ impl LoggingHost<'_> {
         };
         let result = (|| {
             for _ in 0..4096 {
-                let Some((id, phase)) = traversal.stack.last().copied() else {
-                    return Ok(true);
-                };
                 if traversal.stack.len() > 256 {
                     return Err(native_state_error("task message hierarchy exceeds 256 levels"));
                 }
-                match phase {
-                    MessagePhase::Receiver => {
+                let Some((id, phase)) = traversal.stack.last_mut() else {
+                    return Ok(true);
+                };
+                let id = *id;
+                match *phase {
+                    MessagePhase::Receiver | MessagePhase::WaitForUpdate => {
                         let Some(outcome) = self.receive_task_message(
-                            id, packet, queued, &mut traversal.output, vm.as_deref_mut(),
+                            id, packet, queued, &mut traversal.output, vm.as_deref_mut(), phase,
                         )? else {
                             return Ok(false);
                         };
                         if outcome {
-                            traversal.stack.last_mut().unwrap().1 = MessagePhase::Children(None);
+                            *phase = MessagePhase::Children(None);
                         } else {
                             traversal.stack.pop();
                         }
                     }
                     MessagePhase::Children(cursor) => {
                         if let Some(child) = self.next_task_message_child(id, cursor) {
-                            traversal.stack.last_mut().unwrap().1 =
-                                MessagePhase::Children(Some(child as i32));
+                            *phase = MessagePhase::Children(Some(child as i32));
                             traversal.stack.push((child, MessagePhase::Receiver));
                         } else {
                             traversal.stack.pop();
                         }
+                    }
+                    MessagePhase::Cancelled => {
+                        traversal.output = 0;
+                        traversal.stack.pop();
                     }
                 }
             }
@@ -1188,7 +1306,7 @@ impl LoggingHost<'_> {
     /// Some(true) permits signed-id traversal of its current children.
     fn receive_task_message(
         &mut self, target: u32, mut packet: TaskMessage, queued: bool,
-        output: &mut u32, mut vm: Option<&mut Vm>,
+        output: &mut u32, mut vm: Option<&mut Vm>, phase: &mut MessagePhase,
     ) -> Result<Option<bool>> {
         if !self.task_is_reachable(target) {
             return Ok(Some(false));
@@ -1377,10 +1495,21 @@ impl LoggingHost<'_> {
                 return Ok(outcome.done.then_some(outcome.propagate));
             }
         }
-        if kind == 13 && self.dispatch_sound_task_message(
-            target, packet, queued, output, vm.as_deref_mut(),
-        )? {
-            return Ok(Some(false));
+        if kind == 13 {
+            if !queued {
+                let resumed = if let Some(load) = self.resume_task_sound_load()? { Some(load) }
+                    else { self.poll_task_audio_start(self.current_task_id)? };
+                if let Some(result) = resumed {
+                    return Ok(match result {
+                        NativeReturn::Retry => None,
+                        NativeReturn::Value(value) => { *output = value; Some(false) }
+                        _ => Some(false),
+                    });
+                }
+            }
+            if self.dispatch_sound_task_message(target, packet, queued, output, vm.as_deref_mut())? {
+                return Ok(if !queued && self.task_waits_for_audio(self.current_task_id) { None } else { Some(false) });
+            }
         }
         if matches!(kind, 26..=28) && self.dispatch_transition_message(
             target, packet, queued, output, vm.as_deref_mut(),
@@ -1405,9 +1534,48 @@ impl LoggingHost<'_> {
             } else if !self.data_services.tasks.records[&target].active
                 && target != self.current_task_id
             {
+                let tasks = &self.data_services.tasks;
+                let record = &tasks.records[&target];
+                let already_waiting = matches!(phase, MessagePhase::WaitForUpdate);
+                // The independent body can finish when the scheduler reaches
+                // it. Keep native 69's packet and reply at the original call.
+                if vm.is_some() && record.loading.is_none() && self.task_parents.contains_key(&target)
+                    && record.ordinary.as_ref().is_some_and(OrdinaryTask::has_pending_update)
+                    && (already_waiting || (self.task_waits_for_audio(target)
+                        && !tasks.audio_wait_reaches(self.current_task_id, target)))
+                {
+                    if !already_waiting && self.data_services.story_trace {
+                        self.events.push(super::LogicEvent {
+                            frame: self.frame,
+                            kind: "task-message-wait-update".into(),
+                            detail: format!("sender={} target={target} command={}", packet[0], packet[1]),
+                        });
+                    }
+                    *phase = MessagePhase::WaitForUpdate;
+                    return Ok(None);
+                }
+                if already_waiting && self.data_services.story_trace {
+                    self.events.push(super::LogicEvent {
+                        frame: self.frame,
+                        kind: "task-message-update-ready".into(),
+                        detail: format!("sender={} target={target} command={}", packet[0], packet[1]),
+                    });
+                }
+                *phase = MessagePhase::Receiver;
                 let done = self.dispatch_ordinary_message_with_caller(target, &mut packet, output, 4096, vm)?;
                 return Ok(done.then_some(false));
             } else {
+                if self.data_services.story_trace {
+                    self.events.push(super::LogicEvent {
+                        frame: self.frame,
+                        kind: "task-message-busy".into(),
+                        detail: format!(
+                            "sender={} target={target} command={} active={} self_send={}",
+                            packet[0], packet[1], self.data_services.tasks.records[&target].active,
+                            target == self.current_task_id,
+                        ),
+                    });
+                }
                 *output = 0;
             }
             return Ok(Some(false));
@@ -1431,6 +1599,19 @@ impl LoggingHost<'_> {
             || record.ordinary.as_ref().is_some_and(|task| task.has_pending_update()
                 || (task.has_pending_command() && record.message_owner != Some(caller)));
         if busy {
+            if self.data_services.story_trace {
+                self.events.push(super::LogicEvent {
+                    frame: self.frame,
+                    kind: "task-message-busy".into(),
+                    detail: format!(
+                        "sender={caller} target={target} command={} active={} loading={} update_pending={} command_pending={} owner={:?}",
+                        packet[1], record.active, record.loading.is_some(),
+                        record.ordinary.as_ref().is_some_and(OrdinaryTask::has_pending_update),
+                        record.ordinary.as_ref().is_some_and(OrdinaryTask::has_pending_command),
+                        record.message_owner,
+                    ),
+                });
+            }
             *output = 0;
             return Ok(true);
         }
@@ -1674,13 +1855,37 @@ impl LoggingHost<'_> {
                     }
                     let kind = self.data_services.tasks.records[&id].kind;
                     let _detail = super::perf_detail::SlowTask::new(id, || kind as i32, "child_body");
+                    // A synchronous caller owns a suspended command's packet
+                    // and output. Its audio wait may span logical frames;
+                    // scheduled updates must not enter the same VM before
+                    // that caller resumes the command.
+                    if ordinary_kind(kind)
+                        && self.data_services.tasks.records[&id].ordinary.as_ref()
+                            .is_some_and(OrdinaryTask::has_pending_command)
+                        && (self.data_services.tasks.records[&id].message_owner.is_some()
+                            || self.task_waits_for_audio(id))
+                    {
+                        traversal.stack.pop();
+                        continue;
+                    }
                     // Deletion is checked before entering the original body,
                     // not between artificial instruction-budget slices. A
                     // nested native67 can mark the detached record while its
                     // VM still owns a message/resume continuation.
                     let resuming_ordinary = ordinary_kind(kind)
-                        && self.data_services.tasks.records[&id].ordinary.as_ref()
-                            .is_some_and(OrdinaryTask::has_pending_update);
+                        && (self.data_services.tasks.records[&id].loading.is_some()
+                            || self.data_services.tasks.records[&id].ordinary.as_ref()
+                                .is_some_and(OrdinaryTask::has_pending_update));
+                    // Once that body finishes, let a parked synchronous
+                    // sender dispatch before starting another ordinary body.
+                    if ordinary_kind(kind) && !resuming_ordinary
+                        && self.data_services.tasks.records[&id].deletion == 0
+                        && self.data_services.tasks.message_traversals.values()
+                            .any(|message| message.waiting_for_update() == Some(id))
+                    {
+                        traversal.stack.pop();
+                        continue;
+                    }
                     if self.data_services.tasks.records[&id].deletion != 0 && !resuming_ordinary {
                         Phase::Unregister
                     } else {
@@ -1688,6 +1893,10 @@ impl LoggingHost<'_> {
                         // not reenter a VM whose current body has only yielded
                         // to the portable scheduler's instruction budget.
                         if !resuming_ordinary && !self.update_task_command_buffers(id, budget)? {
+                            if self.task_waits_for_audio(id) {
+                                traversal.stack.pop();
+                                continue;
+                            }
                             return Ok(false);
                         }
                         if self.data_services.tasks.records[&id].deletion != 0 && !resuming_ordinary {
@@ -1697,6 +1906,10 @@ impl LoggingHost<'_> {
                         if kind == 34 {
                             let _timing = super::measure_script_detail(super::HostPhase::ScriptFes);
                             if !self.update_fes_task(id, traversal.now, budget)? {
+                                if self.task_waits_for_audio(id) {
+                                    traversal.stack.pop();
+                                    continue;
+                                }
                                 return Ok(false);
                             }
                         }
@@ -1786,6 +1999,16 @@ impl LoggingHost<'_> {
                                 result.map_err(|error| host.task_error(id, error))
                             })?
                         {
+                            // An asynchronous device operation suspends only
+                            // this task's VM invocation. Keep its ordinary
+                            // phase/message and Retry arguments, but finish
+                            // this traversal entry so sibling tasks and the
+                            // frame's media/render stages can advance. The
+                            // next logical tick revisits the same invocation.
+                            if self.task_waits_for_audio(id) {
+                                traversal.stack.pop();
+                                continue;
+                            }
                             return Ok(false);
                         }
                         traversal.stack.pop();
@@ -1823,6 +2046,10 @@ impl LoggingHost<'_> {
                     Phase::Release
                 }
                 Phase::Release => {
+                    self.data_services.tasks.audio_deletion_waiters.retain(|_, callers| {
+                        callers.remove(&id);
+                        !callers.is_empty()
+                    });
                     let _detail = super::perf_detail::SlowTask::new(id,
                         || self.data_services.tasks.records.get(&id).map_or(-1, |record| record.kind as i32),
                         "child_release");
@@ -1882,6 +2109,11 @@ impl LoggingHost<'_> {
                     self.data_services.tasks.lower_commands.remove(&id);
                     self.release_task_command_buffers(id);
                     self.data_services.tasks.message_traversals.remove(&id);
+                    for (&sender, message) in &mut self.data_services.tasks.message_traversals {
+                        if message.waiting_for_update() == Some(id) {
+                            message.cancel_wait(sender);
+                        }
+                    }
                     self.release_task_values(shared_area);
                     self.data_services.tasks.fes.release(id);
                     if self.data_services.tasks.root_dispatch
@@ -2078,11 +2310,106 @@ impl LoggingHost<'_> {
     }
 
     pub(super) fn task_error(&mut self, id: u32, error: cs2_runtime::RuntimeError) -> cs2_script::ScriptError {
+        let detail = format!("task={id}: {error}");
         self.events.push(LogicEvent {
             frame: self.frame,
             kind: "task-error".into(),
-            detail: format!("task={id}: {error}"),
+            detail: detail.clone(),
         });
-        native_state_error("ordinary task operation failed; see task-error event")
+        super::native_state_error_owned(detail)
+    }
+}
+
+#[cfg(test)]
+mod factory_tests {
+    use super::*;
+    use crate::tests::TempDir;
+    use cs2_script::{Host, KcsProgram};
+    use std::path::Path;
+
+    #[test]
+    #[ignore = "requires the installed V401 engine"]
+    fn native_factory_dispatches_only_registered_null_leaves() -> anyhow::Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../games/cs2_full_v401/system");
+        let profile = TempDir::new();
+        let mut player = crate::HeadlessPlayer::open_with_save_root(&root, &profile.0)?;
+        let mut vm = Vm::from_program(KcsProgram::from_code(&[0x3b], vec![0; 64], 0)?)?;
+        vm.write(4, b"Factory probe\0")?;
+        let args = |kind: u32| [kind, 0, 4].map(u32::to_le_bytes).concat();
+
+        player.with_host(|host| {
+            host.data_services.native_profile = None;
+            host.data_services.css_task_pe_sha256 = None;
+            let before = host.data_services.tasks.records.len();
+            for kind in [14, 43] {
+                assert_eq!(host.call(66, &args(kind), &mut vm)?, NativeReturn::Value(0));
+            }
+            assert_eq!(host.data_services.tasks.records.len(), before);
+
+            let NativeReturn::Value(child) = host.call(66, &args(0), &mut vm)? else {
+                panic!("base task was not constructed");
+            };
+            assert_ne!(child, 0);
+            assert_eq!(host.data_services.tasks.records[&child].kind, 0);
+            assert_eq!(host.task_parents.get(&child), Some(&0));
+
+            host.data_services.ordinary_native_table = None;
+            let returned = host.call(66, &args(43), &mut vm)?;
+            assert_ne!(returned, NativeReturn::Value(0));
+            Ok(())
+        })?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod audio_wait_tests {
+    use super::*;
+
+    fn store(ids: &[u32]) -> NativeTaskStore {
+        let mut store = NativeTaskStore::default();
+        for &id in ids {
+            store.records.insert(id, Record::new(id, 0, &LanguageState::default()));
+        }
+        store
+    }
+
+    #[test]
+    fn audio_wait_follows_nested_synchronous_callers_only() {
+        let mut tasks = store(&[1, 2, 3, 4]);
+        tasks.records.get_mut(&3).unwrap().message_owner = Some(2);
+        tasks.records.get_mut(&2).unwrap().message_owner = Some(1);
+
+        assert!(tasks.audio_wait_reaches(3, 3));
+        assert!(tasks.audio_wait_reaches(3, 2));
+        assert!(tasks.audio_wait_reaches(3, 1));
+        assert!(!tasks.audio_wait_reaches(3, 4));
+        assert!(!tasks.audio_wait_reaches(1, 3));
+        assert!(!tasks.audio_wait_reaches(99, 1));
+    }
+
+    #[test]
+    fn audio_wait_follows_the_explicit_initialization_caller() {
+        let mut tasks = store(&[1, 2, 3]);
+        tasks.records.get_mut(&3).unwrap().loading = Some(OrdinaryLoad {
+            caller: 2, name: Vec::new(), initialize: 1,
+            external: SharedExternalStorage::default(), installed: true,
+            initialized: false, system_time_ms: 0,
+        });
+        tasks.records.get_mut(&2).unwrap().message_owner = Some(1);
+
+        assert!(tasks.audio_wait_reaches(3, 2));
+        assert!(tasks.audio_wait_reaches(3, 1));
+        assert!(!tasks.audio_wait_reaches(2, 3));
+    }
+
+    #[test]
+    fn audio_wait_cycles_terminate_without_matching_unrelated_tasks() {
+        let mut tasks = store(&[1, 2, 3]);
+        tasks.records.get_mut(&1).unwrap().message_owner = Some(2);
+        tasks.records.get_mut(&2).unwrap().message_owner = Some(1);
+
+        assert!(tasks.audio_wait_reaches(1, 2));
+        assert!(!tasks.audio_wait_reaches(1, 3));
     }
 }

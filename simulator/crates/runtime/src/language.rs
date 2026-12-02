@@ -59,7 +59,7 @@ impl Default for LanguageState {
 
 impl LanguageState {
     pub fn from_xml(bytes: &[u8]) -> std::result::Result<Self, ConfigError> {
-        Ok(Self::from_config_xml(&ConfigXml::parse_runtime(nul_text(bytes))?))
+        Ok(Self::from_config_xml(&ConfigXml::parse_runtime(bytes)?))
     }
 
     /// Reads language/default and contiguous language/L%02d/prefix fields.
@@ -85,7 +85,7 @@ impl LanguageState {
     }
 
     pub fn apply_user_xml(&mut self, bytes: &[u8]) -> std::result::Result<(), ConfigError> {
-        let document = ConfigXml::parse_runtime(nul_text(bytes))?;
+        let document = ConfigXml::parse_runtime(bytes)?;
         self.apply_user_config_xml(&document);
         Ok(())
     }

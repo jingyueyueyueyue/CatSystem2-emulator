@@ -332,7 +332,8 @@ class RustSource:
                 closing = matching(self.mask, opening)
                 body = self.text[opening:closing + 1]
                 if not all(token in rust_mask(body) for token in (
-                    "native_task_clock_profile::exact_single_step_native", "self.current_task_id",
+                    "ordinary_native_table.as_ref()", "table.task_clock_supports_single_step()",
+                    "self.current_task_id",
                     "self.ensure_task_record", "record.clock.single_step = 1",
                     "task.clock.single_step = 1", "NativeReturn::Continue",
                 )):
@@ -340,7 +341,7 @@ class RustSource:
                 line = self.line(opening)
                 self.arms.insert(0, Arm("1074", "", {1074}, body, line, line, path))
                 self.batch_contracts[1074] = {
-                    "table": "EXACT_PE_SINGLE_STEP", "words": 0, "table_line": line,
+                    "table": "REGISTERED_TASK_SINGLE_STEP", "words": 0, "table_line": line,
                     "function": "task_values_native", "exact_words": False,
                 }
             prefix = self.mask[self.call_brace:self.call_match]
@@ -550,13 +551,15 @@ def external_dispatches(root: Path, source: RustSource, blobs: dict[str, bytes])
                 if not re.search(r"\bindex\s*==\s*648\b", rust_mask(support)) or not re.search(
                     r"return\s+self\.hg_window_native\s*\(\s*arguments\s*\)", caller.mask[brace:end]
                 ) or not all(token in rust_mask(native) for token in (
-                    ".tasks.hg_window_abi", ".ordinary.raw_image", "compose(&bytes, size, abi)",
+                    ".ordinary_native_table.as_ref()", "table.hg_window_blend()",
+                    "companion.hg_window_blend", ".ordinary.raw_image", "compose(&bytes, size, blend)",
                     "self.register_image_wrapper(image, true)",
                 )) or not all(token in rust_mask(compose) for token in (
                     "HgFile::parse", "for id in 0..9", "frame.decode_pixels_rgba8", "mix_tile(",
                     "RgbaFrame::from_rgba8_with_metadata",
                 )) or not all(token in rust_mask(blend) for token in (
-                    "image_blit::seed_rgb", "image_blit::blend_pixel_integer", "HgWindowAbi::Legacy", "HgWindowAbi::Modern",
+                    "image_blit::seed_rgb", "image_blit::blend_pixel_integer",
+                    "HgWindowBlend::SeedAdjacentRgb", "HgWindowBlend::SkipTransparent",
                 )):
                     raise ValueError("HG-window native lost its real source/decode/blend/registration chain")
                 body = native + compose + blend
@@ -648,7 +651,7 @@ def external_dispatches(root: Path, source: RustSource, blobs: dict[str, bytes])
         ("native_tasks", "ExportTaskStore", "export_tasks", "export_task_native",
          ["begin_export_task", "index == 691", ".complete"]),
         ("achievement_native", "AchievementState", "achievement_native", "achievement_native",
-         ["profile::recognized", "read_declarations", ".achievements.initialize", ".achievements.unlock",
+         ["has_achievement_family", "read_declarations", ".achievements.initialize", ".achievements.unlock",
           ".achievements.entries", ".achievements.reset", "self.vm_context_native"]),
         ("javascript_native", "JavaScriptStore", "javascript_native", "javascript_native",
          ["self.prepare_javascript_input", ".bind_javascript_context", "self.call_javascript_function",
@@ -683,7 +686,7 @@ def external_dispatches(root: Path, source: RustSource, blobs: dict[str, bytes])
             for receiver, tokens in [
                 ("unlock", ("self.entries.get", "persist(root, &next)", "self.stored = next", ".unlocked = true")),
                 ("reset", ("persist(root, &BTreeSet::new())", "self.stored.clear", "entry.unlocked = false")),
-                ("initialize_local_achievements", ("profile::recognized", "read_declarations", ".achievements.initialize")),
+                ("initialize_local_achievements", ("has_achievement_family", "read_declarations", ".achievements.initialize")),
                 ("persist", ("create_new(true)", "file.write_all", "file.sync_all", "replace(&temporary")),
             ]:
                 receiver_body, _ = module.function(receiver)
@@ -714,7 +717,7 @@ def external_dispatches(root: Path, source: RustSource, blobs: dict[str, bytes])
                 "guard_source": source.text[begin:opening],
                 "status": "conditional-platform-receiver-source-not-version-equivalence",
                 **({"behavior_limit": "Local simulator achievements only; Steam-account state/import/synchronization absent",
-                    "exact_PE_profile_source": "simulator/crates/desktop/src/achievement_profile.rs"}
+                    "registered_receiver_source": "simulator/crates/runtime/src/native_achievements.rs"}
                    if owner == "AchievementState" else {}),
                 **({"behavior_limit": "Kind55 context/load/function consumers exist;1006 stores a save-service binding but full JS save consumption remains absent",
                     "conditional_on_task_kind": True, "incomplete_consumer_indices": [1006]}
@@ -756,13 +759,15 @@ def external_dispatches(root: Path, source: RustSource, blobs: dict[str, bytes])
                 (receiver, ("match operation", "Operation::Prepare", "task.words = words",
                             "geometry.configure", "task.captures", "Operation::Play", "task.active = scalar",
                             "Operation::CaptureSecond", "Operation::Flag", "self.effects.tasks.insert")),
-                (compose, ("geometry.draw", "pixels::composite", "target.pixels_mut().copy_from_slice")),
+                (compose, ("geometry.draw", "pixels::composite")),
                 (composition, ("self.effects.compose",)),
                 (raw_receiver, (".effect_command", "propagate: descriptor.operation == Operation::Delegate")),
                 (register, ("geometry::Geometry::new", "self.effects.tasks.insert")),
             ]:
                 if not all(token in rust_mask(body) for token in required):
                     raise ValueError("frame effect descriptor lost its reviewed receiver/composition path")
+            if not re.search(r"target\.pixels_mut\(\)\.copy_from_slice|\*target\s*=\s*frame\s*;", rust_mask(compose)):
+                raise ValueError("frame effect composition lost its canvas commit")
             declaration = re.search(r"\bconst\s+DESCRIPTORS\s*:[^=]+=\s*&\s*\[", module.mask)
             if not declaration:
                 raise ValueError("frame effect descriptor table is absent")
@@ -953,7 +958,9 @@ def external_dispatches(root: Path, source: RustSource, blobs: dict[str, bytes])
             module.arms.append(Arm(str(index), "", {index}, body,
                                    module.line(opening), module.line(opening), path))
         if re.search(r"if\s+super::message_native::is_body_native\s*\(\s*index\s*\)", function_mask):
-            if not re.search(r"return\s+super::message_native::call_message_body_native\s*\(\s*index\s*,", function_mask):
+            direct = re.search(r"return\s+super::message_native::call_message_body_native\s*\(\s*index\s*,", function_mask)
+            traced = re.search(r"let\s+result\s*=\s*super::message_native::call_message_body_native\s*\(\s*index\s*,[^;]+\?;.+?return\s+Ok\(result\);", function_mask, re.S)
+            if not (direct or traced):
                 raise ValueError("message body predicate has no concrete wrapper forwarding")
             body_module = message_parent["module"]
             helper, helper_line = body_module.function("call_message_body_native")
@@ -1057,10 +1064,12 @@ def external_dispatches(root: Path, source: RustSource, blobs: dict[str, bytes])
                     raise ValueError(f"{path}: empty or unrecognized plane ABI descriptors")
                 helper_start, helper_end = module.functions["plane_geometry_native"]
                 helper_body = module.mask[helper_start:helper_end + 1]
-                dispatch = re.search(r"\bmatch\s+abi\.slot\s*\{", helper_body)
-                if not dispatch or not re.search(r"args\.len\(\)\s*<\s*abi\.argument_bytes", helper_body):
+                length_guard = re.search(r"args\.len\(\)\s*<\s*abi\.argument_bytes", helper_body)
+                dispatch = re.search(r"\bmatch\s+abi\.slot\s*\{",
+                                     helper_body[length_guard.end():]) if length_guard else None
+                if not dispatch:
                     raise ValueError(f"{path}: plane ABI receiver/length validation changed")
-                branches = module.match_arms(helper_start + dispatch.end() - 1)
+                branches = module.match_arms(helper_start + length_guard.end() + dispatch.end() - 1)
                 for declaration in declarations:
                     index, command, byte_count = map(int, declaration.group(1, 2, 3))
                     arm = next((arm for arm in branches if arm.values and index in arm.values), None)
@@ -1146,7 +1155,8 @@ def concrete_service_dispatches(source: RustSource, blobs: dict[str, bytes]) -> 
     commands = load("simulator/crates/desktop/src/task_commands.rs")
     for filename, function, guard_pattern in [
         ("effekseer_native", "effekseer_native",
-         r"\bif\s+effekseer_native::supports\s*\(\s*index\s*\)\s*&&\s*effekseer_native::identified\s*\(\s*self\.data_services\.native_profile\s*\)"),
+         r"\bif\s+effekseer_native::supports\s*\(\s*index\s*\)\s*&&\s*"
+         r"effekseer_native::identified\s*\(\s*self\.data_services\.ordinary_native_table\.as_ref\(\)\s*\)"),
         ("tweet_native", "tweet_native", r"\bif\s+matches!\s*\(\s*index\s*,\s*1018\s*\.\.=\s*1023\s*\)"),
     ]:
         guard = re.search(guard_pattern, prefix)
@@ -1170,6 +1180,8 @@ def concrete_service_dispatches(source: RustSource, blobs: dict[str, bytes]) -> 
             rows = [tuple(map(int, row)) for row in re.findall(r"\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)", table[1])]
             if rows != [(1014, 578, 8), (1015, 579, 4), (1016, 580, 8)]:
                 raise ValueError("Effekseer wrapper descriptors changed; review the receivers")
+            native_table = load("simulator/crates/runtime/src/native_table.rs")
+            require(module, "identified", ("table.is_some_and(OrdinaryNativeTable::has_effekseer_family)",))
             require(module, "supports", ("NATIVE_COMMANDS.iter().any", "d.0 == index"))
             body, line = require(module, function, (
                 "NATIVE_COMMANDS", ".find", "args.len() < size", "identified", "OwnedTaskBuffers::new",
@@ -1195,17 +1207,27 @@ def concrete_service_dispatches(source: RustSource, blobs: dict[str, bytes]) -> 
             supported = {row[0] for row in rows}
             descriptors = {index: {"table": "NATIVE_COMMANDS", "command": command,
                                    "minimum_argument_bytes": size} for index, command, size in rows}
-            inspected.extend([runtime.path, format_source.path])
-            limitation = "Exact Yukikoi profile only; recovered SKFE subset with concrete node/geometry parsing. Further effect families and task rotation remain incomplete; active-source expansion requires separate semantic review."
+            inspected.extend([runtime.path, format_source.path, native_table.path])
+            limitation = (
+                "Requires the Effekseer family in the registered native table. "
+                "The receiver implements the supported SKFE node and geometry subset."
+            )
         else:
             guard_source = source.mask[begin:opening]
-            if not all(token in guard_source for token in ("profile.feature(index)", "ExactConstant")):
-                raise ValueError("Tweet lost its original exact-constant precedence")
+            if "feature_constant.is_none()" not in guard_source or not all(
+                token in prefix for token in ("ordinary_native_table.as_ref()", "table.feature_constant(index)")
+            ):
+                raise ValueError("Tweet lost its registered-table constant precedence")
             body, line = require(module, function, ("args.len() != expected", "583 + index - 1018", "OwnedTaskBuffers::new", "self.route_task_command_buffers", "NativeReturn::Value(output)"))
-            require(module, "register_tweet_task", ("self.data_services.native_profile", "TweetTask", "AtomicU32::new(8)", "install_buffer_receiver(62, receiver)"))
+            require(module, "has_registered_tweet_family", (
+                "ordinary_native_table.as_ref()", "OrdinaryNativeTable::has_tweet_family",
+            ))
+            require(module, "register_tweet_task", ("self.has_registered_tweet_family()", "TweetTask", "AtomicU32::new(8)", "install_buffer_receiver(62, receiver)"))
             require(module, "receive_tweet_command", ("583", "584", "585", "586", "587", "588", "task.config", "task.images", "task.tags", "task.body", "task.status.load", "self.start_tweet_worker"))
             require(module, "start_tweet_worker", ("self.read_tweet_media", "Request", "status.store(0", ".spawn", "crate::tweet_worker::run", "task.worker = Some"))
-            require(module, "update_tweet_task", ("JoinHandle::is_finished", "worker.join", "task.failure"))
+            require(module, "update_tweet_task", (
+                "JoinHandle::is_finished", "worker.join", "outcome.diagnostics", "self.events.push",
+            ))
             require(module, "release", ("self.can_release", "self.tasks.remove", "worker.join"))
             worker = load("simulator/crates/desktop/src/tweet_worker.rs")
             platform = load("simulator/crates/desktop/src/tweet_platform.rs")
@@ -1222,7 +1244,16 @@ def concrete_service_dispatches(source: RustSource, blobs: dict[str, bytes]) -> 
             require(host, "protect", ("self.bridge", "platform::seal", "platform::unseal", "bridge.issue"))
             require(host, "issue", ("state.pending.insert", "state.closed", "wake.wait", "state.pending.remove"))
             android = load("simulator/crates/android/src/lib.rs")
-            require(android, "cs2_android_open", ("player.enable_host_tweet_queue", "player.load_startup"))
+            open_body, _ = android.function("cs2_android_open")
+            if "open_game(game, saves," in rust_mask(open_body):
+                profiled_body, _ = android.function("cs2_android_open_profiled_v4")
+                if "cs2_android_open_profiled_v5(game, saves," in rust_mask(profiled_body):
+                    require(android, "cs2_android_open_profiled_v5", ("open_game(game, saves,",))
+                else:
+                    require(android, "cs2_android_open_profiled_v4", ("open_game(game, saves,",))
+                require(android, "open_game", ("player.enable_host_tweet_queue", "player.load_startup"))
+            else:
+                require(android, "cs2_android_open", ("player.enable_host_tweet_queue", "player.load_startup"))
             require(android, "cs2_android_tweet", ("player.take_host_tweet_request", "sessions.tweet"))
             require(android, "cs2_android_tweet_result", (".complete_host_tweet_request", "sessions.players.get_mut"))
             require(android, "cs2_android_tweet_cancel", (".cancel_host_tweet_requests", "sessions.players.get_mut"))
@@ -1243,11 +1274,19 @@ def concrete_service_dispatches(source: RustSource, blobs: dict[str, bytes]) -> 
                 "simulator/android/app/src/main/java/org/catsystem2/player/TweetActivity.java": (
                     "editor.finish(true", "editor.finish(false", "editor.forget()",
                     "onSaveInstanceState", "AndroidTweetHost.nativeCount", "editor.draft"),
-                "simulator/android/app/src/main/java/org/catsystem2/player/PlayerActivity.java": (
-                    "new AndroidTweetHost", "tweetHost.close()", "tweetHost.paused()", "tweetHost.resumed()"),
                 "simulator/android/app/src/main/AndroidManifest.xml": (
                     "android.permission.INTERNET", ".TweetActivity"),
             }
+            engine_activity = "simulator/android/app/src/main/java/org/catsystem2/player/PlayerEngineActivity.java"
+            if engine_activity in blobs:
+                android_sources[engine_activity] = (
+                    "new AndroidTweetHost", "AndroidTweetHost host = tweetHost", "host.close()",
+                    "tweetHost.paused()", "tweetHost.resumed()",
+                )
+            else:
+                android_sources["simulator/android/app/src/main/java/org/catsystem2/player/PlayerActivity.java"] = (
+                    "new AndroidTweetHost", "tweetHost.close()", "tweetHost.paused()", "tweetHost.resumed()",
+                )
             for path, tokens in android_sources.items():
                 text = blobs[path].decode("utf-8-sig")
                 if not all(token in text for token in tokens):
@@ -2002,8 +2041,7 @@ def source_kind(arm: Arm | None) -> str:
         return "explicit-unimplemented" if arm and arm.values is not None else "unmapped"
     compact = re.sub(r"\s+", "", arm.body)
     if compact.startswith("reserved_native::call("):
-        # analyze() independently checks the complete generated table and its
-        # exact-PE byte proofs; moving constants into a table is not behavior.
+        # analyze() validates the structural gate and historical sample proofs.
         return "constant-return-only"
     if re.fullmatch(r"Ok\(NativeReturn::(?:Continue|Value\(0\))\)", compact):
         return "constant-return-only"
@@ -2012,36 +2050,29 @@ def source_kind(arm: Arm | None) -> str:
     return "source-behavior"
 
 
-def reserved_constant_bindings(blobs: dict[str, bytes]) -> dict[int, list[dict]]:
-    """Inspect the actual generated dispatch and full local constant proofs."""
+def reserved_constant_bindings(blobs: dict[str, bytes], source: RustSource) -> dict[int, list[dict]]:
+    """Validate the reserved dispatch and historical sample constant proofs."""
     path = "simulator/crates/desktop/src/reserved_native.rs"
+    table_path = "simulator/crates/runtime/src/native_table.rs"
     report_path = "reports/reserved_native_contracts_20261117.json"
-    if path not in blobs or report_path not in blobs:
-        raise ValueError("reserved native dispatcher lacks its exact-PE byte evidence")
-    text = blobs[path].decode("utf-8-sig")
-    mask = rust_mask(text)
-    if not all(token in mask for token in ("let result = match sha256", "result.ok_or(ScriptError::UnimplementedNativeCall")):
-        raise ValueError("reserved native dispatcher lost its identity/result gate")
-    actual = {}
-    pattern = r"([0-9\s|]+)\s*=>\s*Some\(NativeReturn::(Continue|Value\((\d+)\))\)\s*,"
-    for found in re.finditer(r'"([0-9a-f]{64})"\s*=>\s*match\s+index\s*\{', text):
-        opening = found.end() - 1
-        closing = matching(mask, opening)
-        payload = mask[opening + 1:closing]
-        records = {}
-        for entry in re.finditer(pattern, payload):
-            for index in numbers(entry[1]) or set():
-                if index in records:
-                    raise ValueError("duplicate reserved native outcome")
-                records[index] = (2, None) if entry[2] == "Continue" else (1, int(entry[3]))
-        residue = re.sub(pattern, "", payload)
-        if re.sub(r"_\s*=>\s*None\s*,?", "", residue).strip() or found[1] in actual:
-            raise ValueError("reserved native table contains unreviewed receiver behavior")
-        actual[found[1]] = records
+    mask = rust_mask(blobs[path].decode("utf-8-sig"))
+    table_source = rust_mask(blobs[table_path].decode("utf-8-sig"))
+    if (not all(token in mask for token in ("table.constant(index)", "constant.native_return()",
+                                           "ok_or(ScriptError::UnimplementedNativeCall"))
+            or not all(token in table_source for token in ("x86_image_base(data)", "starts_with(VM_TABLE_SETTER)",
+                                                          "constant_stub(body)"))
+            or "OrdinaryNativeTable::from_pe(&bytes)" not in source.mask):
+        raise ValueError("reserved native dispatcher lost its registered-table/body gate")
+    indices = set().union(*(arm.values or set() for arm in source.arms
+        if "reserved_native::call" in rust_mask(arm.body)
+        and "ordinary_native_table.as_ref()" in rust_mask(arm.body)))
+    if not indices:
+        raise ValueError("no reserved native slots forward the registered table")
+
     evidence = json.loads(blobs[report_path])
-    expected, bindings = {}, defaultdict(list)
+    bindings = defaultdict(list)
     for profile in evidence["profiles"]:
-        selected = {}
+        selected = set()
         for row in profile["slots"]:
             constant = row["constant"]
             status, value = constant["callback_status"], constant["output_dword"]
@@ -2051,17 +2082,27 @@ def reserved_constant_bindings(blobs: dict[str, bytes]) -> dict[int, list[dict]]
                         + bytes.fromhex("b801000000c21000") if status == 1 else None)
             if proof != template or hashlib.sha256(proof).hexdigest() != constant["complete_stub_sha256"]:
                 raise ValueError("reserved native proof is not a complete recognized function")
-            selected[row["index"]] = (status, value)
-            bindings[row["index"]].append({
+            index = row["index"]
+            if index in selected:
+                raise ValueError("duplicate reserved native sample proof")
+            selected.add(index)
+            bindings[index].append({
                 "pe_sha256": profile["sha256"], "entry_rva": row["entry_rva"],
                 "callback_status": status, "output_dword": value,
                 "proof_sha256": constant["complete_stub_sha256"],
                 "status": "exact-local-constant-bytes-not-full-game-equivalence",
             })
-        expected[profile["sha256"]] = selected
-    if actual != expected or not actual:
-        raise ValueError("reserved native source outcomes differ from exact-PE evidence")
+        if selected != indices:
+            raise ValueError("reserved native source slots differ from historical sample evidence")
+    if not bindings:
+        raise ValueError("reserved native dispatcher lacks historical sample evidence")
     return dict(bindings)
+
+
+def logging_host_source(data: bytes) -> RustSource:
+    text = data.decode("utf-8-sig")
+    name = "dispatch_kcs_native" if re.search(r"\bfn\s+dispatch_kcs_native\s*\(", text) else "call"
+    return RustSource(text, call_function=name)
 
 
 def analyze(root: Path) -> dict:
@@ -2119,7 +2160,7 @@ def analyze(root: Path) -> dict:
     blobs = {name: (root / name).read_bytes() for name in paths}
     hashes = {name: hashlib.sha256(data).hexdigest() for name, data in blobs.items()}
     archived_sources = archive_source_blobs(root, blobs, hashes)
-    source = RustSource(blobs[DESKTOP].decode("utf-8-sig"))
+    source = logging_host_source(blobs[DESKTOP])
     helper_sources = {name: source for name in source.functions}
     for path in paths:
         if path.startswith("simulator/crates/desktop/src/") and path != DESKTOP:
@@ -2128,7 +2169,7 @@ def analyze(root: Path) -> dict:
             for name in helper_source.functions:
                 helper_sources.setdefault(name, helper_source)
     overlays = external_dispatches(root, source, blobs)
-    reserved_bindings = reserved_constant_bindings(blobs)
+    reserved_bindings = reserved_constant_bindings(blobs, source)
     execution_evidence = runtime_execution_evidence(source, helper_sources)
     audit = json.loads(blobs[AUDIT])
     ledger = json.loads(blobs[LEDGER])
@@ -2161,7 +2202,7 @@ def analyze(root: Path) -> dict:
                   matching_arms[0] if matching_arms else None)
         kind = source_kind(active)
         if active and "reserved_native::call" in rust_mask(active.body) and index not in reserved_bindings:
-            raise ValueError("reserved native call has no exact outcome binding")
+            raise ValueError("reserved native call has no historical sample proof")
         helper_names = helpers(active) if active else []
         if index == 25:
             # The shared 25/26 arm selects integer parsing for 25.
@@ -2231,7 +2272,7 @@ def analyze(root: Path) -> dict:
         if len(tables) > 1:
             notes.append("Numeric slot occurs in multiple reference host tables. Aggregate observations cannot establish which table was used.")
         if kind == "constant-return-only":
-            notes.append("Exact local constant outcomes are bound to identified PE bytes; unknown identities are rejected."
+            notes.append("The registered ordinary table and complete callback body determine the outcome. The archived PE bindings are sample evidence."
                          if index in reserved_bindings else
                          "Only a fixed status/value is returned. Baseline reserved/no-op semantics require version-specific evidence.")
         if kind == "version-sensitive-constant":

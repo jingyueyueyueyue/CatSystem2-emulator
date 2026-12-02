@@ -118,6 +118,14 @@ pub fn eval_expression(source: &[u8], state: &mut ExpressionState) -> Result<i32
 }
 
 pub fn eval_expression_parameter(source: &[u8], state: &mut ExpressionState) -> Result<i32> {
+    eval_parameter(source, state, false)
+}
+
+fn eval_parameter(
+    source: &[u8],
+    state: &mut ExpressionState,
+    allow_incomplete_comma: bool,
+) -> Result<i32> {
     if source.len() > MAX_EXPRESSION_BYTES {
         return Err(expression_error(0, "expression is too long"));
     }
@@ -127,14 +135,44 @@ pub fn eval_expression_parameter(source: &[u8], state: &mut ExpressionState) -> 
     {
         return Ok(0);
     }
-    eval_expression_fallback_with_text(source.strip_suffix(b"%").unwrap_or(source), state)
+    let scalar = source.strip_suffix(b"%").unwrap_or(source);
+    evaluate_root(&parse_fallback_with_text(scalar, allow_incomplete_comma)?, state)
 }
 
 pub fn eval_kcs_expression_parameter(source: &[u8], state: &mut ExpressionState) -> Result<i32> {
-    match eval_expression_parameter(source, state) {
+    // Native 213 treats a standalone list of channel numbers, such as
+    // `[0,1]` in a CST sound command, as zero in a scalar expression.
+    let scalar = source.strip_suffix(b"%").unwrap_or(source);
+    let parameter = scalar.trim_ascii();
+    if source.len() <= MAX_EXPRESSION_BYTES
+        && let Some(items) = parameter.strip_prefix(b"[").and_then(|tail| tail.strip_suffix(b"]"))
+        && items.contains(&b',')
+        && items.split(|&byte| byte == b',').all(|item| {
+            let item = item.trim_ascii();
+            let digits = item.strip_prefix(b"-").or_else(|| item.strip_prefix(b"+")).unwrap_or(item);
+            !digits.is_empty() && digits.iter().all(u8::is_ascii_digit)
+        })
+    {
+        return Ok(0);
+    }
+    match eval_parameter(source, state, true) {
         // Native 213 returns zero on a bracket mismatch, including fragments
         // such as `[2` and `3]` from an earlier comma-delimited split.
         Err(ScriptError::InvalidExpression { message, .. }) if message == UNMATCHED_BRACKET => Ok(0),
+        // Native 213 returns zero for incomplete equality conditions in CST.
+        Err(ScriptError::InvalidExpression { offset, message })
+            if message == "expression operand is missing" && scalar[offset..].starts_with(b"==") =>
+        {
+            Ok(0)
+        }
+        // A leading slash or comma can be a standalone command parameter.
+        Err(ScriptError::InvalidExpression { offset, message })
+            if message == "expression operand is missing"
+                && matches!(scalar.get(offset), Some(b'/' | b','))
+                && scalar[..offset].trim_ascii().is_empty() =>
+        {
+            Ok(0)
+        }
         result => result,
     }
 }
@@ -143,6 +181,10 @@ pub(crate) fn eval_expression_fallback_with_text(
     source: &[u8],
     state: &mut ExpressionState,
 ) -> Result<i32> {
+    evaluate_root(&parse_fallback_with_text(source, false)?, state)
+}
+
+fn parse_fallback_with_text(source: &[u8], allow_incomplete_comma: bool) -> Result<Node> {
     if source.len() > MAX_EXPRESSION_BYTES {
         return Err(expression_error(0, "expression is too long"));
     }
@@ -157,17 +199,17 @@ pub(crate) fn eval_expression_fallback_with_text(
         } else if matches!(byte, b'"' | b'\'') {
             quote = Some(byte);
         } else if byte >= 0x80 {
-            return Ok(0);
+            return Ok(Node::Number(0));
         }
     }
-    eval_expression_fallback(source, state)
+    FallbackParser::parse(source, allow_incomplete_comma)
 }
 
 pub fn eval_expression_fallback(source: &[u8], state: &mut ExpressionState) -> Result<i32> {
     if source.len() > MAX_EXPRESSION_BYTES {
         return Err(expression_error(0, "expression is too long"));
     }
-    let node = FallbackParser::parse(source)?;
+    let node = FallbackParser::parse(source, false)?;
     evaluate_root(&node, state)
 }
 
@@ -475,6 +517,11 @@ impl Parser<'_> {
                     ));
                 }
                 node
+            } else if prefix == b'\\'
+                && self.source.get(self.position)
+                    .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
+            {
+                self.primary()?
             } else {
                 Node::Number(self.number(false)?)
             };
@@ -605,7 +652,7 @@ enum Previous {
 struct FallbackParser;
 
 impl FallbackParser {
-    fn parse(source: &[u8]) -> Result<Node> {
+    fn parse(source: &[u8], allow_incomplete_comma: bool) -> Result<Node> {
         let mut cursor = 0;
         let mut values = Vec::new();
         let mut operators = Vec::<(FallbackOperator, usize)>::new();
@@ -622,6 +669,14 @@ impl FallbackParser {
             }
             let at = cursor;
             let byte = source[cursor];
+            if allow_incomplete_comma && matches!(byte, b',' | b')') {
+                // Supply the missing operand inside its group so comma still
+                // produces zero and surrounding arithmetic can use that result.
+                let previous_byte = source[..at].trim_ascii_end().last();
+                if matches!((byte, previous_byte), (b',', None | Some(b'(')) | (b')', Some(b','))) {
+                    values.push(Node::Number(0));
+                }
+            }
             if byte.is_ascii_digit() {
                 let mut parser = Parser {
                     source,
@@ -739,6 +794,9 @@ impl FallbackParser {
             operators.push((operator, at));
             previous = Previous::Operator;
         }
+        if allow_incomplete_comma && source.trim_ascii_end().last() == Some(&b',') {
+            values.push(Node::Number(0));
+        }
         while let Some((operator, at)) = operators.pop() {
             if matches!(operator, FallbackOperator::Open(_)) {
                 return Err(expression_error(at, UNMATCHED_BRACKET));
@@ -798,6 +856,18 @@ mod tests {
     }
 
     #[test]
+    fn fes_local_access_accepts_a_named_index_like_the_original_evaluator() {
+        let mut state = ExpressionState::new(1);
+        state.local[0] = 77;
+        assert_eq!(eval_expression(br"\b_pos", &mut state).unwrap(), 77);
+        assert_eq!(eval_expression_fallback(br"\b_pos = 17", &mut state).unwrap(), 17);
+        assert_eq!(eval_expression(br"2+\b_pos", &mut state).unwrap(), 19);
+        state.named.entry("slot".into()).or_default().insert(0, 4);
+        state.local[4] = 23;
+        assert_eq!(eval_expression(br"\slot*2", &mut state).unwrap(), 46);
+    }
+
+    #[test]
     fn expression_reports_invalid_indices_and_division() {
         let mut state = ExpressionState::new(1);
         assert!(matches!(
@@ -854,5 +924,63 @@ mod tests {
         assert_eq!(state.shared[0], 0);
         assert_eq!(eval_kcs_expression_parameter(b"(2+3)", &mut state).unwrap(), 5);
         assert!(eval_kcs_expression_parameter(b"$1", &mut state).is_err());
+    }
+
+    #[test]
+    fn kcs_expression_parameters_tolerate_division_without_a_left_operand() {
+        let mut state = ExpressionState::new(1);
+        for parameter in [b"/s".as_slice(), b"/1", b" /s"] {
+            assert_eq!(eval_kcs_expression_parameter(parameter, &mut state).unwrap(), 0);
+            assert!(eval_expression_parameter(parameter, &mut state).is_err());
+        }
+        assert_eq!(state.shared[0], 0);
+        assert_eq!(eval_kcs_expression_parameter(b"4/2", &mut state).unwrap(), 2);
+    }
+
+    #[test]
+    fn kcs_empty_equality_condition_is_false_for_both_rhs_values() {
+        let mut state = ExpressionState::new(1);
+        for parameter in [b"  == 1 ".as_slice(), b"  == 0 ", b"(  == 1 )", b"(  == 0 )", b"0 =="] {
+            assert!(matches!(eval_kcs_expression_parameter(parameter, &mut state), Ok(0)), "{parameter:?}");
+            assert!(eval_expression_parameter(parameter, &mut state).is_err());
+        }
+        assert_eq!(eval_kcs_expression_parameter(b"0 == 0", &mut state).unwrap(), 1);
+    }
+
+    #[test]
+    fn kcs_expression_parameters_accept_incomplete_comma_fragments() {
+        let mut state = ExpressionState::new(1);
+        for parameter in [
+            b",1".as_slice(), b",", b" ,1+2", b",($0=7)", b",,1", b"3,", b"3, %", b"($0=7),",
+        ] {
+            assert_eq!(eval_kcs_expression_parameter(parameter, &mut state).unwrap(), 0);
+            assert!(eval_expression_parameter(parameter, &mut state).is_err());
+        }
+        for (parameter, expected) in [
+            (b"(,1)*1080/720".as_slice(), 0),
+            (b"2+( ,1)*1080/720", 2),
+            (b"7+($0=6, )*2", 7),
+            (b"1+(,)+2", 3),
+        ] {
+            assert_eq!(eval_kcs_expression_parameter(parameter, &mut state).unwrap(), expected);
+            assert!(eval_expression_parameter(parameter, &mut state).is_err());
+        }
+        assert_eq!(state.shared[0], 0);
+    }
+
+    #[test]
+    fn kcs_expression_parameters_accept_standalone_channel_lists() {
+        let mut state = ExpressionState::new(1);
+        state.shared[0] = 9;
+        state.named.entry("channel".into()).or_default().insert(1, 7);
+        let original = state.clone();
+
+        for selector in [b"[0,1]".as_slice(), b" [2, -3, +4]%"] {
+            assert_eq!(eval_kcs_expression_parameter(selector, &mut state).unwrap(), 0);
+        }
+        assert!(eval_kcs_expression_parameter(b"[0,]", &mut state).is_err());
+        assert!(eval_expression_parameter(b"[0,1]", &mut state).is_err());
+        assert_eq!(eval_kcs_expression_parameter(b"channel[1]", &mut state).unwrap(), 7);
+        assert_eq!(state, original);
     }
 }

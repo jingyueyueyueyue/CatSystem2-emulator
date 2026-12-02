@@ -20,6 +20,9 @@ use super::{
 pub(crate) mod checkpoint;
 #[path = "fes_platform_state.rs"]
 mod state;
+#[path = "fes_gallery_tables.rs"]
+mod gallery_tables;
+pub(super) use gallery_tables::apply_tone;
 
 #[derive(Default, cs2_runtime::graph_serde::Serialize, cs2_runtime::graph_serde::Deserialize)]
 #[serde(crate = "cs2_runtime::graph_serde")]
@@ -29,6 +32,8 @@ pub(super) struct FesTaskPlatform {
     #[serde(skip)]
     pub(crate) save_panels: super::fes_save_panel::FesSavePanelStore,
     objects: BTreeMap<(u32, Vec<u8>, i32), ObjectBinding>,
+    #[serde(skip)]
+    gallery_tables: gallery_tables::TableCache,
     #[serde(skip)]
     image_masks: BTreeMap<(u32, String), u8>,
     button_records: BTreeMap<(u32, usize, i32), ButtonRecordState>,
@@ -165,6 +170,8 @@ struct ObjectBinding {
     key: String,
     kind: Vec<u8>,
     child: Option<u32>,
+    #[serde(default)]
+    gallery: gallery_tables::BankState,
 }
 
 #[derive(Clone, cs2_runtime::graph_serde::Serialize)]
@@ -174,10 +181,14 @@ struct ButtonProperties {
     syskey: i32,
     raw_type: u32,
     locked_position: Option<[f32; 2]>,
+    #[serde(default)]
+    draggable: bool,
 }
 
 impl Default for ButtonProperties {
-    fn default() -> Self { Self { enabled: 1, syskey: -1, raw_type: 0, locked_position: None } }
+    fn default() -> Self {
+        Self { enabled: 1, syskey: -1, raw_type: 0, locked_position: None, draggable: false }
+    }
 }
 
 impl<'de> cs2_runtime::graph_serde::Deserialize<'de> for ButtonProperties {
@@ -200,6 +211,7 @@ impl<'de> cs2_runtime::graph_serde::Deserialize<'de> for ButtonProperties {
                     syskey: sequence.next_element()?.ok_or_else(|| A::Error::invalid_length(1, &self))?,
                     raw_type: sequence.next_element()?.ok_or_else(|| A::Error::invalid_length(2, &self))?,
                     locked_position: sequence.next_element()?.unwrap_or_default(),
+                    draggable: sequence.next_element()?.unwrap_or_default(),
                 })
             }
         }
@@ -300,7 +312,7 @@ pub(crate) fn bind_save_panel_layers(host: &mut LoggingHost<'_>, owner: u32) -> 
                 bail!("SAVEPANEL platform identity is owned by another consumer");
             }
         } else {
-            platform.objects.insert(identity, ObjectBinding { key, kind: b"SAVEPANEL".to_vec(), child: None });
+            platform.objects.insert(identity, ObjectBinding { key, kind: b"SAVEPANEL".to_vec(), child: None, gallery: Default::default() });
         }
     }
     Ok(())
@@ -491,12 +503,93 @@ impl super::fes_tasks::FesTaskStore {
     }
 }
 
+const BASE_IMAGE_LIST_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_IMAGE_LIST_BYTES: u64 = 512 * 1024 * 1024;
+// A 24x24 grid of 256x256 RGBA8 tiles can be entirely offscreen.
+const BASE_OFFSCREEN_BYTES: u64 = 144 * 1024 * 1024;
+const BASE_RETAINED_FRAME_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_RETAINED_FRAME_BYTES: u64 = 1024 * 1024 * 1024;
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct ImageListMemory {
+    // The host samples available RAM at game open. A zero sample authorizes
+    // only the baseline used when the host has no memory measurement.
+    available_bytes: u64,
+}
+
+impl ImageListMemory {
+    pub(super) fn new(available_bytes: u64) -> Self {
+        Self { available_bytes }
+    }
+
+    pub(super) fn limit(&self) -> u64 {
+        (self.available_bytes / 8).clamp(BASE_IMAGE_LIST_BYTES, MAX_IMAGE_LIST_BYTES)
+    }
+
+    pub(super) fn offscreen_limit(&self) -> u64 {
+        self.limit().max(BASE_OFFSCREEN_BYTES)
+    }
+
+    pub(super) fn retained_frame_limit(&self) -> usize {
+        // A source and its writable wrapper share pixels until the first write.
+        // Reserve for both, with a floor that also covers full-screen image sets.
+        (self.available_bytes / 4).clamp(BASE_RETAINED_FRAME_BYTES, MAX_RETAINED_FRAME_BYTES) as usize
+    }
+
+    #[cfg(windows)]
+    pub(super) fn for_windows_host() -> Self {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+        let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+            return Self::default();
+        }
+        Self::new(status.ullAvailPhys)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn retained_frame_budget_has_a_stable_floor_and_scales_with_available_memory() {
+    const MIB: u64 = 1024 * 1024;
+    for available in [0, 768 * MIB, 1200 * MIB] {
+        assert_eq!(ImageListMemory::new(available).retained_frame_limit(), 512 * MIB as usize);
+    }
+    assert_eq!(ImageListMemory::default().retained_frame_limit(), 512 * MIB as usize);
+    assert_eq!(ImageListMemory::new(3 * 1024 * MIB).retained_frame_limit(), 768 * MIB as usize);
+    assert_eq!(ImageListMemory::new(u64::MAX).retained_frame_limit(), 1024 * MIB as usize);
+}
+
 impl LoggingHost<'_> {
+    pub(super) fn allocate_fes_image_list(&self, id: u32, [width, height]: [u32; 2]) -> Result<RgbaFrame> {
+        let limit = self.data_services.image_list_memory.limit();
+        let bytes = (u64::from(width) * u64::from(height))
+            .checked_mul(4)
+            .with_context(|| format!("image-list dimensions {width}×{height} overflow the RGBA8 size"))?;
+        let mut other_bytes = 0u64;
+        let mut uses_extended_budget = bytes > BASE_IMAGE_LIST_BYTES;
+        for (&other, list) in &self.data_services.tasks.fes.platform.lists {
+            if other == id {
+                continue;
+            }
+            let [width, height] = list.size.map(u64::from);
+            let bytes = width.saturating_mul(height).saturating_mul(4);
+            uses_extended_budget |= bytes > BASE_IMAGE_LIST_BYTES;
+            other_bytes = other_bytes.saturating_add(bytes);
+        }
+        if uses_extended_budget && other_bytes.saturating_add(bytes) > limit {
+            bail!("image list {width}×{height} needs {bytes} bytes with {other_bytes} bytes already in use (session budget {limit} bytes)");
+        }
+        RgbaFrame::blank_native_rgba8(width, height, limit as usize)
+            .with_context(|| format!("allocate {width}×{height} FES image list"))
+    }
+
     pub(super) fn initialize_fes_image_list(&mut self, id: u32, width: u32, height: u32) -> Result<()> {
         if self.scene_nodes.get(&id).is_none_or(|node| node.kind != 15) {
             bail!("image-list initialization requires a live type-15 task");
         }
-        let frame = blank(width, height)?;
+        let frame = self.allocate_fes_image_list(id, [width, height])?;
         super::list_native::clear_entries(self, id)?;
         let size = self.canvas.as_ref().map(|canvas| [canvas.width(), canvas.height()])
             .context("type-15 base plane needs a render context")?;
@@ -506,7 +599,7 @@ impl LoggingHost<'_> {
             .map(|old| (old.enabled, old.submit, old.force, old.base_plane))
             .unwrap_or((enabled, submit, force, None));
         if let Some(old) = old { self.release_image_wrapper(old.output)?; }
-        let output = self.register_image_wrapper(frame, false)?;
+        let output = self.register_image_list_wrapper(frame)?;
         self.data_services.tasks.fes.platform.lists.insert(id, ImageList {
             output, size: [width, height], offset: [0; 2], base_plane,
             enabled, submit, force, layers: BTreeMap::new(),
@@ -630,6 +723,19 @@ fn prepare_input(
         node.size = [size[0] as f32, size[1] as f32];
     }
     Ok(true)
+}
+
+pub(super) fn delete_background_button(host: &mut LoggingHost<'_>, owner: u32) -> Result<()> {
+    let Some(button) = host.data_services.tasks.fes.platform.auxiliary_button(owner) else {
+        return Ok(());
+    };
+    host.receive_input_button_command(
+        cs2_runtime::TaskCommand { target: button as i32, sender: owner as i32, code: 3, data: [0; 3] },
+        &mut Default::default(), &mut 0, 1,
+    )?;
+    host.data_services.tasks.fes.platform.low_buttons.remove(&owner);
+    host.mark_input_geometry_dirty();
+    Ok(())
 }
 
 fn send_message(host: &mut LoggingHost<'_>, target: u32, message: [u32; 4]) -> Result<bool> {
@@ -807,7 +913,7 @@ pub(super) fn plan_bank_release(
                     bail!("FES DRAW delete has no live snapshot/transition owner");
                 }
             }
-            b"IMAGE" | b"CIMAGE" | b"DIFIMAGE" | b"BUTTON" | b"CPLANE" | b"PLANE" => {
+            b"IMAGE" | b"CIMAGE" | b"DIFIMAGE" | b"BUTTON" | b"CPLANE" | b"PLANE" | b"BGTABLE2" | b"CHTABLE2" | b"CHTABLE3" => {
                 let platform = &host.data_services.tasks.fes.platform;
                 let binding = platform.objects.get(&identity)
                     .context("FES delete has no live graphics binding")?;
@@ -956,7 +1062,7 @@ fn graphics_delete_command(
     let (name, index) = super::fes_media::split_target(&source, host.text_encoding)?;
     let Some(object) = driver.adapter.object(name).filter(|object| matches!(
         object.definition.kind_name.as_slice(),
-        b"PLANE" | b"CPLANE" | b"IMAGE" | b"CIMAGE" | b"BUTTON" | b"SAVEPANEL",
+        b"PLANE" | b"CPLANE" | b"IMAGE" | b"CIMAGE" | b"BUTTON" | b"SAVEPANEL" | b"BGTABLE2" | b"CHTABLE2" | b"CHTABLE3",
     )) else { return Ok(false); };
     let count = object.definition.bank_count as i32;
     let bank = index.map(|source| driver.evaluate_parameter(source, command.context.current, shared)).transpose()?;
@@ -1026,6 +1132,9 @@ fn apply_effect(
     }
     match effect {
         FesDriverEffect::Command(command) => {
+            if gallery_tables::apply_command(host, view, runtime, driver, command, shared)? {
+                return Ok(true);
+            }
             if graphics_delete_command(host, view, runtime, driver, command, shared)? {
                 return Ok(true);
             }
@@ -1357,7 +1466,7 @@ fn fes_preload_routes_literal_names_and_allows_misses() {
     std::fs::create_dir(&root).unwrap();
     let fixture = Fixture(root);
     std::fs::create_dir(fixture.0.join("image")).unwrap();
-    std::fs::write(fixture.0.join("startup.xml"), b"<document><INT><int00><name>image</name><int>image.int</int><ext>hg3</ext><dir>image</dir></int00></INT></document>").unwrap();
+    std::fs::write(fixture.0.join("startup.xml"), b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><document><INT><int00><name>image</name><int>image.int</int><ext>hg3</ext><dir>image</dir></int00></INT></document>").unwrap();
     std::fs::write(fixture.0.join("image/window art.hg3"), b"raw bytes").unwrap();
     std::fs::write(fixture.0.join("image/empty.hg3"), []).unwrap();
     let resources = ResourceIndex::scan(&fixture.0).unwrap();
@@ -1383,7 +1492,11 @@ fn button_property_command(
 ) -> Result<bool> {
     let Some(verb) = command.parameters.get(1) else { return Ok(false); };
     let lock = verb.eq_ignore_ascii_case(b"lock");
-    if !lock && !verb.eq_ignore_ascii_case(b"enable") {
+    let enable = verb.eq_ignore_ascii_case(b"enable");
+    let drag = verb.eq_ignore_ascii_case(b"drag");
+    let setact = verb.eq_ignore_ascii_case(b"setact");
+    let keyblock = verb.eq_ignore_ascii_case(b"keyblock");
+    if !lock && !enable && !drag && !setact && !keyblock {
         return Ok(false);
     }
     let source = object_command_target(command)?;
@@ -1412,6 +1525,63 @@ fn button_property_command(
         Some(bank) if bank >= 0 => vec![bank],
         _ => Vec::new(),
     };
+    if drag {
+        let value = command.parameters.get(2)
+            .map(|source| driver.evaluate_parameter(source, 0, shared))
+            .transpose()?.unwrap_or(0);
+        for bank in banks {
+            if driver.adapter.object_bank(name, bank as usize).is_none() { continue; }
+            let identity = (view.id, name.to_vec(), bank);
+            if let Some(properties) = host.data_services.tasks.fes.platform.button_properties.get_mut(&identity) {
+                properties.draggable = value != 0;
+            }
+        }
+        return Ok(true);
+    }
+    if setact {
+        if let Some(&bank) = banks.first()
+            && driver.adapter.object_bank(name, bank as usize).is_some()
+        {
+            let target = navigation_binding(host, view.id, name, bank)
+                .map(|(actual, _, _)| actual)
+                .unwrap_or_else(|| FesDriverTarget {
+                    name: name.to_vec(),
+                    bank,
+                    default_group: None,
+                    value: -1,
+                });
+            driver.set_focus(Some(target.clone()));
+            host.data_services
+                .messages
+                .fes_button_controllers
+                .entry(view.id)
+                .or_default()
+                .focus = Some(target);
+        }
+        return Ok(true);
+    }
+    if keyblock {
+        let block = command.parameters.get(2)
+            .map(|source| driver.evaluate_parameter(source, 0, shared))
+            .transpose()?.unwrap_or(-1);
+        let col = command.parameters.get(3)
+            .map(|source| driver.evaluate_parameter(source, 0, shared))
+            .transpose()?.unwrap_or(0);
+        let row = command.parameters.get(4)
+            .map(|source| driver.evaluate_parameter(source, 0, shared))
+            .transpose()?.unwrap_or(0);
+        for bank in banks {
+            if driver.adapter.object_bank(name, bank as usize).is_none() { continue; }
+            let target = FesDriverTarget {
+                name: name.to_vec(),
+                bank,
+                default_group: None,
+                value: -1,
+            };
+            driver.set_keyblock_binding(command.offset, target.parameter(), block, [col, row]);
+        }
+        return Ok(true);
+    }
     if lock {
         let value = command.parameters.get(2).map(|source| driver.evaluate_parameter(source, 0, shared))
             .transpose()?.unwrap_or(0);
@@ -1538,7 +1708,7 @@ fn create_objects(
                 }
                 Some(host.create_task_object(2, view.id, definition.name.as_slice(), b"")?)
             }
-            b"IMAGE" | b"CIMAGE" | b"DIFIMAGE" | b"BUTTON" => {
+            b"IMAGE" | b"CIMAGE" | b"DIFIMAGE" | b"BUTTON" | b"BGTABLE2" | b"CHTABLE2" | b"CHTABLE3" => {
                 runtime.media.insert(
                     key.clone(),
                     blank_layer(key.clone(), String::from_utf8_lossy(kind).into_owned()),
@@ -1562,6 +1732,7 @@ fn create_objects(
                 key,
                 kind: kind.to_vec(),
                 child,
+                gallery: Default::default(),
             },
         );
         if kind == b"BUTTON" {
@@ -1602,6 +1773,21 @@ fn initialize_objects(
         (0..object.definition.bank_count as i32).collect()
     };
     let fields = init.columns.len().min(init.values.len());
+    // Some CIMAGE rows put a literal priority in SIZE and an explicit
+    // positive width/height pair in PRI. Correct the transposed fields
+    // before evaluating the row so BASEIMG can use the initialized pixels.
+    let transposed_color_image_columns = driver.adapter.object(raw_name)
+        .filter(|object| object.definition.kind_name == b"CIMAGE")
+        .and_then(|_| {
+            let size = init.columns[..fields].iter().position(|column| column == b"SIZE")?;
+            let priority = init.columns[..fields].iter().position(|column| column == b"PRI")?;
+            let integer = |bytes: &[u8]| std::str::from_utf8(bytes).ok()?.parse::<i32>().ok();
+            integer(&init.values[size])?;
+            let pair = &init.values[priority];
+            let comma = pair.iter().position(|&byte| byte == b',')?;
+            (integer(&pair[..comma])? > 0 && integer(&pair[comma + 1..])? > 0)
+                .then_some((size, priority))
+        });
     let identity = (view.id, init.offset);
     let mut cursor = *host
         .data_services
@@ -1631,7 +1817,7 @@ fn initialize_objects(
         let child = binding.child;
         if !matches!(
             kind.as_slice(),
-            b"PLANE" | b"CPLANE" | b"IMAGE" | b"CIMAGE" | b"DIFIMAGE" | b"BUTTON"
+            b"PLANE" | b"CPLANE" | b"IMAGE" | b"CIMAGE" | b"DIFIMAGE" | b"BUTTON" | b"BGTABLE2" | b"CHTABLE2" | b"CHTABLE3"
         ) {
             bail!(
                 "FES initialization of {} needs its dedicated object platform",
@@ -1639,7 +1825,12 @@ fn initialize_objects(
             );
         }
         let column = init.columns[field].as_slice();
-        let value = init.values[field].as_slice();
+        let value_field = match transposed_color_image_columns {
+            Some((size, priority)) if field == size => priority,
+            Some((size, priority)) if field == priority => size,
+            _ => field,
+        };
+        let value = init.values[value_field].as_slice();
         let button_field = kind == b"BUTTON" && matches!(column, b"ENABLE" | b"SYSKEY" | b"TYPE");
         if button_field {
             let value = driver.evaluate_parameter(value, 0, shared)?;
@@ -1700,13 +1891,16 @@ fn initialize_objects(
                     _ => bail!("FES MASK channel {channel} is outside 0..=4"),
                 }
             }
-            b"BTYPE" if matches!(kind.as_slice(), b"IMAGE" | b"BUTTON" | b"CIMAGE") => {
+            b"TABLE" if gallery_tables::is_gallery_kind(&kind) => {
+                gallery_tables::initialize_table(host, &kind, value)?;
+            }
+            b"BTYPE" if matches!(kind.as_slice(), b"IMAGE" | b"BUTTON" | b"CIMAGE") || gallery_tables::is_gallery_kind(&kind) => {
                 let mode = driver.evaluate_parameter(value, 0, shared)?;
                 let layer = runtime.media.get_mut(&key)
                     .context("BTYPE used on an absent image bank")?;
                 layer.source.btype = mode;
             }
-            b"TYPE" if kind == b"IMAGE" => {
+            b"TYPE" if kind == b"IMAGE" || gallery_tables::is_gallery_kind(&kind) => {
                 driver.evaluate_parameter(value, 0, shared)?;
             }
             b"IDN" if matches!(kind.as_slice(), b"IMAGE" | b"BUTTON") => {
@@ -1848,6 +2042,7 @@ fn finish_task_media_inner(
         {
             let _detail = super::perf_detail::SlowTask::new(view.id, || 34, "fes_image_sources");
             super::fes_media::update_image_sources(host, view, runtime)?;
+            gallery_tables::update_characters(host, view, runtime)?;
         }
         let _detail = super::perf_detail::SlowTask::new(view.id, || 34, "fes_image_animation");
         if !runtime.prepare_driver_animations(host, view)? {
@@ -2137,17 +2332,6 @@ pub(super) fn register_region(
     Ok(())
 }
 
-fn blank(width: u32, height: u32) -> Result<RgbaFrame> {
-    let size = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|size| size.checked_mul(4))
-        .filter(|&size| size <= 64 * 1024 * 1024)
-        .context("FES image-list size exceeds 64 MiB")?;
-    Ok(RgbaFrame::from_native_rgba8(
-        width, height, vec![0; size], cs2_renderer::FrameMetadata::raster([width, height]),
-    )?)
-}
-
 fn blank_layer(name: String, kind: String) -> FesMediaLayer {
     let clip = (kind == "CIMAGE").then(|| Rect::new(0, 0, 0, 0));
     FesMediaLayer {
@@ -2217,11 +2401,38 @@ mod media_lifecycle_tests {
         test: impl FnOnce(&mut LoggingHost<'_>, &FesTaskView, &mut FesRuntime,
             &mut FesScriptDriver, &mut ExpressionState) -> Result<()>,
     ) -> Result<()> {
+        with_script_sections(&[(b"DEFINE", &[definition]), (b"START", commands)], &[], test)
+    }
+
+    fn with_script_sections(
+        sections: &[(&[u8], &[&[u8]])], files: &[(&str, &[u8])],
+        test: impl FnOnce(&mut LoggingHost<'_>, &FesTaskView, &mut FesRuntime,
+            &mut FesScriptDriver, &mut ExpressionState) -> Result<()>,
+    ) -> Result<()> {
         let directory = std::env::temp_dir().join(format!("cs2-fes-media-{}-{}",
             std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
         std::fs::create_dir(&directory)?;
-        let result = HeadlessPlayer::open_with_save_root(&directory, directory.join("profile"))
-            .and_then(|mut player| player.with_host(|host| {
+        let result = (|| -> Result<()> {
+            for (name, bytes) in files {
+                let path = directory.join(name);
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(path, bytes)?;
+            }
+            let mut player = HeadlessPlayer::open_with_save_root(&directory, directory.join("profile"))?;
+            if directory.join("image").is_dir() {
+                use cs2_runtime::resource_router::{ResourceRouter, ResourceSlot};
+                let mut router = ResourceRouter::default();
+                router.slots[0] = ResourceSlot {
+                    prefix: "image".encode_utf16().collect(),
+                    loose_directory: "image".encode_utf16().collect(),
+                    loose_enabled: true,
+                    archive: None,
+                };
+                player.scan.resources.set_resource_router(router)?;
+            }
+            player.with_host(|host| {
                 let mut offset = 0;
                 let mut section = |header: &[u8], lines: &[&[u8]]| FesSection {
                     header: header.to_vec(),
@@ -2231,11 +2442,12 @@ mod media_lifecycle_tests {
                         line
                     }).collect(),
                 };
-                let document = FesDocument { sections: vec![
-                    section(b"DEFINE", &[definition]), section(b"START", commands),
-                ] };
+                let document = FesDocument { sections: sections.iter().map(|(header, lines)|
+                    section(header, lines)).collect() };
                 let mut driver = FesScriptDriver::new(&document)?;
                 let mut runtime = FesRuntime::new(document);
+                runtime.media.clear();
+                runtime.planes.clear();
                 let mut shared = ExpressionState::default();
                 let id = host.create_task_object(34, 0, b"media test", b"")?;
                 let view = FesTaskView { id, parent: 0, context: Vec::new(), list: None, now: 1, paused: 0 };
@@ -2246,9 +2458,10 @@ mod media_lifecycle_tests {
                     }
                 }
                 test(host, &view, &mut runtime, &mut driver, &mut shared)
-            }));
-        std::fs::remove_dir(&directory)?;
-        result
+            })
+        })();
+        let cleanup = std::fs::remove_dir_all(&directory).map_err(Into::into);
+        result.and(cleanup)
     }
 
     fn command(
@@ -2258,6 +2471,367 @@ mod media_lifecycle_tests {
         let effect = driver.advance(u64::from(view.now), shared, 64)?;
         assert!(matches!(effect, FesDriverEffect::Command(_)), "{effect:?}");
         assert!(apply_effect(host, view, runtime, driver, &effect, shared)?);
+        Ok(())
+    }
+
+    #[test]
+    fn fes_string_table_routes_file_and_writes_shared_string_bytes() -> Result<()> {
+        let legacy = b"002\twrong\r\n007\t\x82\xa0\\nword\tother\tlast\r\n\
+            continuation\r\n\r\n42\nnext\r008\tnew row\t\r\n";
+        let mut archive = b"KIF\0\x01\x00\x00\x00".to_vec();
+        archive.extend_from_slice(b"legacy.csv");
+        archive.resize(72, 0);
+        archive.extend_from_slice(&80u32.to_le_bytes());
+        archive.extend_from_slice(&(legacy.len() as u32).to_le_bytes());
+        archive.extend_from_slice(legacy);
+        with_script_sections(&[
+            (b"DEFINE", &[b"STRTABLE words[2]"]),
+            (b"OBJECT FILE", &[b"words[0] legacy.csv", b"words[1] unicode.csv"]),
+            (b"START", &[
+                b"words get 7 0 400",
+                b"words[$10] get $11 1 401",
+                b"words get 7 2 402",
+                b"words get 1 0 403",
+                b"words get 7 1 404",
+                b"words get 8 0 405",
+                b"words get 8 1 406",
+            ]),
+        ], &[
+            ("config/startup.xml", br#"<?xml version="1.0" encoding="UTF-8"?><document><INT>
+                <int00><name>config</name><int>config.int</int><ext>xml</ext><dir>config</dir></int00>
+                </INT></document>"#),
+            ("config.int", &archive),
+            ("unicode.csv", b"\xef\xbb\xbf007\tfirst\t\xe3\x81\x84\n\xe3\x81\x86"),
+        ], |host, view, runtime, driver, shared| {
+            shared.shared[10] = 1;
+            shared.shared[11] = 7;
+            shared.strings.insert(402, b"old".to_vec());
+            shared.strings.insert(403, b"old".to_vec());
+            for _ in 0..7 {
+                command(host, view, runtime, driver, shared)?;
+            }
+            assert_eq!(shared.strings[&400], b"\x82\xa0\\nword");
+            assert_eq!(shared.strings[&401], b"\xe3\x81\x84\\n\xe3\x81\x86");
+            assert_eq!(shared.strings[&402], b"last\\ncontinuation\\n\\n42\\nnext");
+            assert!(shared.strings[&403].is_empty());
+            assert_eq!(shared.strings[&404], b"other");
+            assert_eq!(shared.strings[&405], b"new row");
+            assert!(shared.strings[&406].is_empty());
+            let origins = &host.data_services.cst_text_origins;
+            assert_eq!(origins.shared(400, &shared.strings[&400]), Some(crate::ScriptTextEncoding::Cp932));
+            assert_eq!(origins.shared(401, &shared.strings[&401]), Some(crate::ScriptTextEncoding::Utf8));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn fes_tips_get_writes_title_and_description_by_id() -> Result<()> {
+        with_script_sections(&[
+            (b"DEFINE", &[b"TIPS tips"]),
+            (b"OBJECT FILE", &[b"tips wordtable.csv"]),
+            (b"START", &[b"tips get $60 40 41", b"tips get 3 40 41"]),
+        ], &[("wordtable.csv", b"ID,Title,Description\r\n002,title,\x82\xa0\\nsecond, third\r\n")],
+        |host, view, runtime, driver, shared| {
+            shared.shared[60] = 2;
+            command(host, view, runtime, driver, shared)?;
+            assert_eq!(shared.strings[&40], b"title");
+            assert_eq!(shared.strings[&41], b"\x82\xa0\\nsecond, third");
+            assert_eq!(host.data_services.cst_text_origins.shared(41, &shared.strings[&41]),
+                Some(crate::ScriptTextEncoding::Cp932));
+            command(host, view, runtime, driver, shared)?;
+            assert!(shared.strings[&40].is_empty());
+            assert!(shared.strings[&41].is_empty());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn fes_bgtable2_queries_enabled_rows_and_exact_variant_cells() -> Result<()> {
+        let commands: &[&[u8]] = &[
+            b"bg[0] max 880",
+            b"bg[0] exist 0 0 881",
+            b"bg[0] exist 0 1 882",
+            b"bg[0] exist 0 2 883",
+            b"bg[0] exist 1 0 884",
+            b"bg[0] exist 2 0 885",
+            b"bg[0] exist -1 0 886",
+            b"bg[0] exist 0 -2 887",
+            b"bg[0] exist 0 -3 888",
+            b"bg[1] max 889",
+            b"bg[1] exist 0 0 890",
+            b"bg[2] max 891",
+        ];
+        with_script_sections(&[
+            (b"DEFINE", &[b"BGTABLE2 bg[2]"]),
+            (b"OBJECT TABLE POS PRI DISP BTYPE TYPE PL", &[b"bg[0] BGList.csv 30,50 10 1 0 0 p"]),
+            (b"OBJECT TABLE", &[b"bg[0] absent.csv", b"bg[1] absent.csv"]),
+            (b"START", commands),
+        ], &[("BGList.csv", b"flag,key,image\r\n\x81\x9b,a,first,\"\",\"third,alt\"\r\n-,disabled,present\r\n\"\x81\x9b\",b,second")],
+        |host, view, runtime, driver, shared| {
+            let layer = &runtime.media["bg[0]"];
+            assert_eq!(layer.position, Point::new(30, 50));
+            assert_eq!(layer.priority, 10);
+            assert!(layer.visible);
+            shared.shared[880..892].fill(-1);
+            for _ in commands { command(host, view, runtime, driver, shared)?; }
+            assert_eq!(shared.shared[880..892], [2, 1, 0, 1, 1, 0, 0, 1, 0, 0, 0, -1]);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn fes_gallery_loads_backgrounds_and_tones_from_game_archives() -> Result<()> {
+        let games = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../games");
+        let cases = [
+            ("\u{30ab}\u{30df}\u{30ab}\u{30bc}", "config.int/bglist.csv", "config.int/bgtone.tbl",
+                "CHTABLE2", "config.int/charlist.set", 1, "bg001a", [100; 3]),
+            ("\u{3053}\u{3053}\u{304b}\u{3089}", "config.int/bglist.csv", "config.int/bgtone.tbl",
+                "CHTABLE2", "config.int/charlist_m.set", 1, "BGA01a", [100; 3]),
+            ("\u{30c4}\u{30ca}\u{30d0}\u{30f3}", "fes.int/BGList.csv", "scene.int/bgtone.tbl",
+                "CHTABLE2", "fes.int/CharList.set", 2, "bg05b1", [101, 95, 91]),
+            ("\u{795d}\u{798f}\u{306e}", "config.int/BGList.csv", "config.int/bgtone.tbl",
+                "CHTABLE2", "config.int/CharList.set", 1, "bg01b1", [101, 97, 91]),
+            ("Happiness", "config.int/BGList.csv", "config.int/bgtone.tbl",
+                "CHTABLE3", "config.int/CharList.cl", 1, "bg01b_19", [100, 94, 91]),
+        ];
+        let Ok(dirs) = std::fs::read_dir(games) else { return Ok(()); };
+        let dirs: Vec<_> = dirs.collect::<std::io::Result<_>>()?;
+        for (prefix, backgrounds, tone_table, kind, characters, variant, expected_file, expected_tone) in cases {
+            let Some(game) = dirs.iter().find(|game| game.file_name().to_string_lossy().starts_with(prefix)) else { continue; };
+            let profile = std::env::temp_dir().join(format!("cs2-fes-gallery-table-{}-{}",
+                std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
+            let result = HeadlessPlayer::open_with_save_root(&game.path(), &profile).and_then(|mut player| player.with_host(|host| {
+                let character_load = if kind == "CHTABLE3" {
+                    "actor load 0 0 0 0"
+                } else {
+                    "actor load 0 0 0 0 0"
+                };
+                let script = format!("#DEFINE\nBGTABLE2 bg\n{kind} actor\n\
+                    #OBJECT TABLE DISP\nbg {backgrounds} 1\nactor {characters} 1\n\
+                    #START\nbg tonetbl {tone_table}\nbg max 880\nbg exist 0 {variant} 881\n\
+                    bg load 0 {variant}\nbg gettonetbl 882 883 884\n\
+                    actor max 885\nactor max 886 0\nactor max 887 0 0 0\n{character_load}\n\
+                    actor tone 50 60 80\nbg load 999 {variant}\nbg gettonetbl 888 889 890\n\
+                    bg tonetbl missing.tbl\nbg gettonetbl 891 892 893\nactor tone 100 100 100\n");
+                let document = crate::fes_tasks::parse_document(script.as_bytes())?;
+                let mut driver = FesScriptDriver::new(&document)?;
+                let mut runtime = FesRuntime::new(document);
+                let mut shared = ExpressionState::default();
+                let id = host.create_task_object(34, 0, b"gallery table test", b"")?;
+                let view = FesTaskView { id, parent: 0, context: Vec::new(), list: None, now: 1, paused: 0 };
+                while let Some(effect) = driver.advance_initialization(&mut shared)? {
+                    if !matches!(effect, FesDriverEffect::Yield) {
+                        super::super::fes_motion::observe(host, &view, &driver, &effect)?;
+                        assert!(apply_effect(host, &view, &mut runtime, &mut driver, &effect, &mut shared)?);
+                    }
+                }
+                for _ in 0..9 { command(host, &view, &mut runtime, &mut driver, &mut shared)?; }
+                assert!(finish_task_media(host, &view, &mut runtime, &mut driver)?);
+                assert!(shared.shared[880] > 0 && shared.shared[881] == 1, "{prefix} background table query");
+                assert!(shared.shared[885..888].iter().all(|&value| value > 0), "{prefix} character table query");
+                let background = &runtime.media["bg"];
+                assert!(background.image.is_some(), "{prefix} background image");
+                assert_eq!(background.file.as_deref(), Some(expected_file));
+                assert_eq!(shared.shared[882..885], expected_tone);
+                let selected_plan = runtime.media["actor"].file.clone();
+                let image_candidates = selected_plan
+                    .as_deref()
+                    .map(|plan| host.resources.category_names(b"image", plan))
+                    .transpose()?
+                    .unwrap_or_default();
+                let original = runtime.media["actor"].image.clone().with_context(|| format!(
+                    "{prefix} character image: plan={selected_plan:?}, candidates={image_candidates:?}"
+                ))?;
+                for _ in 0..3 { command(host, &view, &mut runtime, &mut driver, &mut shared)?; }
+                assert!(finish_task_media(host, &view, &mut runtime, &mut driver)?);
+                let tinted = runtime.media["actor"].image.as_ref().context("FES character tone dropped image")?;
+                assert_ne!(original.pixels(), tinted.pixels());
+                assert_eq!(original.metadata(), tinted.metadata());
+                assert_eq!(shared.shared[882..885], shared.shared[888..891]);
+                for _ in 0..3 { command(host, &view, &mut runtime, &mut driver, &mut shared)?; }
+                assert!(finish_task_media(host, &view, &mut runtime, &mut driver)?);
+                assert_eq!(shared.shared[891..894], [100; 3]);
+                assert_eq!(runtime.media["actor"].image.as_ref(), Some(&original));
+                Ok(())
+            }));
+            if profile.is_dir() { std::fs::remove_dir_all(&profile)?; }
+            result.with_context(|| format!("gallery resources in {}", game.path().display()))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fes_external_variable_commands_read_task_owned_values() -> Result<()> {
+        let commands: &[&[u8]] = &[
+            b"setexvar SKIP_FORCE 0x80000001",
+            b"getexvar SKIP_FORCE (10+1)",
+            b"getexvar skip_force 12",
+            b"getexvar AUTO 13",
+            b"setexvar SKIP_FORCE",
+            b"getexvar SKIP_FORCE 14",
+        ];
+        with_script(b"IMAGE dummy", commands, |host, view, runtime, driver, shared| {
+            shared.shared[11..15].fill(-1);
+            for _ in commands { command(host, view, runtime, driver, shared)?; }
+            assert_eq!(shared.shared[11..15], [0x80000001_u32 as i32, 0, 0, 0]);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn fes_sortsave_writes_slots_by_time_including_missing_saves() -> Result<()> {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let commands: &[&[u8]] = &[b"sortsave 880 0 3", b"sortsave 884 3 3"];
+        with_script(b"IMAGE dummy", commands, |host, view, runtime, driver, shared| {
+            let older = host.save_root.join("save0001.dat");
+            let newer = host.save_root.join("save0003.dat");
+            std::fs::create_dir_all(host.save_root)?;
+            let result = (|| -> Result<()> {
+                cs2_runtime::write_private_file_with_modified_time(&older, b"older", UNIX_EPOCH + Duration::from_secs(1_700_000_000))?;
+                cs2_runtime::write_private_file_with_modified_time(&newer, b"newer", UNIX_EPOCH + Duration::from_secs(1_700_000_100))?;
+                shared.shared[880..885].fill(-1);
+                for _ in commands { command(host, view, runtime, driver, shared)?; }
+                assert_eq!(shared.shared[880..885], [3, 1, 2, 0, -1]);
+                assert_eq!(std::fs::read(&older)?, b"older");
+                assert_eq!(std::fs::read(&newer)?, b"newer");
+                Ok(())
+            })();
+            std::fs::remove_file(&older)?;
+            std::fs::remove_file(&newer)?;
+            std::fs::remove_dir(host.save_root)?;
+            result
+        })
+    }
+
+    #[test]
+    fn fes_globals_write_script_results_without_sound_configuration() -> Result<()> {
+        let commands: &[&[u8]] = &[
+            b"rand 10 -7 -7",
+            b"bitcount 11 0x80000001",
+            b"fileexist scene.int/missing.cst 12",
+            b"steam_isenable 13",
+            b"steam_isbroadcast 14",
+            b"steam_enablescreenshot ($15+=1)",
+            b"steam_achievement ACHIEVEMENT_4_1",
+        ];
+        with_script(b"IMAGE dummy", commands, |host, view, runtime, driver, shared| {
+            shared.shared[10..16].fill(-1);
+            for _ in commands { command(host, view, runtime, driver, shared)?; }
+            assert_eq!(shared.shared[10..16], [-7, 2, 0, 0, 0, 0]);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn legacy_sysvoice_writes_selected_role_to_config_sound_slot() -> Result<()> {
+        let commands: &[&[u8]] = &[
+            b"sysvoice 820",
+            b"sysvoice 821 -1 1 2 48",
+            b"setconf 1 sysplay 1",
+            b"sysvoice 822 1",
+            b"setconf 0 sysplay 0",
+            b"sysvoice 823",
+            b"setconf 0 sysplay 1",
+            b"sysvoice 824",
+        ];
+        let startup = br#"<?xml version="1.0" encoding="UTF-8"?>
+            <document><SYSTEMVOICE>
+              <ch00><name>First</name><play>1</play></ch00>
+              <ch01><name>Second</name><play>0</play></ch01>
+              <ch02><name></name><play>1</play></ch02>
+            </SYSTEMVOICE></document>"#;
+        with_script_sections(
+            &[(b"DEFINE", &[b"IMAGE sysvoice"]), (b"START", commands)],
+            &[("startup.xml", startup)],
+            |host, view, runtime, driver, shared| {
+                shared.shared[820..825].fill(-99);
+                for _ in commands {
+                    command(host, view, runtime, driver, shared)?;
+                }
+                assert_eq!(shared.shared[820..825], [0, -1, 1, 1, -1]);
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn fes_setsndconfex_updates_live_config_and_restores_defaults() -> Result<()> {
+        let commands: &[&[u8]] = &[
+            b"setsndconfexnonotify 38 volume bgm",
+            b"getsndconfex 22 volume bgm",
+            b"setsndconfex 65 volume master",
+            b"getsndconfex 10 volume master",
+            b"setsndconfex 41 volume bgm",
+            b"getsndconfex 11 volume bgm",
+            b"setsndconfex 52 voicebgm bgm",
+            b"getsndconfex 12 voicebgm bgm",
+            b"setsndconfex 37 volume_type man",
+            b"getsndconfex 13 volume_id 2 0",
+            b"getsndconfex 14 volume_id 2 1",
+            b"setsndconfex 0 play_id 2 0",
+            b"getsndconfex 15 play_id 2 0",
+            b"setsndconfex 0 sysplay_id 2 0",
+            b"getsndconfex 16 sysplay_id 2 0",
+            b"setsndconfex -1 volume_id 2 0",
+            b"getsndconfex 17 volume_id 2 0",
+            b"setsndconfex 0 reset_id 2 0",
+            b"getsndconfex 18 play_id 2 0",
+            b"getsndconfex 19 sysplay_id 2 0",
+            b"setsndconfex 0 reset bgm",
+            b"getsndconfex 20 voicebgm bgm",
+            b"setsndconfex 0 reset master",
+            b"getsndconfex 21 volume master",
+            b"setsndconfex 1 mute master",
+            b"getsndconfex 23 mute master",
+            b"setsndconfex 1 mute bgm",
+            b"getsndconfex 24 mute bgm",
+            b"setsndconfex 1 voicemute bgm",
+            b"getsndconfex 25 voicemute BGM",
+            b"setsndconfex 0 reset bgm",
+            b"getsndconfex 26 mute bgm",
+            b"getsndconfex 27 voicemute bgm",
+        ];
+        with_script(b"IMAGE dummy", commands, |host, view, runtime, driver, shared| {
+            *host.sound_config = crate::parse_desktop_sound_config(br#"<?xml version="1.0" encoding="UTF-8"?>
+                <document><MASTER><volume>90</volume></MASTER><PART>
+                <bgm><name>bgm</name><id>1</id><volume>75</volume><voicevol>80</voicevol></bgm>
+                <voice><name>voice</name><id>2</id><part>
+                <first><id>0</id><type>man</type><volume>85</volume><play>1</play><sysplay>1</sysplay></first>
+                <second><id>1</id><type>man</type><volume>95</volume></second>
+                </part></voice></PART></document>
+            "#)?;
+            command(host, view, runtime, driver, shared)?;
+            assert_eq!(host.data_services.language.system_settings_dirty, 0);
+            for _ in &commands[1..] { command(host, view, runtime, driver, shared)?; }
+            assert_eq!(shared.shared[10..22], [65, 41, 52, 37, 37, 0, 0, 85, 1, 1, 80, 90]);
+            assert_eq!(shared.shared[22..28], [38, 1, 1, 1, 0, 0]);
+            assert_eq!(host.data_services.language.system_settings_dirty, 1);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn fes_media_getid_reads_the_selected_frame_bank() -> Result<()> {
+        let commands: &[&[u8]] = &[
+            b"ch_n[0] setid 2",
+            b"ch_n[1] setid 7",
+            b"ch_n[0] getid 850",
+            b"ch_n[$851] getid 852",
+            b"ch_n[1] getid -1",
+        ];
+        for definition in [b"BUTTON ch_n[2]".as_slice(), b"IMAGE ch_n[2]"] {
+            with_script(definition, commands, |host, view, runtime, driver, shared| {
+                shared.shared[850..853].copy_from_slice(&[-1, 1, -1]);
+                for _ in commands {
+                    command(host, view, runtime, driver, shared)?;
+                }
+                assert_eq!(shared.shared[850..853], [2, 1, 7]);
+                assert!(host.events.iter().any(|event| event.kind == "fes-media"
+                    && event.detail == "object=\"ch_n\" bank=1 command=getid destination=852 value=7"));
+                Ok(())
+            })?;
+        }
         Ok(())
     }
 
@@ -2318,6 +2892,77 @@ mod media_lifecycle_tests {
             assert_eq!(runtime.media["btn1"].plane.as_deref(), Some("pl[5]"));
             Ok(())
         })
+    }
+
+    #[test]
+    fn fes_transforms_run_the_games_registered_motion_programs() -> Result<()> {
+        let root = std::env::var_os("CS2_FES_TRANSFORM_GAME_ROOT").map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../games/cs2_full_v401"));
+        if !root.is_dir() { return Ok(()); }
+        let profile = std::env::temp_dir().join(format!("cs2-fes-transforms-{}-{}",
+            std::process::id(), std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
+        let result = HeadlessPlayer::open_with_save_root(&root, &profile).and_then(|mut player| player.with_host(|host| {
+            let document = crate::fes_tasks::parse_document(b"\
+#SUBCOMMAND\n\
+oneshot rot pRot RX[0] RY[0] RZ[0] : [0] [1] [2]\n\
+oneshot mrot motRot p[30] rx[0] ry[0] rz[0] : [0] 0 0 0 [1] [2] [3]\n\
+oneshot mscale motScale p[30] sx[100%] sy[100%] sz[100%] : [0] 0 0 0 [1] [2] [3]\n\
+#DEFINE\n\
+PLANE pl[2]\n\
+IMAGE image\n\
+#START\n\
+pl[0] rot 45 0 0\n\
+wait 1\n\
+pl[0] mrot 4 0 90\n\
+pl mscale 4 50% 75%\n\
+image mscale 4 125% 175%\n\
+wait 30\n")?;
+            let mut driver = FesScriptDriver::new(&document)?;
+            let mut runtime = FesRuntime::new(document);
+            let mut shared = ExpressionState::default();
+            let id = host.create_task_object(34, 0, b"transform test", b"")?;
+            let mut view = FesTaskView { id, parent: 0, context: Vec::new(), list: None, now: 1, paused: 0 };
+            while let Some(effect) = driver.advance_initialization(&mut shared)? {
+                if !matches!(effect, FesDriverEffect::Yield) {
+                    assert!(apply_effect(host, &view, &mut runtime, &mut driver, &effect, &mut shared)?);
+                }
+            }
+            let close = |actual: u32, expected: f32| {
+                let actual = f32::from_bits(actual);
+                assert!((actual - expected).abs() < 0.0001, "{actual} != {expected}");
+            };
+            for now in 1..=10 {
+                view.now = now;
+                loop {
+                    let effect = driver.advance(u64::from(now), &mut shared, 64)?;
+                    if matches!(effect, FesDriverEffect::Waiting { .. }) { break; }
+                    assert!(matches!(effect, FesDriverEffect::Command(_)), "{effect:?}");
+                    assert!(apply_effect(host, &view, &mut runtime, &mut driver, &effect, &mut shared)?);
+                }
+                assert!(super::super::fes_motion::advance_owner(host, &view, &mut runtime, &mut driver, 4096)?);
+                if now == 1 {
+                    let words = runtime.planes["pl[0]"].motion.context("pRot did not write back")?;
+                    close(words[29], std::f32::consts::FRAC_PI_4);
+                    close(words[14], std::f32::consts::FRAC_1_SQRT_2);
+                }
+            }
+            for key in ["pl[0]", "pl[1]"] {
+                let words = super::super::fes_motion::plane_render_properties(host, &view, &runtime, key)?;
+                close(words[25], 0.5);
+                close(words[26], 0.75);
+                close(words[27], 1.);
+                close(words[29], 0.);
+                close(words[30], if key == "pl[0]" { std::f32::consts::FRAC_PI_2 } else { 0. });
+            }
+            let words = runtime.media["image"].motion.context("IMAGE motScale did not write back")?;
+            close(words[25], 1.25);
+            close(words[26], 1.75);
+            Ok(())
+        }));
+        if profile.is_dir() { std::fs::remove_dir_all(profile)?; }
+        result
     }
 
     #[test]
@@ -2684,9 +3329,137 @@ mod media_lifecycle_tests {
         let legacy = encode_component(&(1u32, -1i32, 0u32))?;
         let mut properties: ButtonProperties = decode_component(&legacy)?;
         assert!(properties.locked_position.is_none());
+        assert!(!properties.draggable);
         properties.locked_position = Some([40.5, 65.0]);
+        properties.draggable = true;
         let restored: ButtonProperties = decode_component(&encode_component(&properties)?)?;
         assert_eq!(restored.locked_position, properties.locked_position);
+        assert!(restored.draggable);
         Ok(())
+    }
+
+    #[test]
+    fn fes_button_drag_setact_and_keyblock_update_runtime_state() -> Result<()> {
+        let commands: &[&[u8]] = &[
+            b"btn[0] drag 1",
+            b"btn[1] setact",
+            b"btn[0] keyblock 2 3 4",
+            b"btn[0] keyblock 5 6 7",
+        ];
+        with_script(b"BUTTON btn[2]", commands, |host, view, runtime, driver, shared| {
+            for _ in commands {
+                command(host, view, runtime, driver, shared)?;
+            }
+            assert!(host.data_services.tasks.fes.platform.button_properties[&(view.id, b"btn".to_vec(), 0)].draggable);
+            assert!(!host.data_services.tasks.fes.platform.button_properties[&(view.id, b"btn".to_vec(), 1)].draggable);
+            assert_eq!(driver.focus().map(|focus| focus.bank), Some(1));
+            assert_eq!(
+                host.data_services.messages.fes_button_controllers.get(&view.id).and_then(|c| c.focus.as_ref()).map(|f| f.bank),
+                Some(1)
+            );
+            assert_eq!(driver.adapter.keyblock_bindings.len(), 1);
+            assert_eq!(driver.adapter.keyblock_bindings[0].block, 5);
+            assert_eq!(driver.adapter.keyblock_bindings[0].position, [6, 7]);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn fes_globals_and_text_media_extensions_handle_system_ui_commands() -> Result<()> {
+        let commands: &[&[u8]] = &[
+            b"img seid ($10+=3)",
+            b"txt mag ($11+=5)",
+            b"txt mag -1",
+            b"txt layout font \x8c\xb9\x8f_\x83S\x83V\x83b\x83NX Bold",
+            b"gettime 850 851 852 853 854 855 856 857",
+            b"fw_init",
+            b"fw_auth user token",
+            b"fw_hash game.exe deadbeef",
+            b"fw_limitpos ($12+=2)",
+            b"fw_activate",
+            b"fw_status 700",
+            b"fw_actcode 1000",
+            b"fw_uniquecode 1001",
+            b"clipboard $str1000",
+            b"messagebox 701 0 Notice body, line",
+            b"dbgstr 100+no1, Japanese",
+            b"dbgstru8 utf8 debug",
+            b"cursormove 120 240",
+            b"automoveex 200 300 4",
+            b"btnsimulate 0 1",
+            b"touch_enable ($13+=1)",
+            b"touch_kill",
+            b"rdraw ($14+=2)",
+        ];
+        with_script_sections(
+            &[
+                (b"DEFINE", &[b"IMAGE img", b"STRING txt"]),
+                (b"START", commands),
+            ],
+            &[],
+            |host, view, runtime, driver, shared| {
+                for _ in commands {
+                    command(host, view, runtime, driver, shared)?;
+                }
+                assert_eq!(shared.shared[10..15], [3, 5, 2, 1, 2]);
+                assert!(shared.shared[850] >= 2024);
+                assert!((1..=12).contains(&shared.shared[851]));
+                assert!((1..=31).contains(&shared.shared[852]));
+                assert!((0..=6).contains(&shared.shared[853]));
+                assert!((0..=23).contains(&shared.shared[854]));
+                assert!((0..=59).contains(&shared.shared[855]));
+                assert!((0..=59).contains(&shared.shared[856]));
+                assert!((0..=999).contains(&shared.shared[857]));
+                assert_eq!(shared.shared[700], 2);
+                assert_eq!(shared.shared[701], 1);
+                assert!(!shared.strings[&1000].is_empty());
+                assert!(!shared.strings[&1001].is_empty());
+                assert!(host.events.iter().any(|e| e.kind == "fes-media" && e.detail.contains("ignored-image-typo")));
+                assert!(host.events.iter().any(|e| e.kind == "fes-messagebox" && e.detail.contains("Notice body, line")));
+                assert!(host.events.iter().any(|e| e.kind == "fes-dbgstr" && e.detail.contains("100+no1")));
+                assert!(host.events.iter().any(|e| e.kind.contains("clipboard")));
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn fes_save_panel_size2_updates_the_composed_raster_and_navigation() -> Result<()> {
+        let hg = |frame_size: [u32; 2], canvas_size: [u32; 2]| {
+            let mut bytes = b"HG-3".to_vec();
+            bytes.extend([12u32, 0x300, 0, 0].into_iter().flat_map(u32::to_le_bytes));
+            bytes.extend_from_slice(b"stdinfo\0");
+            bytes.extend([
+                0, 40, frame_size[0], frame_size[1], 32, 0, 0,
+                canvas_size[0], canvas_size[1], 1, 0, 0,
+            ].into_iter().flat_map(u32::to_le_bytes));
+            bytes
+        };
+        let panel = hg([2, 2], [2, 2]);
+        let large = hg([6, 4], [8, 8]);
+        let small = hg([3, 2], [8, 8]);
+        with_script_sections(
+            &[
+                (b"DEFINE", &[b"SAVEPANEL panel"]),
+                (b"OBJECT FILE SIZE2", &[b"panel image/panel.hg3 image/large.hg3"]),
+                (b"START", &[b"panel size2 image/small.hg3"]),
+            ],
+            &[("image/panel.hg3", &panel), ("image/large.hg3", &large), ("image/small.hg3", &small)],
+            |host, view, runtime, driver, shared| {
+                let verify = |runtime: &FesRuntime, size: [u32; 2]| {
+                    let layer = &runtime.media["panel"];
+                    let pixels = layer.image.as_ref().context("SAVEPANEL raster was not composed")?;
+                    assert_eq!([pixels.width(), pixels.height()], size);
+                    assert_eq!(layer.navigation.size, size.map(|axis| axis as i32));
+                    assert!(!layer.metadata.size_dirty);
+                    Ok::<(), anyhow::Error>(())
+                };
+                crate::fes_save_panel::update_owner(host, view, runtime)?;
+                verify(runtime, [6, 4])?;
+                command(host, view, runtime, driver, shared)?;
+                crate::fes_save_panel::update_owner(host, view, runtime)?;
+                verify(runtime, [3, 2])
+            },
+        )
     }
 }

@@ -850,6 +850,19 @@ impl ResourceIndex {
             |archive, internal| self.routed_archive_candidate(archive, internal))
     }
 
+    /// Read candidates in router order. A rejected payload lets the search continue.
+    pub fn read_mode_with<T>(
+        &self, name: &str, mode: ResourceMode, read: impl FnMut(&ResourceCandidate) -> Option<T>,
+    ) -> RuntimeResult<Option<T>> {
+        let mut scratch = [0; MAX_PATH_UNITS];
+        let name = encode_wide_name(name, &mut scratch)?;
+        let read = std::cell::RefCell::new(read);
+        self.router_for_lookup()?.route_value_utf16(name, mode,
+            |path| Ok(self.routed_file_candidate(path)?.and_then(|candidate| read.borrow_mut()(candidate))),
+            |archive, internal| Ok(self.routed_archive_candidate(archive, internal)?
+                .and_then(|candidate| read.borrow_mut()(candidate))))
+    }
+
     pub fn resolve_mode_utf16(&self, name: &[u16], mode: ResourceMode)
         -> RuntimeResult<Option<RoutedResource<&ResourceCandidate>>> {
         self.router_for_lookup()?.route_utf16(name, mode,
@@ -939,6 +952,11 @@ impl ResourceIndex {
         let Some(entry) = lookup.get(wide_query_key(name, &mut scratch)?) else { return Ok(None); };
         let (key, slot) = entry.as_ref().ok_or_else(|| RuntimeError::Archive("archive directory has no matching indexed payload".into()))?;
         let candidate = &self.candidates[key][*slot];
+        if candidate.size == 0 && self.routing.as_ref().is_some_and(|router|
+            router.ignores_empty_archive_entry(index, &candidate.name))
+        {
+            return Ok(None);
+        }
         let ResourceLocation::Archive { path, .. } = &candidate.location else { unreachable!() };
         match self.with_archive_file(path, |handle| Ok(handle.metadata.is_file())) {
             Ok(is_file) => Ok(is_file.then_some(candidate)),
@@ -948,6 +966,8 @@ impl ResourceIndex {
     }
 
     pub fn initialize_resource_router(&mut self) -> RuntimeResult<()> {
+        self.diagnostics.retain(|diagnostic| !diagnostic.message.starts_with(
+            crate::resource_router::ARCHIVE_LIST_WARNING_PREFIX));
         self.routing_startup = None;
         self.routing_document.take();
         let mut startup = None;
@@ -974,13 +994,21 @@ impl ResourceIndex {
             };
             (Some(config), parent.strip_prefix(&self.root).unwrap_or(Path::new("")).to_path_buf())
         } else { (None, PathBuf::new()) };
-        let router = ResourceRouter::from_index(self, config.as_deref(), &base)?;
+        let mut diagnostics = Vec::new();
+        let router = ResourceRouter::from_index(self, config.as_deref(), &base, &mut diagnostics);
+        self.diagnostics.extend(diagnostics);
+        let router = router?;
         self.routing_base = base;
         self.set_resource_router(router)
     }
 
     pub fn startup_configuration(&self) -> RuntimeResult<Option<ConfigXml>> {
         Ok(self.startup_configuration_ref()?.cloned())
+    }
+
+    /// The declaration in the same startup XML selected for resource routing.
+    pub fn startup_declared_encoding(&self) -> Option<&[u8]> {
+        ConfigXml::runtime_declared_encoding(self.routing_startup.as_deref()?).ok()
     }
 
     fn startup_configuration_ref(&self) -> RuntimeResult<Option<&ConfigXml>> {
@@ -1651,7 +1679,7 @@ fn find_archive_name_seeds(root: &Path, paths: &[PathBuf]) -> Vec<u32> {
     executables.sort_by_key(|path| executable_seed_rank(path));
     let mut seeds = Vec::new();
     for path in executables {
-        if let Some(seed) = crate::pe_resources::archive_name_seed(&root.join(path))
+        if let Some(seed) = crate::pe_resources::archive_name_seed(path)
             .ok()
             .flatten()
             && !seeds.contains(&seed)
@@ -1744,14 +1772,15 @@ fn parse_archive(
             source,
         })?
         .len();
-    if file_length >= 8 {
-        let mut signature = [0u8; 8];
-        file.read_exact(&mut signature).map_err(|source| RuntimeError::Io {
-            path: path.to_path_buf(), source,
-        })?;
-        if &signature == cs2_formats::archive::fuyin::SIGNATURE {
-            return parse_fuyin_archive(&mut file, path, relative_path, file_length);
-        }
+    if file_length < KIF_HEADER_SIZE {
+        return Ok(malformed_archive(relative_path, 0, "archive header is truncated"));
+    }
+    let mut signature = [0u8; 8];
+    file.read_exact(&mut signature).map_err(|source| RuntimeError::Io {
+        path: path.to_path_buf(), source,
+    })?;
+    if &signature == cs2_formats::archive::fuyin::SIGNATURE {
+        return parse_fuyin_archive(&mut file, path, relative_path, file_length);
     }
     let (table, entry_count, layout) = match read_archive_directory(&mut file, path, file_length) {
         Ok(value) => value,

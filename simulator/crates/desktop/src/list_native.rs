@@ -217,12 +217,8 @@ fn is_legacy_list_pe(sha: Option<&str>) -> bool {
     matches!(sha, Some(super::css_model::UTATE_SHA | super::particle_external::CAMPANELLA_SHA))
 }
 
-fn is_short_registration_pe(sha: Option<&str>) -> bool {
-    is_legacy_list_pe(sha) || sha == Some(super::css_model::SHA)
-}
-
-fn uses_short_registration(sha: Option<&str>, index: u32, bytes: usize) -> bool {
-    matches!(index, 257 | 259) && bytes == 32 && is_short_registration_pe(sha)
+fn uses_short_registration(index: u32, bytes: usize) -> bool {
+    matches!(index, 257 | 259) && bytes == 32
 }
 
 #[derive(Default)]
@@ -242,18 +238,16 @@ pub(super) struct ListNativeStore {
 
 type SharedEntry = Rc<RefCell<Entry>>;
 
-const MAX_LIST_FRAME_CACHE_BYTES: usize = 256 * 1024 * 1024;
-
 #[derive(Default)]
 struct ListFrameCache(Rc<Cell<usize>>);
 
 impl ListFrameCache {
-    fn reserve(&self, bytes: usize) -> Result<ListFrameCharge> {
+    fn reserve(&self, bytes: usize, limit: usize) -> Result<ListFrameCharge> {
         let live = self.0.get();
         let total = live.checked_add(bytes)
-            .filter(|&total| total <= MAX_LIST_FRAME_CACHE_BYTES)
+            .filter(|&total| total <= limit)
             .with_context(|| format!(
-                "retained list frame cache exceeds 256 MiB ({live} bytes live, {bytes} requested)"
+                "retained list frame cache exceeds {limit} bytes ({live} bytes live, {bytes} requested)"
             ))?;
         self.0.set(total);
         Ok(ListFrameCharge { total: Rc::clone(&self.0), bytes })
@@ -613,7 +607,7 @@ pub(super) fn receive(
     output: &mut u32,
     budget: usize,
 ) -> cs2_script::Result<Option<cs2_runtime::TaskCommandOutcome>> {
-    if command.code != 19 && !(285..=319).contains(&command.code) {
+    if !matches!(command.code, 19 | 269 | 285..=319) {
         return Ok(None);
     }
     let id = command.target as u32;
@@ -652,7 +646,7 @@ pub(super) fn receive(
             host.events.push(super::LogicEvent {
                 frame: host.frame,
                 kind: "image-list-error".into(),
-                detail: error.to_string(),
+                detail: format!("{error:#}"),
             });
             native_state_error("type-15 receiver failed; see image-list-error")
         })
@@ -859,11 +853,15 @@ fn receive_inner(
             }
         }
         297 => {
+            let blank = host.data_services.tasks.fes.platform.lists.get(&id)
+                .map(|list| host.allocate_fes_image_list(id, list.size))
+                .transpose()?;
             clear_entries(host, id)?;
-            if let Some(list) = host.data_services.tasks.fes.platform.lists.get_mut(&id) {
+            if let Some(frame) = blank {
+                let list = host.data_services.tasks.fes.platform.lists.get_mut(&id).unwrap();
                 list.layers.clear();
-                let (handle, size) = (list.output, list.size);
-                host.replace_image_wrapper_pixels(handle, blank(size)?)?;
+                let handle = list.output;
+                host.replace_image_wrapper_pixels(handle, frame)?;
             }
             restore_background(host, id)?;
             if let Some(surface) = host.data_services.list_native.surfaces.get_mut(&id) {
@@ -1039,6 +1037,12 @@ fn receive_inner(
                 list.enabled = command.data[1] != 0;
             }
         }
+        269 => {
+            let wrapper = host.data_services.list_native.entries.get(&stamp)
+                .and_then(|entry| entry.current_wrapper())
+                .unwrap_or(0);
+            buffers.write_data1(&wrapper.to_le_bytes())?;
+        }
         313 => {
             let handle = match host.data_services.list_native.entries.get(&stamp) {
                 Some(entry) => current_pixels(host, &entry)?,
@@ -1047,8 +1051,21 @@ fn receive_inner(
             buffers.write_data1(&handle.to_le_bytes())?;
         }
         314 if initialized => {
-            let frame = blank([command.data[0], command.data[1]])?;
-            let handle = host.register_image_wrapper(frame, false)?;
+            let size = [command.data[0], command.data[1]];
+            let frame = host.allocate_fes_image_list(id, size)?;
+            let tile = if host.data_services.list_native.surfaces.contains_key(&id) {
+                host.ensure_canvas_state()?;
+                Some(host.data_services.canvas_native.tile_size().unwrap_or(size.map(|axis| axis.max(1))))
+            } else {
+                None
+            };
+            let handle = host.register_image_list_wrapper(frame)?;
+            if let Some(tile) = tile
+                && let Err(error) = host.data_services.list_native.surfaces.get_mut(&id).unwrap().resize(size, tile)
+            {
+                host.release_image_wrapper(handle)?;
+                return Err(error);
+            }
             let list = host
                 .data_services
                 .tasks
@@ -1059,23 +1076,9 @@ fn receive_inner(
                 .unwrap();
             let old = list.output;
             list.output = handle;
-            list.size = [command.data[0], command.data[1]];
+            list.size = size;
             if host.image_handles.contains_key(&old) {
                 host.release_image_wrapper(old)?;
-            }
-            if host.data_services.list_native.surfaces.contains_key(&id) {
-                host.ensure_canvas_state()?;
-                let tile = host
-                    .data_services
-                    .canvas_native
-                    .tile_size()
-                    .unwrap_or([command.data[0].max(1), command.data[1].max(1)]);
-                host.data_services
-                    .list_native
-                    .surfaces
-                    .get_mut(&id)
-                    .unwrap()
-                    .resize([command.data[0], command.data[1]], tile)?;
             }
             let keys: Vec<_> = host
                 .data_services
@@ -1161,9 +1164,7 @@ fn register_owned(
     let visible = read_u32(bytes, 48)? != 0;
     let transform = read_u32(bytes, 52)?;
     let no_sources = sources == [0; 4];
-    let legacy_empty = no_sources
-        && bytes.get(60..) == Some(LEGACY_EMPTY_LIST_SOURCE.as_slice())
-        && is_short_registration_pe(host.css_task_sha());
+    let legacy_empty = no_sources && bytes.get(60..) == Some(LEGACY_EMPTY_LIST_SOURCE.as_slice());
     if no_sources && !legacy_empty {
         if command.code == 286 && identity != 0 {
             if let Some(mut entry) = host.data_services.list_native.entries.get_mut(&stamp) {
@@ -1299,6 +1300,9 @@ fn register_owned(
             .insert(stamp, shared);
         registration_history(host, id, key)?;
         invalidate_entry(host, id, key);
+        if visible {
+            host.data_services.tasks.new_visible_list_sources.insert(command.sender as u32);
+        }
         return Ok(());
     } else {
         let resource = host
@@ -1359,7 +1363,8 @@ fn register_owned(
         let bytes = host.image_handles.get(&wrapper)
             .context("list replacement pixel wrapper disappeared")?.pixels().len()
             .checked_add(original_bytes).context("retained list frame cache allocation size overflow")?;
-        let charge = host.data_services.list_native.frame_cache.reserve(bytes)?;
+        let limit = host.data_services.image_list_memory.retained_frame_limit();
+        let charge = host.data_services.list_native.frame_cache.reserve(bytes, limit)?;
         let wrapper = host.share_image_wrapper(wrapper)?;
         Ok(Some((id, wrapper, charge)))
     })();
@@ -1371,6 +1376,15 @@ fn register_owned(
         }
     };
     let previous = host.data_services.list_native.entries.remove(&stamp);
+    let new_visible_source = visible && !legacy_empty && previous.as_ref().is_none_or(|previous| {
+        let previous = previous.borrow();
+        match (previous.source, source) {
+            (Source::Resource { handle: old, .. }, Source::Resource { handle: new, .. }) => {
+                old != new || !previous.visible
+            }
+            _ => matches!(previous.source, Source::Empty) || !previous.visible,
+        }
+    });
     if frames.is_empty() && !legacy_empty {
         if let Some(previous) = previous.as_ref() {
             let mut previous = previous.borrow_mut();
@@ -1444,6 +1458,9 @@ fn register_owned(
     }
     registration_history(host, id, key)?;
     invalidate_entry(host, id, key);
+    if new_visible_source {
+        host.data_services.tasks.new_visible_list_sources.insert(command.sender as u32);
+    }
     Ok(())
 }
 
@@ -1528,7 +1545,8 @@ impl LoggingHost<'_> {
                 // holds an independent copy that callers may mutate.
                 let bytes = image.pixels().len().checked_mul(2)
                     .context("retained list frame cache allocation size overflow")?;
-                let charge = self.data_services.list_native.frame_cache.reserve(bytes)?;
+                let limit = self.data_services.image_list_memory.retained_frame_limit();
+                let charge = self.data_services.list_native.frame_cache.reserve(bytes, limit)?;
                 let wrapper = self.register_image_wrapper(image.clone(), false)?;
                 entry.frame_handles.insert(id, wrapper);
                 entry.frame_charges.insert(id, charge);
@@ -1915,13 +1933,6 @@ impl LoggingHost<'_> {
         } else { NativeReturn::Continue })
     }
 
-    pub(super) fn legacy_list_profile(&mut self) -> cs2_script::Result<bool> {
-        if self.css_task_sha().is_none() {
-            self.bind_utate_plane_input_profile()?;
-        }
-        Ok(is_legacy_list_pe(self.css_task_sha()))
-    }
-
     pub(super) fn list_contract_native(
         &mut self,
         index: u32,
@@ -1931,10 +1942,10 @@ impl LoggingHost<'_> {
             .iter()
             .find(|spec| spec.native == index)
             .ok_or_else(|| native_state_error("native has no image-list batch contract"))?;
-        if matches!(index, 257 | 259) && args.len() == 32 {
-            self.legacy_list_profile()?;
+        let short = uses_short_registration(index, args.len());
+        if short && self.css_task_sha().is_none() {
+            self.bind_utate_plane_input_profile()?;
         }
-        let short = uses_short_registration(self.css_task_sha(), index, args.len());
         if !short && args.len() < contract.bytes {
             return Err(native_state_error("image-list arguments are truncated"));
         }
@@ -1947,7 +1958,14 @@ impl LoggingHost<'_> {
         } else {
             0
         };
-        let (data, second) = match contract.command {
+        let command = if index == 657 && self.data_services.ordinary_native_table.as_ref()
+            .is_some_and(|table| table.has_legacy_list_wrapper_query())
+        {
+            269
+        } else {
+            contract.command
+        };
+        let (data, second) = match command {
             286 | 288 => {
                 let source = read_u32(args, 8)?;
                 let field = match index { 622 | 623 => 4, 707 | 708 => 8, 732 => 12, _ => 0 };
@@ -1982,7 +2000,7 @@ impl LoggingHost<'_> {
             316 => ([0, 1, 0], Some(args[4..20].to_vec())),
             304 => ([slot, 1, 0], Some(u32::MAX.to_le_bytes().to_vec())),
             291 => ([0, 1, 0], Some(vec![0; 4])),
-            313 => ([slot, 1, 0], Some(vec![0; 4])),
+            269 | 313 => ([slot, 1, 0], Some(vec![0; 4])),
             302 => ([0, slot, 0], None),
             285 | 289 | 314 => ([slot, read_u32(args, 8)?, 0], None),
             292 | 310 => ([0, slot, 0], None),
@@ -1996,7 +2014,7 @@ impl LoggingHost<'_> {
             cs2_runtime::TaskCommand {
                 target: id as i32,
                 sender: self.current_task_id as i32,
-                code: contract.command,
+                code: command,
                 data,
             },
             &mut buffers,
@@ -2111,24 +2129,17 @@ mod registration_tests {
     }
 
     #[test]
-    fn story_entry_records_are_short_only_for_verified_executables() {
-        for (sha, target, wrapper) in [
-            (crate::css_model::UTATE_SHA, 11, 40),
-            (crate::particle_external::CAMPANELLA_SHA, 33, 33),
-        ] {
-            let args = words(&[target, 1, wrapper, 0, 0, 255, 1, 1]);
-            let expected = words(&[91, 0, 0, 0, 0, 0, 0, 0, 0, 1f32.to_bits(), 1f32.to_bits(), 255, 1, 0, 0]);
-            for native in [257, 259] {
-                assert!(uses_short_registration(Some(sha), native, args.len()));
-                assert_eq!(list_registration_record(native, &args, 0, 91, true).unwrap(), expected);
-                assert!(!uses_short_registration(None, native, args.len()));
-                assert!(!uses_short_registration(Some("other"), native, args.len()));
-                assert!(!uses_short_registration(Some(sha), native, 31));
-                assert!(!uses_short_registration(Some(sha), native, 33));
-                assert!(!uses_short_registration(Some(sha), native, 52));
-            }
-            assert!(!uses_short_registration(Some(sha), 622, args.len()));
+    fn story_entry_records_use_the_short_argument_layout() {
+        let args = words(&[11, 1, 40, 0, 0, 255, 1, 1]);
+        let expected = words(&[91, 0, 0, 0, 0, 0, 0, 0, 0, 1f32.to_bits(), 1f32.to_bits(), 255, 1, 0, 0]);
+        for native in [257, 259] {
+            assert!(uses_short_registration(native, args.len()));
+            assert_eq!(list_registration_record(native, &args, 0, 91, true).unwrap(), expected);
+            assert!(!uses_short_registration(native, 31));
+            assert!(!uses_short_registration(native, 33));
+            assert!(!uses_short_registration(native, 52));
         }
+        assert!(!uses_short_registration(622, args.len()));
     }
 
     #[test]
@@ -2140,16 +2151,16 @@ mod registration_tests {
             255, 1, 0, 0,
         ]);
         for index in [257, 259] {
-            assert!(uses_short_registration(sha, index, captured.len()));
+            assert!(uses_short_registration(index, captured.len()));
             assert_eq!(list_registration_record(index, &captured, 0, 91, true).unwrap(), expected);
-            assert!(!uses_short_registration(sha, index, 31));
-            assert!(!uses_short_registration(sha, index, 33));
-            assert!(!uses_short_registration(sha, index, 52));
+            assert!(!uses_short_registration(index, 31));
+            assert!(!uses_short_registration(index, 33));
+            assert!(!uses_short_registration(index, 52));
             let empty = list_registration_record(index, &captured, 0, 0, true).unwrap();
             assert_eq!(&empty[60..], LEGACY_EMPTY_LIST_SOURCE);
         }
-        assert!(!uses_short_registration(sha, 622, captured.len()));
-        assert!(!uses_short_registration(sha, 627, captured.len()));
+        assert!(!uses_short_registration(622, captured.len()));
+        assert!(!uses_short_registration(627, captured.len()));
         assert!(!is_legacy_list_pe(sha));
     }
 
@@ -3283,19 +3294,6 @@ fn interpolate15(source: &RgbaFrame, at: [i32; 2], fraction: [i32; 2]) -> Option
             .sum::<i32>()
             >> 15) as u8
     }))
-}
-
-fn blank(size: [u32; 2]) -> Result<RgbaFrame> {
-    let length = (size[0] as usize)
-        .checked_mul(size[1] as usize)
-        .and_then(|n| n.checked_mul(4))
-        .filter(|&n| n <= 128 * 1024 * 1024)
-        .context("image-list output exceeds 128 MiB")?;
-    let mut pixels = Vec::new();
-    pixels.try_reserve_exact(length)?;
-    pixels.resize(length, 0);
-    Ok(RgbaFrame::from_native_rgba8(size[0], size[1], pixels,
-        cs2_renderer::FrameMetadata::raster(size))?)
 }
 
 fn float(args: &[u8], offset: usize) -> Result<f32> {

@@ -1,3 +1,6 @@
+use std::borrow::Cow;
+
+use encoding_rs::{Encoding, GB18030, REPLACEMENT, SHIFT_JIS, UTF_8, UTF_16BE, UTF_16LE};
 use thiserror::Error;
 
 const MAX_XML_SIZE: usize = 64 * 1024 * 1024;
@@ -22,12 +25,24 @@ pub enum ConfigError {
     TooLarge,
     #[error("configuration XML is malformed at byte {0}")]
     Malformed(usize),
+    #[error("configuration XML declares an unsupported encoding: {0}")]
+    UnsupportedEncoding(String),
+    #[error("configuration XML text cannot be decoded with encoding {0}")]
+    InvalidEncoding(String),
     #[error("configuration XML has an unclosed element")]
     UnclosedElement,
 }
 
 impl ConfigXml {
-    /// Runtime XML: a leading 1.0 declaration, direct
+    /// Read the original encoding label before runtime XML normalization.
+    pub fn runtime_declared_encoding(data: &[u8]) -> Result<&[u8], ConfigError> {
+        let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
+        runtime_declaration(data[..data.len().min(MAX_XML_SIZE)].trim_ascii_start())?
+            .1
+            .ok_or(ConfigError::Malformed(0))
+    }
+
+    /// Runtime XML: optional 1.0 declaration, direct
     /// text normalization, and last-text-wins path merging. The first NUL or
     /// completed root ends input. Fields keep this API's rooted paths; only
     /// `document` is an implicit root for script-facing path queries.
@@ -41,51 +56,49 @@ impl ConfigXml {
         data: &[u8],
         first_path: Option<&[&[u8]]>,
     ) -> Result<Self, ConfigError> {
+        Self::parse_runtime_fields(data, first_path, None)
+    }
+
+    /// Preserve the UTF-8 document's raw display text at the requested depth
+    /// and tag. The caller decodes it for display and reports replacements.
+    /// Names, markup and all other text still require valid UTF-8.
+    pub fn parse_runtime_with_raw_field_text(
+        data: &[u8],
+        depth: usize,
+        tag: &[u8],
+    ) -> Result<Self, ConfigError> {
+        Self::parse_runtime_fields(data, None, Some((depth, tag)))
+    }
+
+    fn parse_runtime_fields(
+        data: &[u8],
+        first_path: Option<&[&[u8]]>,
+        raw_field: Option<(usize, &[u8])>,
+    ) -> Result<Self, ConfigError> {
         use std::collections::BTreeMap;
+        let text = runtime_xml_utf8(data)?;
+        let data = text.as_ref();
         let end = data.iter().position(|&byte| byte == 0).unwrap_or(data.len());
         let limited = end > MAX_XML_SIZE;
         let data = &data[..end.min(MAX_XML_SIZE)];
-        let (mut position, encoding) = runtime_declaration(data)?;
-        let legacy_encoding = if encoding.eq_ignore_ascii_case(b"Shift_JIS") {
-            Some(encoding_rs::SHIFT_JIS)
-        } else if encoding.eq_ignore_ascii_case(b"GB2312") {
-            Some(encoding_rs::GBK)
-        } else {
-            None
-        };
-        if let Some(legacy_encoding) = legacy_encoding {
-            // V401 uses CP932; Newton's localized config/startup.xml declares
-            // GB2312. Strictly normalize both before shared UTF-8 consumers,
-            // preserving the parser's merge, whitespace, and error behavior.
-            let body = &data[position..];
-            let text = legacy_encoding
-                .decode_without_bom_handling_and_without_replacement(body)
-                .or_else(|| {
-                    // The shipped Chinese startup document retains its original
-                    // Shift_JIS declaration. Match its exact GBK title value.
-                    const LOCALIZED_TITLE: &[u8] = b"<title>\xcd\xbb\xc8\xbb\xd6\xae\xbc\xe4\xb7\xa2\xcf\xd6\xce\xd2\xd2\xd1\xc1\xb5\xc9\xcf\xc4\xe3</title>";
-                    (legacy_encoding == encoding_rs::SHIFT_JIS
-                        && body.windows(LOCALIZED_TITLE.len()).any(|value| value == LOCALIZED_TITLE))
-                        .then(|| encoding_rs::GBK.decode_without_bom_handling_and_without_replacement(body))
-                        .flatten()
-                })
-                .ok_or(ConfigError::Malformed(position))?;
-            let mut normalized = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>".to_vec();
-            normalized.extend_from_slice(text.as_bytes());
-            return Self::parse_runtime_with_first_path(&normalized, first_path);
-        }
-        if !encoding.eq_ignore_ascii_case(b"UTF-8") { return Err(ConfigError::Malformed(0)); }
+        let start = data.len() - data.trim_ascii_start().len();
+        let mut position = start + runtime_declaration(&data[start..])?.0;
         let mut stack: Vec<(Vec<u8>, Option<usize>)> = Vec::new();
         let mut root = Vec::new();
         let mut fields: Vec<XmlField> = Vec::new();
         let mut indices: BTreeMap<Vec<Vec<u8>>, usize> = BTreeMap::new();
         let mut stored_paths = 0usize;
+        let mut validated_until = 0usize;
         while position < data.len() {
             if data[position] != b'<' {
                 let next = data[position..].iter().position(|&byte| byte == b'<')
                     .map_or(data.len(), |offset| position + offset);
                 let text = &data[position..next];
-                if let Some((_, field)) = stack.last() {
+                if let Some((name, field)) = stack.last() {
+                    if raw_field.is_some_and(|(depth, tag)| stack.len() == depth && name == tag) {
+                        validate_runtime_utf8(data, validated_until, position)?;
+                        validated_until = next;
+                    }
                     if let Some(field) = *field {
                         append_runtime_text(&mut fields[field].text, text);
                     }
@@ -99,7 +112,27 @@ impl ConfigXml {
                 position = find_after(data, position + 4, b"-->")?;
                 continue;
             }
-            // No CDATA, DOCTYPE, or second processing declaration.
+            if data[position..].starts_with(b"<![CDATA[") {
+                let Some((name, field)) = stack.last() else {
+                    return Err(ConfigError::Malformed(position));
+                };
+                let end = find_after(data, position + 9, b"]]>")?;
+                if raw_field.is_some_and(|(depth, tag)| stack.len() == depth && name == tag) {
+                    validate_runtime_utf8(data, validated_until, position + 9)?;
+                    validated_until = end - 3;
+                }
+                if let Some(field) = *field {
+                    append_runtime_text(&mut fields[field].text, &data[position + 9..end - 3]);
+                }
+                position = end;
+                continue;
+            }
+            if data[position..].starts_with(b"<?")
+                && !has_xml_declaration(&data[position..])
+            {
+                position = find_after(data, position + 2, b"?>")?;
+                continue;
+            }
             if matches!(data.get(position + 1), Some(b'!' | b'?')) {
                 return Err(ConfigError::Malformed(position));
             }
@@ -115,16 +148,13 @@ impl ConfigXml {
                 stack.pop();
                 position = close + 1;
                 if stack.is_empty() {
-                    validate_runtime_utf8(&data[..position])?;
+                    validate_runtime_utf8(data, validated_until, position)?;
                     return Ok(Self { root, fields });
                 }
                 continue;
             }
             let (name, self_closing) = parse_start_tag(body, position)?;
             if name.len() > 511 { return Err(ConfigError::TooLarge); }
-            if self_closing && !stack.is_empty() {
-                return Err(ConfigError::Malformed(position));
-            }
             if stack.len() == MAX_XML_DEPTH { return Err(ConfigError::TooLarge); }
             if stack.is_empty() { root.clone_from(&name); }
             let mut path: Vec<_> = stack.iter().map(|(name, _)| name.clone()).collect();
@@ -149,8 +179,11 @@ impl ConfigXml {
             };
             position = close + 1;
             if self_closing {
-                validate_runtime_utf8(&data[..position])?;
-                return Ok(Self { root, fields });
+                if stack.is_empty() {
+                    validate_runtime_utf8(data, validated_until, position)?;
+                    return Ok(Self { root, fields });
+                }
+                continue;
             }
             stack.push((name, field));
         }
@@ -296,13 +329,99 @@ impl ConfigXml {
     }
 }
 
-fn validate_runtime_utf8(data: &[u8]) -> Result<(), ConfigError> {
-    std::str::from_utf8(data).map(|_| ()).map_err(|error| ConfigError::Malformed(error.valid_up_to()))
+fn validate_runtime_utf8(data: &[u8], start: usize, end: usize) -> Result<(), ConfigError> {
+    std::str::from_utf8(&data[start..end]).map(|_| ())
+        .map_err(|error| ConfigError::Malformed(start + error.valid_up_to()))
 }
 
-fn runtime_declaration(data: &[u8]) -> Result<(usize, &[u8]), ConfigError> {
-    if !data.starts_with(b"<?xml") || !data.get(5).is_some_and(u8::is_ascii_whitespace) {
-        return Err(ConfigError::Malformed(0));
+fn runtime_xml_utf8(data: &[u8]) -> Result<Cow<'_, [u8]>, ConfigError> {
+    let (wide_width, little_endian, bom_size) = match data {
+        [0xff, 0xfe, 0, 0, ..] => (4, true, 4),
+        [0, 0, 0xfe, 0xff, ..] => (4, false, 4),
+        [b'<', 0, 0, 0, ..] => (4, true, 0),
+        [0, 0, 0, b'<', ..] => (4, false, 0),
+        [0xff, 0xfe, ..] => (2, true, 2),
+        [0xfe, 0xff, ..] => (2, false, 2),
+        [b'<', 0, ..] => (2, true, 0),
+        [0, b'<', ..] => (2, false, 0),
+        _ => (0, false, 0),
+    };
+    if wide_width != 0 {
+        let data = &data[bom_size..];
+        let end = data[..data.len().min(MAX_XML_SIZE)]
+            .chunks_exact(wide_width)
+            .position(|unit| unit.iter().all(|&byte| byte == 0))
+            .map(|index| index * wide_width)
+            .unwrap_or(data.len());
+        if end > MAX_XML_SIZE {
+            return Err(ConfigError::TooLarge);
+        }
+        let data = &data[..end];
+        if wide_width == 2 {
+            let encoding = if little_endian { UTF_16LE } else { UTF_16BE };
+            return decode_xml(data, encoding)
+                .map(|text| Cow::Owned(text.into_owned().into_bytes()))
+                .ok_or_else(|| ConfigError::InvalidEncoding(encoding.name().into()));
+        }
+        let invalid = || ConfigError::InvalidEncoding("UTF-32".into());
+        let units = data.chunks_exact(4);
+        if !units.remainder().is_empty() {
+            return Err(invalid());
+        }
+        let mut text = String::new();
+        for unit in units {
+            let unit = unit.try_into().map_err(|_| invalid())?;
+            let value = if little_endian { u32::from_le_bytes(unit) } else { u32::from_be_bytes(unit) };
+            text.push(char::from_u32(value).ok_or_else(invalid)?);
+        }
+        return Ok(Cow::Owned(text.into_bytes()));
+    }
+    if let Some(data) = data.strip_prefix(b"\xef\xbb\xbf") {
+        return Ok(Cow::Borrowed(data));
+    }
+    let (_, label) = runtime_declaration(data[..data.len().min(MAX_XML_SIZE)].trim_ascii_start())?;
+    let Some(label) = label else {
+        return Ok(Cow::Borrowed(data));
+    };
+    let encoding = if label.eq_ignore_ascii_case(b"cp932") {
+        Some(SHIFT_JIS)
+    } else {
+        Encoding::for_label(label)
+    }
+    .filter(|encoding| ![REPLACEMENT, UTF_16BE, UTF_16LE].contains(encoding))
+    .ok_or_else(|| ConfigError::UnsupportedEncoding(String::from_utf8_lossy(label).into_owned()))?;
+    if encoding == UTF_8 {
+        return Ok(Cow::Borrowed(data));
+    }
+    let end = data[..data.len().min(MAX_XML_SIZE)].iter().position(|&byte| byte == 0)
+        .unwrap_or(data.len());
+    if end > MAX_XML_SIZE {
+        return Err(ConfigError::TooLarge);
+    }
+    let data = &data[..end];
+    // Some edited configs keep the original declaration when saved as Unicode
+    // or GB18030. Only try these encodings after a strict declared decode fails.
+    let text = decode_xml(data, encoding)
+        .or_else(|| decode_xml(data, UTF_8))
+        .or_else(|| (encoding == SHIFT_JIS).then(|| decode_xml(data, GB18030)).flatten())
+        .ok_or_else(|| ConfigError::InvalidEncoding(encoding.name().into()))?;
+    Ok(match text {
+        Cow::Borrowed(text) => Cow::Borrowed(text.as_bytes()),
+        Cow::Owned(text) => Cow::Owned(text.into_bytes()),
+    })
+}
+
+fn decode_xml<'a>(data: &'a [u8], encoding: &'static Encoding) -> Option<Cow<'a, str>> {
+    encoding.decode_without_bom_handling_and_without_replacement(data)
+}
+
+fn has_xml_declaration(data: &[u8]) -> bool {
+    data.starts_with(b"<?xml") && data.get(5).is_some_and(u8::is_ascii_whitespace)
+}
+
+fn runtime_declaration(data: &[u8]) -> Result<(usize, Option<&[u8]>), ConfigError> {
+    if !has_xml_declaration(data) {
+        return Ok((0, None));
     }
     let end = find_after(data, 5, b"?>")?;
     let body = &data[5..end - 2];
@@ -338,10 +457,10 @@ fn runtime_declaration(data: &[u8]) -> Result<(usize, &[u8]), ConfigError> {
         }
         cursor += 1;
     }
-    if version != Some(b"1.0".as_slice()) || encoding.is_none() {
+    if version != Some(b"1.0".as_slice()) {
         return Err(ConfigError::Malformed(0));
     }
-    Ok((end, encoding.unwrap()))
+    Ok((end, encoding))
 }
 
 fn append_runtime_text(target: &mut Vec<u8>, text: &[u8]) {
@@ -505,6 +624,51 @@ mod tests {
     use super::{ConfigError, ConfigXml};
 
     const BOOT: &[&[u8]] = &[b"document", b"sysstr", b"boot"];
+
+    #[test]
+    fn runtime_xml_falls_back_from_shift_jis_to_gb18030() {
+        let bytes = b"<?xml version=\"1.0\" encoding=\"Shift_JIS\"?>\r\n\
+            <document><title>\xd5\xbd\xb9\xfa\x95\x32\x82\x36</title></document>";
+        let xml = ConfigXml::parse_runtime(bytes).unwrap();
+        assert_eq!(xml.text(&[b"document", b"title"]), Some("战国𠀀".as_bytes()));
+        assert_eq!(
+            ConfigXml::runtime_declared_encoding(bytes).unwrap(),
+            b"Shift_JIS",
+        );
+    }
+
+    #[test]
+    fn runtime_xml_accepts_unicode_byte_orders_and_common_markup() {
+        let source = "<?xml version='1.0'?><!-- header --><?style version='1'?>\
+            <document><title><![CDATA[月<&]]></title><empty /></document>";
+        let expected = ConfigXml::parse_runtime(source.as_bytes()).unwrap();
+        assert_eq!(expected.text(&[b"document", b"title"]), Some("月<&".as_bytes()));
+        assert_eq!(expected.text(&[b"document", b"empty"]), Some(b"".as_slice()));
+        let mut utf8_bom = b"\xef\xbb\xbf".to_vec();
+        utf8_bom.extend_from_slice(source.as_bytes());
+        assert_eq!(ConfigXml::parse_runtime(&utf8_bom).unwrap(), expected);
+
+        let utf16_le: Vec<_> = source.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+        assert_eq!(ConfigXml::parse_runtime(&utf16_le).unwrap(), expected);
+        let mut utf16_be = vec![0xfe, 0xff];
+        utf16_be.extend(source.encode_utf16().chain([0]).flat_map(u16::to_be_bytes));
+        assert_eq!(ConfigXml::parse_runtime(&utf16_be).unwrap(), expected);
+        let utf32_be: Vec<_> = source.chars().map(u32::from).flat_map(u32::to_be_bytes).collect();
+        assert_eq!(ConfigXml::parse_runtime(&utf32_be).unwrap(), expected);
+    }
+
+    #[test]
+    fn runtime_xml_accepts_standard_encoding_labels_and_reports_unknown_labels() {
+        let bytes = b"<?xml version='1.0' encoding='windows-1252'?><document><title>Caf\xe9</title></document>";
+        assert_eq!(
+            ConfigXml::parse_runtime(bytes).unwrap().text(&[b"document", b"title"]),
+            Some("Café".as_bytes()),
+        );
+        assert!(matches!(
+            ConfigXml::parse_runtime(b"<?xml version='1.0' encoding='unknown'?><document/>"),
+            Err(ConfigError::UnsupportedEncoding(_))
+        ));
+    }
 
     #[test]
     fn runtime_first_path_preserves_only_the_selected_duplicate() {

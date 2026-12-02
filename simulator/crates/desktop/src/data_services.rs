@@ -5,7 +5,7 @@
 //! including allocators outside this module. Raw allocations advance it by
 //! their entire reserved range; their addresses are never VM addresses.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cs2_formats::CssFile;
 use cs2_runtime::{ResourceIndex, RuntimeError};
@@ -53,7 +53,11 @@ pub(super) struct PreparedDataTables {
 
 #[derive(Default)]
 pub(super) struct DataServices {
-    pub(super) newton_legacy_gbk: bool,
+    text_decode_warnings: BTreeSet<String>,
+    pub(super) fast_forward_enabled: bool,
+    pub(super) fast_forward: bool,
+    pub(super) sound_async: super::sound_async::SoundAsyncStore,
+    pub(super) loose_scene_encoding: Option<super::cst_context_native::LooseSceneEncoding>,
     pub(super) cst_text_origins: super::cst_context_native::CstTextOrigins,
     pub(super) story_trace: bool,
     pub(super) achievements: super::achievement_native::AchievementState,
@@ -89,6 +93,7 @@ pub(super) struct DataServices {
     pub(super) sound_media: super::sound_media::SoundMediaStore,
     pub(super) host_clock: super::media_clock::HostClock,
     pub(super) list_native: super::list_native::ListNativeStore,
+    pub(super) image_list_memory: super::fes_task_platform::ImageListMemory,
     pub(super) canvas_native: super::canvas_native::CanvasNativeState,
     pub(super) transitions: super::transition_native::TransitionStore,
     pub(super) files: super::file_native::FileNativeStore,
@@ -102,6 +107,10 @@ pub(super) struct DataServices {
     pub(super) particle_external: super::particle_external::ParticleExternalStore,
     pub(super) particle_message_pe_sha256: Option<&'static str>,
     pub(super) native_profile: Option<&'static cs2_runtime::native_profile::FeatureProfile>,
+    pub(super) ordinary_native_table: Option<cs2_runtime::native_table::OrdinaryNativeTable>,
+    pub(super) ordinary_native_table_from_executable: bool,
+    pub(super) startup_companion_natives: Option<cs2_runtime::native_table::StartupCompanionNatives>,
+    pub(super) active_scene_tool_commands: Option<cs2_runtime::native_table::SceneToolCommands>,
     pub(super) kanmi_native925_verified: Option<bool>,
     pub(super) css_task_pe_sha256: Option<&'static str>,
     pub(super) css_models: super::css_model::CssModelStore,
@@ -118,6 +127,26 @@ pub(super) struct DataServices {
 }
 
 impl DataServices {
+    pub(super) fn note_text_decode(
+        &mut self, events: &mut Vec<super::LogicEvent>, frame: u64, detail: String,
+    ) {
+        if self.text_decode_warnings.len() < 4096 && self.text_decode_warnings.insert(detail.clone()) {
+            events.push(super::LogicEvent { frame, kind: "text-decode-recovered".into(), detail });
+        }
+    }
+
+    pub(super) fn has_loose_gbk_text(&self) -> bool {
+        self.loose_scene_encoding.as_ref()
+            .is_some_and(super::cst_context_native::LooseSceneEncoding::corroborated_gbk)
+    }
+
+    pub(super) fn scene_tool_commands(&self) -> cs2_runtime::native_table::SceneToolCommands {
+        self.active_scene_tool_commands
+            .or_else(|| self.ordinary_native_table.as_ref().map(|table| table.scene_tool_commands()))
+            .or_else(|| self.startup_companion_natives.as_ref().map(|table| table.scene_tool_commands))
+            .unwrap_or_default()
+    }
+
     pub(crate) fn graph_opaque_data_count(&self) -> usize {
         self.effekseer.manager.task_count() + self.css_models.owners.len()
             + self.fes_particles.graph_object_count()

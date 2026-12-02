@@ -76,7 +76,7 @@ pub use control::{
     CpuSceneEnableOverride,
 };
 pub use cpu::{
-    CpuEmoteBackend, CpuEmoteResources, CpuMotionModel, CpuPlayer, CpuTexture, CpuViewport,
+    CpuEmoteBackend, CpuEmoteResources, CpuMotionModel, CpuPlayer, CpuPlayerRenderState, CpuTexture, CpuViewport,
     DiagnosticFrame, EmoteDrawDiagnostics, EmoteDrawTarget, EmoteSpriteMesh, EmoteSpritePass,
     EmoteRepairScratch, EmoteTextureSpan, OwnedEmoteSpriteMesh, decode_rgba_rle, rasterize_emote_stencil_triangle, repair_emote_raster,
     visit_emote_texture_spans,
@@ -125,8 +125,6 @@ pub use variable_timeline::{
     CpuVariableTimelineInfo, CpuVariableTimelines, emote_variable_easing_exponent,
 };
 
-pub const NEKOPARA_PE_SHA256: &str =
-    "c71c5b85e6eca660474f156d96b0021a53a5f05690dd077d7861d72ff5b11adc";
 pub const M2PLANE_TASK_TYPE: u32 = 54;
 pub const MAX_PSB_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -147,12 +145,16 @@ pub enum EmoteError {
     Backend(String),
     InvalidReply { native: u32 },
     InvalidFrame,
+    DeviceReadback,
+    CanvasReadback,
 }
 
 impl fmt::Display for EmoteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnknownProfile => write!(f, "E-mote requires the exact identified PE profile"),
+            Self::DeviceReadback => write!(f, "E-mote device pixels are temporarily unavailable"),
+            Self::CanvasReadback => write!(f, "scene canvas pixels are temporarily unavailable"),
+            Self::UnknownProfile => write!(f, "E-mote requires an identified M2 task registration"),
             Self::UnknownTask(id) => write!(f, "E-mote task {id} is not registered"),
             Self::WrongTaskType(kind) => write!(f, "E-mote requires task type54, received {kind}"),
             Self::DuplicateTask(id) => write!(f, "E-mote task {id} is already registered"),
@@ -199,8 +201,8 @@ pub struct EmoteResource {
     bytes: Arc<Vec<u8>>,
 }
 
-/// Identity of the archive payload which won resource routing, together with
-/// the filesystem version observed around its successful decode.
+/// Identity of the routed payload and its filesystem version. The historical
+/// name also covers loose files, so they can share the same decoded-model cache.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmoteArchiveVersion {
     location: ResourceLocation,
@@ -213,13 +215,13 @@ pub struct EmoteArchiveVersion {
 
 impl EmoteArchiveVersion {
     pub fn observe(candidate: &ResourceCandidate) -> Option<Self> {
-        let ResourceLocation::Archive { path, offset, size, .. } = &candidate.location else {
-            return None;
+        let path = match &candidate.location {
+            ResourceLocation::Archive { path, .. } | ResourceLocation::File { path } => path,
         };
         let metadata = fs::metadata(path).ok()?;
-        if !metadata.is_file() || offset.checked_add(*size)? > metadata.len() {
-            return None;
-        }
+        if !metadata.is_file() { return None; }
+        if let ResourceLocation::Archive { offset, size, .. } = &candidate.location
+            && offset.checked_add(*size)? > metadata.len() { return None; }
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         Some(Self {
@@ -394,6 +396,8 @@ pub struct EmoteServiceStatus {
 pub trait EmoteDeviceReadback: std::any::Any + fmt::Debug + Send + Sync {
     fn read_rgba(&self, output: &mut [u8]) -> bool;
     fn as_any(&self) -> &dyn std::any::Any;
+    /// False after the owning renderer is retired or its device is lost.
+    fn is_valid(&self) -> bool { true }
 }
 
 /// Actual evaluated and rasterized pixels. There is no default/empty frame.
@@ -410,6 +414,16 @@ struct EmotePixels {
     rgba: OnceLock<Vec<u8>>,
     device: Option<Arc<dyn EmoteDeviceReadback>>,
     alpha_bounds: OnceLock<Option<[u32; 4]>>,
+}
+
+/// Weak storage identity for diagnostics: never retains textures or reads pixels.
+#[derive(Debug, Clone)]
+pub struct EmoteFrameIdentity(std::sync::Weak<EmotePixels>);
+
+impl EmoteFrameIdentity {
+    pub fn matches(&self, frame: &EmoteRasterFrame) -> bool {
+        self.0.ptr_eq(&Arc::downgrade(&frame.pixels))
+    }
 }
 
 impl EmoteRasterFrame {
@@ -463,15 +477,23 @@ impl EmoteRasterFrame {
     pub fn shares_pixels(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.pixels, &other.pixels)
     }
-    pub fn rgba(&self) -> &[u8] {
-        self.pixels.rgba.get_or_init(|| {
-            let size = Self::frame_bytes(self.width, self.height).unwrap();
+    pub fn diagnostic_identity(&self) -> EmoteFrameIdentity {
+        EmoteFrameIdentity(Arc::downgrade(&self.pixels))
+    }
+    pub fn is_valid(&self) -> bool {
+        self.pixels.rgba.get().is_some() || self.pixels.device.as_ref().is_some_and(|device| device.is_valid())
+    }
+    pub fn rgba(&self) -> Result<&[u8]> {
+        if self.pixels.rgba.get().is_none() {
+            let device = self.device().filter(|device| device.is_valid()).ok_or(EmoteError::DeviceReadback)?;
+            let size = Self::frame_bytes(self.width, self.height)?;
             let mut rgba = vec![0; size];
-            if !self.pixels.device.as_ref().is_some_and(|device| device.read_rgba(&mut rgba)) {
-                panic!("E-mote device readback failed; rebuild the pose instead of using stale pixels");
+            if !device.read_rgba(&mut rgba) {
+                return Err(EmoteError::DeviceReadback);
             }
-            rgba
-        })
+            let _ = self.pixels.rgba.set(rgba);
+        }
+        Ok(self.pixels.rgba.get().ok_or(EmoteError::DeviceReadback)?)
     }
 
     /// Return the original frame when possible, otherwise clip and pad it to a full viewport.
@@ -494,6 +516,7 @@ impl EmoteRasterFrame {
         let bottom = (origin[1] + i64::from(self.height)).min(i64::from(size[1]));
         let mut rgba = vec![0; byte_count];
         if right > left && bottom > top {
+            let pixels = self.rgba()?;
             let source_x = (left - origin[0]) as usize;
             let source_y = (top - origin[1]) as usize;
             let source_stride = self.width as usize;
@@ -503,18 +526,18 @@ impl EmoteRasterFrame {
                 let source = ((source_y + row) * source_stride + source_x) * 4;
                 let target = ((top as usize + row) * target_stride + left as usize) * 4;
                 rgba[target..target + row_bytes]
-                    .copy_from_slice(&self.rgba()[source..source + row_bytes]);
+                    .copy_from_slice(&pixels[source..source + row_bytes]);
             }
         }
         Self::new(size[0], size[1], [0, 0], rgba)
     }
 
-    fn rgba_mut(&mut self) -> &mut [u8] {
-        self.rgba();
+    fn rgba_mut(&mut self) -> Result<&mut [u8]> {
+        self.rgba()?;
         let pixels = Arc::make_mut(&mut self.pixels);
         pixels.device = None;
         pixels.alpha_bounds.take();
-        pixels.rgba.get_mut().unwrap()
+        pixels.rgba.get_mut().map(Vec::as_mut_slice).ok_or(EmoteError::InvalidFrame)
     }
 
     fn try_recycle(self) -> Option<Vec<u8>> {
@@ -522,10 +545,11 @@ impl EmoteRasterFrame {
     }
 
     /// Nonzero-alpha bounds in local pixels, with exclusive right and bottom.
-    pub fn alpha_bounds(&self) -> Option<[u32; 4]> {
-        *self.pixels.alpha_bounds.get_or_init(|| {
+    pub fn alpha_bounds(&self) -> Result<Option<[u32; 4]>> {
+        let rgba = self.rgba()?;
+        Ok(*self.pixels.alpha_bounds.get_or_init(|| {
             let mut bounds = [self.width, self.height, 0, 0];
-            for (row, pixels) in self.rgba().chunks_exact(self.width as usize * 4).enumerate() {
+            for (row, pixels) in rgba.chunks_exact(self.width as usize * 4).enumerate() {
                 let mut pixels = pixels.chunks_exact(4);
                 if let Some(first) = pixels.position(|pixel| pixel[3] != 0) {
                     let last = pixels.rposition(|pixel| pixel[3] != 0)
@@ -537,7 +561,7 @@ impl EmoteRasterFrame {
                 }
             }
             (bounds[0] < bounds[2]).then_some(bounds)
-        })
+        }))
     }
 }
 
@@ -577,6 +601,7 @@ pub trait EmoteBackend: Send {
     fn uses_unfiltered_m2_texture(&self, _task: u32) -> bool {
         false
     }
+    fn m2_texture_filter(&self, _task: u32) -> Option<u32> { None }
 
     fn cached_m2_model(
         &self, _task: u32, _name: &[u8], _version: &EmoteArchiveVersion,
@@ -594,9 +619,16 @@ pub trait EmoteBackend: Send {
         self.advance(task, tick)
     }
     fn render_rgba(&mut self, task: u32) -> Result<EmoteRasterFrame>;
+    fn render_sampled_scene_rgba(
+        &mut self, _task: u32, _sample: &CpuPlayer, _variables: &BTreeMap<String, f64>,
+    ) -> Result<EmoteRasterFrame> {
+        Err(EmoteError::Backend("backend does not support sampled scene poses".into()))
+    }
     fn scene_raster_player(&self, _task: u32) -> Option<(&CpuPlayer, CpuViewport)> {
         None
     }
+    /// Read-only diagnostics must also see players hidden by a held transition surface.
+    fn diagnostic_player(&self, _task: u32) -> Option<(&CpuPlayer, CpuViewport)> { None }
     fn can_defer_scene_raster(&self, _task: u32) -> bool {
         false
     }
@@ -710,6 +742,7 @@ pub trait EmoteBackend: Send {
     fn surface_holds_tick(&self, _task: u32, _now: u32) -> Result<bool> {
         Err(EmoteError::Backend("backend does not expose M2 surface ownership".into()))
     }
+    fn hold_idle_scene_tick(&mut self, _task: u32, _now: u32) -> bool { false }
     /// Original M2Plane+388 is ARGB, defaultffffffff in constructor237cf0.
     /// Hosts propagate actual task color here; this is separate from native919.
     fn set_base_argb(&mut self, _task: u32, _argb: u32) -> Result<()> {
@@ -757,16 +790,12 @@ impl EmoteServices {
         self.bound && self.backend.is_some()
     }
 
-    pub fn bind_pe_sha256(&mut self, sha256: &str) -> bool {
-        let matched = NEKOPARA_PE_SHA256.eq_ignore_ascii_case(sha256);
-        // Binding is initialization only. Do not silently transplant live
-        // objects or a backend from one game into another profile.
-        if !matched {
-            self.bound = false;
-        } else if self.tasks.is_empty() {
-            self.bound = true;
+    pub fn bind_m2_tasks(&mut self) -> Result<()> {
+        if !self.tasks.is_empty() {
+            return Err(EmoteError::Backend("cannot bind M2 while tasks are alive".into()));
         }
-        self.bound && matched
+        self.bound = true;
+        Ok(())
     }
 
     pub fn set_backend(&mut self, backend: Box<dyn EmoteBackend>) -> Result<()> {
@@ -902,6 +931,9 @@ impl EmoteServices {
     pub fn uses_unfiltered_m2_texture(&self, task: u32) -> bool {
         self.backend.as_ref().is_some_and(|backend| backend.uses_unfiltered_m2_texture(task))
     }
+    pub fn m2_texture_filter(&self, task: u32) -> Option<u32> {
+        self.backend.as_ref()?.m2_texture_filter(task)
+    }
 
     pub fn cached_m2_model(
         &self, task: u32, name: &[u8], version: &EmoteArchiveVersion,
@@ -986,6 +1018,10 @@ impl EmoteServices {
         Ok(())
     }
 
+    pub fn hold_idle_scene_tick(&mut self, task: u32, now: u32) -> bool {
+        self.backend.as_mut().is_some_and(|backend| backend.hold_idle_scene_tick(task, now))
+    }
+
     pub fn render_rgba(&mut self, task: u32) -> Result<EmoteRasterFrame> {
         self.require_task(task)?;
         self.backend
@@ -994,8 +1030,19 @@ impl EmoteServices {
             .render_rgba(task)
     }
 
+    pub fn render_sampled_scene_rgba(
+        &mut self, task: u32, sample: &CpuPlayer, variables: &BTreeMap<String, f64>,
+    ) -> Result<EmoteRasterFrame> {
+        self.require_task(task)?;
+        self.backend.as_mut().ok_or(EmoteError::MissingBackend)?
+            .render_sampled_scene_rgba(task, sample, variables)
+    }
+
     pub fn scene_raster_player(&self, task: u32) -> Option<(&CpuPlayer, CpuViewport)> {
         self.backend.as_ref()?.scene_raster_player(task)
+    }
+    pub fn diagnostic_player(&self, task: u32) -> Option<(&CpuPlayer, CpuViewport)> {
+        self.backend.as_ref()?.diagnostic_player(task)
     }
 
     pub fn can_defer_scene_raster(&self, task: u32) -> bool {
@@ -1189,7 +1236,62 @@ impl EmoteServices {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_pixels_can_be_retried_after_a_temporary_readback_failure() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug, Default)]
+        struct DelayedReadback(AtomicUsize);
+
+        impl EmoteDeviceReadback for DelayedReadback {
+            fn read_rgba(&self, output: &mut [u8]) -> bool {
+                if self.0.fetch_add(1, Ordering::Relaxed) == 0 { return false; }
+                output.copy_from_slice(&[10, 20, 30, 255]);
+                true
+            }
+
+            fn as_any(&self) -> &dyn std::any::Any { self }
+        }
+
+        let device = Arc::new(DelayedReadback::default());
+        let frame = EmoteRasterFrame::from_device(1, 1, [0, 0], device.clone())?;
+        assert_eq!(frame.alpha_bounds(), Err(EmoteError::DeviceReadback));
+        assert!(frame.is_valid());
+        assert_eq!(frame.alpha_bounds()?, Some([0, 0, 1, 1]));
+        assert_eq!(frame.rgba()?, [10, 20, 30, 255]);
+        assert_eq!(device.0.load(Ordering::Relaxed), 2);
+        Ok(())
+    }
     use std::io::Write;
+
+    #[test]
+    fn visual_progress_frame_identity_does_not_retain_pixels_or_alias_new_results() {
+        let frame = EmoteRasterFrame::new(1, 1, [0, 0], vec![1, 2, 3, 255]).unwrap();
+        let identity = frame.diagnostic_identity();
+        assert_eq!(Arc::strong_count(&frame.pixels), 1);
+        assert!(identity.matches(&frame.clone()));
+        let pixels = Arc::downgrade(&frame.pixels);
+        drop(frame);
+        assert!(pixels.upgrade().is_none(), "diagnostics must not pin frame/texture resources");
+        let next = EmoteRasterFrame::new(1, 1, [0, 0], vec![1, 2, 3, 255]).unwrap();
+        assert!(!identity.matches(&next), "equal pixels in a new result have a different storage identity");
+    }
+
+    #[test]
+    fn loose_model_version_tracks_file_replacement_without_redecoding_bytes() {
+        let path = std::env::temp_dir().join(format!("cs2-loose-model-version-{}", std::process::id()));
+        fs::write(&path, b"first PSZ").unwrap();
+        let source = ResourceCandidate { name: "actor.psz".into(), size: 9, priority: 0,
+            location: ResourceLocation::File { path: path.clone() } };
+        let first = EmoteArchiveVersion::observe(&source);
+        assert!(first.is_some(), "loose files need the same versioned model reuse as archive entries");
+        assert_eq!(first, EmoteArchiveVersion::observe(&source));
+        fs::write(&path, b"replacement PSZ with different size").unwrap();
+        assert_ne!(first, EmoteArchiveVersion::observe(&source));
+        fs::remove_file(&path).unwrap();
+        assert!(EmoteArchiveVersion::observe(&source).is_none());
+    }
 
     fn psz(body: &[u8]) -> Vec<u8> {
         let mut compressor =
@@ -1243,9 +1345,9 @@ mod tests {
     #[test]
     fn raster_frame_viewport_materialization_clips_and_reuses_matching_frames() -> Result<()> {
         let matching = EmoteRasterFrame::new(1, 1, [0, 0], vec![1, 2, 3, 4])?;
-        let address = matching.rgba().as_ptr();
+        let address = matching.rgba().unwrap().as_ptr();
         let matching = matching.into_viewport([1, 1])?;
-        assert_eq!(matching.rgba().as_ptr(), address);
+        assert_eq!(matching.rgba().unwrap().as_ptr(), address);
 
         let cropped = EmoteRasterFrame::new(2, 2, [1, 1], vec![
             1, 2, 3, 255, 4, 5, 6, 255,
@@ -1253,20 +1355,20 @@ mod tests {
         ])?;
         let expanded = cropped.clone().into_viewport([3, 2])?;
         assert_eq!(expanded.origin(), [0, 0]);
-        assert_eq!(expanded.rgba(), [
+        assert_eq!(expanded.rgba().unwrap(), [
             [0u8, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0],
             [0, 0, 0, 0], [1, 2, 3, 255], [4, 5, 6, 255],
         ].concat().as_slice());
 
-        let clipped = EmoteRasterFrame::new(2, 2, [-1, 0], cropped.rgba().to_vec())?
+        let clipped = EmoteRasterFrame::new(2, 2, [-1, 0], cropped.rgba().unwrap().to_vec())?
             .into_viewport([2, 2])?;
-        assert_eq!(clipped.rgba(), [
+        assert_eq!(clipped.rgba().unwrap(), [
             [4u8, 5, 6, 255], [0, 0, 0, 0],
             [10, 11, 12, 255], [0, 0, 0, 0],
         ].concat().as_slice());
         let outside = EmoteRasterFrame::new(1, 1, [5, 5], vec![255; 4])?
             .into_viewport([2, 2])?;
-        assert!(outside.rgba().iter().all(|&byte| byte == 0));
+        assert!(outside.rgba().unwrap().iter().all(|&byte| byte == 0));
         assert!(outside.into_viewport([0, 2]).is_err());
         assert!(cropped.into_viewport([u32::MAX, u32::MAX]).is_err());
         Ok(())
@@ -1275,8 +1377,8 @@ mod tests {
     #[test]
     fn no_backend_cannot_register_an_apparently_working_task() {
         let mut services = EmoteServices::default();
-        assert!(!services.bind_pe_sha256(&"0".repeat(64)));
-        assert!(services.bind_pe_sha256(NEKOPARA_PE_SHA256));
+        assert!(matches!(services.register_task(7, 54), Err(EmoteError::UnknownProfile)));
+        services.bind_m2_tasks().unwrap();
         assert!(!services.backend_ready());
         assert!(matches!(
             services.register_task(7, 54),

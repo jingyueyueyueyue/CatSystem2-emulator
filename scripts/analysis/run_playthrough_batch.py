@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import nullcontext
 import ctypes
 from datetime import datetime
 import hashlib
@@ -19,6 +20,8 @@ import subprocess
 import tempfile
 import time
 from xml.etree import ElementTree as ET
+
+from batch_progress import BatchProgress
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -38,6 +41,9 @@ REPLAY_STATUS = re.compile(rb"replay_status=([a-z][a-z0-9_]*)(?=\s)")
 ENDING_EVENT = re.compile(rb"replay frame=([0-9]+) ending_(card|verified)=([A-Za-z0-9_]+)(?=\s)")
 ENGINE_ERROR = re.compile(rb"frame=([0-9]+) (task-error|vm-error) (.*)")
 ROUTE_DIAGNOSTIC = re.compile(r"trace-native:[0-9]+|inspect-log:[1-9][0-9]*")
+WINDOW_SNAPSHOT = re.compile(r"^frame (\d+): wait .*? windows\(owner,.*?\)=\[(.*?)\] body_wait_shell\(")
+WINDOW_NAME = re.compile(r'\(\d+, "([a-zA-Z0-9_.]+)", (?:true|false), ')
+REPLAY_EVENT_LINE = re.compile(r"^frame=(\d+) (.*)$")
 GUARDED_BODY_INPUT = re.compile(
     r"legacy-(?:(?:02|06|16|19)-(?:enter|continue|opening|segment)|02-next-segment|(?:02|16)-continuous"
     r"|(?:04|05)-(?:enter|opening|segment)"
@@ -48,7 +54,7 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 SAVE_NAME = re.compile(r"save(?:[0-9]+|gen)\.dat|slot_.*\.cs2save", re.IGNORECASE)
 REUSABLE_ATTEMPT_STATUSES = {
     "checkpoint_reached", "engine_error", "unexpected_branch", "unknown_state",
-    "unrecognized_wait", "input_missed", "checkpoint_mismatch",
+    "unrecognized_wait", "input_missed", "checkpoint_mismatch", "visual_review_required",
 }
 
 
@@ -126,6 +132,33 @@ def load_ordinary_saves(path):
             or not isinstance(manifest.get("approved"), dict)):
         raise ValueError("invalid ordinary save manifest")
     return manifest["approved"]
+
+
+def complete_css_file(path, size):
+    with path.open("rb") as stream:
+        header = stream.read(16)
+    return (len(header) == 16 and header[:4] == b"CSS\0"
+            and int.from_bytes(header[4:8], "little") <= size - 16)
+
+
+def load_checkpoint_files(files):
+    if not isinstance(files, dict) or not files:
+        raise ValueError("checkpoint_files must map profile filenames to archived files")
+    staged = {}
+    for name, source in files.items():
+        if not (re.fullmatch(r"save(?:[0-9]{4}|gen)\.dat", name) or name in {"dic.dat", "setup.xml"}):
+            raise ValueError(f"invalid checkpoint profile filename: {name}")
+        relative = manifest_path(source)
+        if len(relative.parts) < 3 or relative.parts[0] != "archive":
+            raise ValueError("checkpoint sources must be in the workspace archive")
+        path = ROOT / relative
+        info = checked_path(path)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"checkpoint source is not a regular file: {path}")
+        if SAVE_NAME.fullmatch(name) and not complete_css_file(path, info.st_size):
+            raise ValueError(f"checkpoint source is not a complete CSS file: {path}")
+        staged[name] = path
+    return staged
 
 
 def stage_ordinary_save(save, game_path, player, profile):
@@ -273,11 +306,19 @@ class ReplayProgress:
         return self.replay_status or ("missing_replay_status" if self.expects_checkpoint else "visual_review_required")
 
 
-def wait_for_replay(process, events, progress, deadline, poll_interval):
+def wait_for_replay(process, events, progress, deadline, poll_interval, *, watchdog_seconds=None):
+    started = time.monotonic()
     try:
         while process.poll() is None:
             progress.sample(events)
             remaining = deadline - time.monotonic()
+            if watchdog_seconds is not None:
+                last_tick = progress.last_advance if progress.last_advance is not None else started
+                watchdog_remaining = watchdog_seconds - (time.monotonic() - last_tick)
+                if watchdog_remaining <= 0 and process.poll() is None:
+                    progress.watchdog_stalled = True
+                    return True
+                remaining = min(remaining, watchdog_remaining)
             if remaining <= 0:
                 return process.poll() is None
             try:
@@ -305,6 +346,55 @@ def route_stop_diagnostics(host_path):
     if lines and (reason := ROUTE_STOP.fullmatch(lines[-1])) and not reason[2].startswith(b"verified "):
         diagnostics.update(frame=int(reason[1]), reason=reason[2].decode("utf-8", errors="replace"))
     return diagnostics or None
+
+
+def check_fes_windows(host_path, checks):
+    snapshots = {}
+    with host_path.open(encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            if (match := WINDOW_SNAPSHOT.match(line)) and (frame := int(match[1])) in checks:
+                snapshots[frame] = WINDOW_NAME.findall(match[2])
+    return [
+        {"frame": frame, "expected": expected, "actual": snapshots.get(frame),
+         "passed": frame in snapshots and set(expected) == set(snapshots[frame])}
+        for frame, expected in checks.items()
+    ]
+
+
+def check_replay_events(events_path, checks):
+    rows = [{**check, "matched_frame": None} for check in checks]
+    with events_path.open(encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            match = REPLAY_EVENT_LINE.match(line)
+            if match is None:
+                continue
+            frame = int(match[1])
+            for row in rows:
+                if (row["matched_frame"] is None and row["from"] <= frame <= row["through"]
+                        and row["contains"] in match[2]):
+                    row["matched_frame"] = frame
+    return rows
+
+
+def check_replay_pixels(prefix, checks):
+    from PIL import Image, ImageChops
+
+    crops = {}
+    rows = []
+    for check in checks:
+        bounds = tuple(check["bounds"])
+        for frame in (check["before"], check["after"]):
+            key = (frame, bounds)
+            if key not in crops:
+                path = prefix.with_name(f"{prefix.name}.{frame:04}.png")
+                with Image.open(path) as image:
+                    if bounds[2] > image.width or bounds[3] > image.height:
+                        raise ValueError(f"pixel check bounds exceed capture: {path}")
+                    crops[key] = image.crop(bounds).convert("RGB")
+        difference = ImageChops.difference(crops[check["before"], bounds], crops[check["after"], bounds])
+        changed = difference.getbbox() is not None
+        rows.append({**check, "changed": changed, "passed": changed == (check["expect"] == "changed")})
+    return rows
 
 
 def seed_fast_text_profile(profile):
@@ -339,13 +429,20 @@ def load_attempt_history(cache_root, indices):
         try:
             receipt = json.loads(path.read_text(encoding="utf-8"))
             key = receipt.get("attempt_key")
+            if receipt.get("status") == "visual_review_required" and (
+                receipt.get("exit_code") != 0
+                or receipt.get("last_frame") != int(receipt["command"][3])
+                or not all((Path(receipt["output"]) / capture).is_file()
+                           for capture in receipt["captures"])
+            ):
+                continue
             if (receipt.get("index") == index and is_sha256(key)
                     and receipt.get("status") in REUSABLE_ATTEMPT_STATUSES
                     and isinstance(receipt.get("seconds"), (float, int))
                     and not receipt.get("timed_out")
                     and all(Path(receipt[field]).is_file() for field in ("stdout", "stderr"))):
                 receipts.setdefault((index, key), (path, receipt))
-        except (OSError, ValueError, TypeError, AttributeError, KeyError):
+        except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError):
             continue
     return receipts
 
@@ -375,7 +472,8 @@ def attempt_key(player_sha256, game_path, command_args, timeout, stall_seconds, 
 
 def run_case(index, game, frames, inputs, player, output, timeout, env, *,
              route=None, diagnostics=(), stall_seconds=30, ordinary_save=None, neko_language=None,
-             fast_text=False, reuse_attempts=None, game_root_override=None):
+             fast_text=False, reuse_attempts=None, game_root_override=None, checkpoint_files=None,
+             watchdog=False, window_checks=None, event_checks=None, pixel_checks=None, save_checks=None):
     game_root = game_root_override if game_root_override is not None else ROOT / game["root"]
     game_path = game_root
     if ordinary_save is None:
@@ -400,6 +498,13 @@ def run_case(index, game, frames, inputs, player, output, timeout, env, *,
 
     started = time.monotonic()
     profile = prefix.with_suffix(".profile")
+    if checkpoint_files:
+        profile.mkdir()
+        for name, source in checkpoint_files.items():
+            target = profile / name
+            shutil.copyfile(source, target)
+            # Games use save timestamps to choose the initial slot and page.
+            os.utime(target, ns=(target.stat().st_atime_ns, source.stat().st_mtime_ns))
     if neko_language is not None:
         from stage_neko_cold_language import seed_language_profile
 
@@ -426,7 +531,7 @@ def run_case(index, game, frames, inputs, player, output, timeout, env, *,
     if not save_rejected:
         if fast_text:
             text_setup = seed_fast_text_profile(profile)
-        if reuse_attempts is not None:
+        if reuse_attempts is not None and not any((checkpoint_files, window_checks, event_checks, pixel_checks, save_checks)):
             player_sha256, history = reuse_attempts
             try:
                 key = attempt_key(player_sha256, game_path, [frames, route, inputs, diagnostics],
@@ -451,14 +556,16 @@ def run_case(index, game, frames, inputs, player, output, timeout, env, *,
         with events_path.open("xb") as events, host_path.open("xb") as host, \
                 events_path.open("rb") as reader:
             try:
-                process = subprocess.Popen(command, cwd=ROOT, env=env, stdout=events, stderr=host)
+                process = subprocess.Popen(command, cwd=ROOT, env=env, stdout=events, stderr=host,
+                                           creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
             except OSError as error:
                 host.write(f"{error}\n".encode("utf-8", errors="backslashreplace"))
             else:
                 with process:
                     pid = process.pid
                     timed_out = wait_for_replay(process, reader, progress, deadline,
-                                                min(1, stall_window / 4))
+                                                min(1, stall_window / 4),
+                                                watchdog_seconds=stall_seconds if watchdog else None)
                     if not timed_out:
                         exit_code = process.returncode
 
@@ -467,6 +574,8 @@ def run_case(index, game, frames, inputs, player, output, timeout, env, *,
     status = progress.status(save_rejected=save_rejected, timed_out=timed_out,
                              exit_code=exit_code, frame_idle_seconds=frame_idle_seconds,
                              stall_window=stall_window)
+    if getattr(progress, "watchdog_stalled", False) and status != "engine_error":
+        status = "watchdog_stalled"
 
     record = {
         "index": index,
@@ -493,6 +602,34 @@ def run_case(index, game, frames, inputs, player, output, timeout, env, *,
     }
     if save_receipt is not None:
         record["ordinary_save"] = save_receipt
+    if checkpoint_files:
+        record["checkpoint_files"] = {name: str(path) for name, path in checkpoint_files.items()}
+    if record["status"] in {"visual_review_required", "frame_limit"}:
+        if event_checks:
+            record["event_checks"] = check_replay_events(events_path, event_checks)
+            if any(row["matched_frame"] is None for row in record["event_checks"]):
+                record["status"] = "event_check_failed"
+        if window_checks:
+            record["window_checks"] = check_fes_windows(host_path, window_checks)
+            if not all(check["passed"] for check in record["window_checks"]):
+                record["status"] = "window_check_failed"
+        if pixel_checks:
+            record["pixel_checks"] = check_replay_pixels(prefix, pixel_checks)
+            if not all(check["passed"] for check in record["pixel_checks"]):
+                record["status"] = "pixel_check_failed"
+        if save_checks:
+            record["save_checks"] = []
+            for name, seed in save_checks.items():
+                expected = file_sha256(checkpoint_files[seed]) if seed is not None else None
+                path = profile / name
+                actual = file_sha256(path) if path.is_file() else None
+                complete = actual is not None and complete_css_file(path, path.stat().st_size)
+                record["save_checks"].append({
+                    "file": name, "seed": seed, "expected_sha256": expected,
+                    "actual_sha256": actual, "passed": complete and (seed is None or actual == expected),
+                })
+            if not all(check["passed"] for check in record["save_checks"]):
+                record["status"] = "save_check_failed"
     if neko_language is not None:
         record["neko_language"] = neko_language
     if text_setup is not None:
@@ -538,7 +675,7 @@ def available_ram_bytes():
 
 
 def run_batch(cases, player, output, args, env, ordinary_saves=None, *, fast_text=False,
-              reuse_attempts=None, game_root_override=None):
+              reuse_attempts=None, game_root_override=None, ledger=None, strict=False):
     pending = deque(cases)
     active = {}
     case_failed = False
@@ -548,8 +685,9 @@ def run_batch(cases, player, output, args, env, ordinary_saves=None, *, fast_tex
             while pending and len(active) < args.jobs:
                 free_ram = available_ram_bytes()
                 free_disk = shutil.disk_usage(output).free
-                required_ram = int((args.reserve_ram_gib + (len(active) + 1) * args.ram_per_job_gib) * GIB)
-                required_disk = int((args.reserve_disk_gib + (len(active) + 1) * args.disk_per_job_gib) * GIB)
+                # Available resources already exclude resident processes and written files.
+                required_ram = int((args.reserve_ram_gib + args.ram_per_job_gib) * GIB)
+                required_disk = int((args.reserve_disk_gib + args.disk_per_job_gib) * GIB)
                 if free_ram < required_ram or free_disk < required_disk:
                     if active:
                         break
@@ -578,15 +716,30 @@ def run_batch(cases, player, output, args, env, ordinary_saves=None, *, fast_tex
                     print("Playback resources available; resuming batch", flush=True)
                     admission_deadline = None
                 index, game, settings = pending.popleft()
+                receipt = output / f"{index:02}.json"
+                if settings.get("defer"):
+                    result = {"index": index, "game": game["root"], "status": "scenario_deferred",
+                              "reason": settings["defer"], "exit_code": None, "seconds": 0, "captures": []}
+                    write_json(receipt, result)
+                    case_failed |= strict
+                    if ledger:
+                        ledger.finish(game["root"], result, receipt)
+                    continue
                 save_id = settings.get("ordinary_save")
                 ordinary_save = None if save_id is None else (save_id, ordinary_saves[save_id])
+                if ledger:
+                    ledger.start(game["root"], receipt)
                 task = pool.submit(run_case, index, game, settings.get("frames", args.frames),
                                    settings.get("inputs", []), player, output, args.timeout, env,
                                    route=settings.get("route"), diagnostics=settings.get("diagnostics", ()),
                                    stall_seconds=args.stall_seconds,
                                    ordinary_save=ordinary_save, neko_language=settings.get("neko_language"),
                                    fast_text=fast_text, reuse_attempts=reuse_attempts,
-                                   game_root_override=game_root_override)
+                                   game_root_override=game_root_override,
+                                   checkpoint_files=settings.get("checkpoint_files"), watchdog=ledger is not None,
+                                   window_checks=settings.get("window_checks"),
+                                   event_checks=settings.get("event_checks"),
+                                   pixel_checks=settings.get("pixel_checks"), save_checks=settings.get("save_checks"))
                 active[task] = (index, game, settings)
             if active:
                 recheck_resources = pending and len(active) < args.jobs
@@ -604,7 +757,16 @@ def run_batch(cases, player, output, args, env, ordinary_saves=None, *, fast_tex
                             "seconds": 0, "captures": [], "reason": str(error),
                         }
                         write_json(output / f"{index:02}.json", result)
-                    case_failed |= result["status"] in {"ordinary_save_rejected", "case_setup_failed"}
+                    case_failed |= result["status"] in {
+                        "ordinary_save_rejected", "case_setup_failed", "window_check_failed", "pixel_check_failed",
+                        "event_check_failed", "save_check_failed",
+                    }
+                    if strict:
+                        case_failed |= (result.get("exit_code") != 0 or result.get("first_engine_error") is not None
+                                        or result["status"] not in {"visual_review_required", "frame_limit",
+                                                                    "checkpoint_reached", "ending_verified"})
+                    if ledger:
+                        ledger.finish(game["root"], result, output / f"{index:02}.json")
                     print(f'{result["index"]:02}: {result["status"]}, {result["seconds"]}s', flush=True)
     return int(case_failed)
 
@@ -647,6 +809,18 @@ def new_output_directory(cache_root, now):
                                  suffix="_playthrough", dir=month))
 
 
+def postrun_ending_evidence(case_dir, index, ending):
+    """Identify the artifacts reviewed after a fixed-frame ending run."""
+    name = f"{index:02}"
+    return {path.as_posix(): file_sha256(case_dir / path) for path in (
+        Path(f"{name}.events.log"), Path(f"{name}.host.log"),
+        Path(f"{name}.{ending['card_frame']:04}.png"),
+        Path(f"{name}.{ending['clear_verified_frame']:04}.png"),
+        Path(f"{name}.profile/savegen.dat"), Path(f"{name}.cold.events.log"),
+        Path(f"{name}.cold.host.log"),
+    )}
+
+
 def find_cleared_cases(games, indices, cache_root):
     """Reuse completed first-ending receipts across candidates in the same test campaign."""
     pending = {index: (ROOT / games[index]["root"]).resolve() for index in indices}
@@ -659,9 +833,10 @@ def find_cleared_cases(games, indices, cache_root):
             receipt_path = batch / f"{index:02}.json"
             try:
                 receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+                replay_status = receipt.get("replay_status")
                 if (receipt.get("status") != "ending_verified" or receipt.get("index") != index
                         or Path(receipt["game"]) != game_path or receipt.get("exit_code") != 0
-                        or receipt.get("replay_status") != "completed" or receipt.get("timed_out")
+                        or replay_status not in ("completed", "frame_limit") or receipt.get("timed_out")
                         or receipt.get("first_engine_error")):
                     continue
                 ending = receipt["ending"]
@@ -682,9 +857,17 @@ def find_cleared_cases(games, indices, cache_root):
                 progress = ReplayProgress(state_mode=True)
                 with (case_dir / f"{index:02}.events.log").open("rb") as events:
                     progress.sample(events)
-                if (progress.first_engine_error or progress.replay_status != "completed"
-                        or not progress.verified_ending
-                        or any(ending.get(key) != value for key, value in progress.verified_ending.items())):
+                if progress.first_engine_error or progress.replay_status != replay_status:
+                    continue
+                if replay_status == "completed":
+                    if not progress.verified_ending or any(
+                        ending.get(key) != value for key, value in progress.verified_ending.items()
+                    ):
+                        continue
+                elif (progress.frame != receipt.get("last_frame")
+                      or progress.frame != ending["clear_verified_frame"]
+                      or "postrun_evidence" not in ending
+                      or ending["postrun_evidence"] != postrun_ending_evidence(case_dir, index, ending)):
                     continue
             except (OSError, ValueError, TypeError, AttributeError, KeyError):
                 # A partial, outdated or removed receipt cannot exclude a game.
@@ -727,9 +910,29 @@ def identify_player(player, *, require_integration=False):
     return {**identity, "source_tree_sha256": after, "provenance": str(provenance)}
 
 
+def playthrough_cache_root(option: Path | None = None, *, single_game: bool = False) -> Path:
+    override = os.environ.get("CS2_BUILD_CACHE_ROOT")
+    if option is not None:
+        if not option.is_absolute():
+            raise ValueError("--cache-root must be an absolute path")
+        base = option
+    elif override:
+        base = Path(override)
+        if not base.is_absolute():
+            raise ValueError("CS2_BUILD_CACHE_ROOT must be an absolute path")
+    elif single_game or os.name != "nt":
+        return ROOT / "archive"
+    elif Path("F:/").is_dir():
+        base = Path("F:/CS2-build-cache")
+    else:
+        base = Path(os.environ.get("SystemDrive", "C:") + "/cs2-playthrough-cache")
+    return base / "playthrough"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--player", type=Path, required=True)
+    parser.add_argument("--cache-root", type=Path, help="absolute directory for the playthrough cache")
     game_input = parser.add_mutually_exclusive_group()
     game_input.add_argument("--game-root", type=Path,
                             help="run one case (index 0) directly from an existing game directory")
@@ -742,15 +945,21 @@ def main():
     parser.add_argument("--ordinary-saves", type=Path,
                         help="reviewed manifest; only scenarios with an approved ordinary_save ID preload a slot")
     parser.add_argument("--skip-cleared", action="store_true",
-                        help="first-ending campaign: skip games with an archived verified ending")
+                        help="without a progress ledger, skip games with an archived verified ending")
     parser.add_argument("--fast-text", action="store_true",
                         help="seed the fastest native text speed in each isolated replay profile")
+    parser.add_argument("--mute", action="store_true",
+                        help="silence Windows audio output while retaining playback timing")
     parser.add_argument("--reuse-attempts", action="store_true",
-                        help="reuse a prior checkpoint or diagnosed stop for identical replay inputs")
+                        help="reuse a completed frame run, checkpoint, or diagnosed stop for identical inputs")
     parser.add_argument("--frames", type=int, default=12)
     parser.add_argument("--button-probe", action="store_true",
                         help="record actual mouse targets at fixed-frame inspect checkpoints")
-    parser.add_argument("--jobs", type=int, default=2)
+    parser.add_argument("--strict", action="store_true",
+                        help="return a failing exit code for engine errors, missed inputs and incomplete runs")
+    parser.add_argument("--jobs", type=int, default=2, help="worker cap, or 0 to derive it from available CPU cores")
+    parser.add_argument("--progress", type=Path,
+                        help="persist this campaign's checkpoints, blockers and verified clear results")
     parser.add_argument("--timeout", type=int, default=600)
     parser.add_argument("--stall-seconds", type=float, default=30,
                         help="timeout stall window in seconds (capped at half the timeout)")
@@ -774,8 +983,11 @@ def main():
     indices = list(dict.fromkeys(args.indices)) if args.indices else default_indices
     if any(index < 0 or index >= len(games) for index in indices):
         parser.error("sample index outside the inventory")
-    if min(args.jobs, args.frames, args.timeout) < 1:
-        parser.error("jobs, frames and timeout must be positive")
+    if min(args.frames, args.timeout) < 1 or args.jobs < 0:
+        parser.error("frames and timeout must be positive and jobs nonnegative")
+    if args.jobs == 0:
+        cpu_count = getattr(os, "process_cpu_count", os.cpu_count)
+        args.jobs = max(1, (cpu_count() or 1) // 2)
     if args.admission_wait_seconds < 0:
         parser.error("admission wait must be nonnegative")
     budgets = (args.stall_seconds, args.ram_per_job_gib, args.disk_per_job_gib,
@@ -783,17 +995,28 @@ def main():
     if any(not math.isfinite(value) or value <= 0 for value in budgets):
         parser.error("stall seconds and resource budgets must be finite and positive")
     now = datetime.now().astimezone()
-    if args.game_root is not None or os.name != "nt":
-        default_root = ROOT / "archive"
-    else:
-        default_root = Path("F:/CS2-build-cache/playthrough")
-    cache_override = os.environ.get("CS2_BUILD_CACHE_ROOT")
-    cache_root = Path(cache_override) / "playthrough" if cache_override else default_root
-    if not cache_root.is_absolute():
-        parser.error("CS2_BUILD_CACHE_ROOT must be an absolute path")
     try:
-        cleared = find_cleared_cases(games, indices, cache_root) if args.skip_cleared else {}
+        cache_root = playthrough_cache_root(args.cache_root, single_game=args.game_root is not None)
+        with BatchProgress(args.progress) if args.progress else nullcontext() as ledger:
+            if ledger:
+                ledger.sync_inventory(games, default_indices)
+            return run_selection(args, parser, games, indices, cache_root, now, ledger)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+
+
+def run_selection(args, parser, games, indices, cache_root, now, ledger):
+    try:
+        cleared = {}
+        if ledger:
+            for index in indices:
+                if row := ledger.cleared(games[index]["root"]):
+                    cleared[index] = {"index": index, "game": games[index]["root"], "status": "skipped_cleared",
+                                      "ending": row["ending"], "ending_receipt": row["clear_evidence"]}
         pending = [index for index in indices if index not in cleared]
+        if args.skip_cleared and ledger is None:
+            cleared.update(find_cleared_cases(games, pending, cache_root))
+            pending = [index for index in pending if index not in cleared]
         scenarios = load_scenarios(args.scenarios, pending)
         ordinary_saves = load_ordinary_saves(args.ordinary_saves) if args.ordinary_saves else {}
     except (OSError, ValueError) as error:
@@ -821,6 +1044,55 @@ def main():
             save_id = settings["ordinary_save"]
             if not isinstance(save_id, str) or not save_id or save_id not in ordinary_saves:
                 parser.error(f"scenario {index} ordinary_save must name an approved --ordinary-saves entry")
+        if "checkpoint_files" in settings:
+            if "ordinary_save" in settings or "neko_language" in settings:
+                parser.error(f"scenario {index} checkpoint_files require an isolated profile")
+            settings = {**settings, "checkpoint_files": load_checkpoint_files(settings["checkpoint_files"])}
+        if "save_checks" in settings:
+            checks = settings["save_checks"]
+            seeds = settings.get("checkpoint_files", {})
+            if (not isinstance(checks, dict) or not checks
+                    or any(not re.fullmatch(r"save[0-9]{4}\.dat", name)
+                           or (name in seeds or "ordinary_save" in settings if seed is None
+                               else not isinstance(seed, str) or seed not in seeds)
+                           for name, seed in checks.items())):
+                parser.error(f"scenario {index} save_checks require a seeded filename or null for an unseeded slot")
+        if "window_checks" in settings:
+            checks = settings["window_checks"]
+            if ("route" in settings or not isinstance(checks, dict) or not checks
+                    or any(not re.fullmatch(r"[1-9][0-9]*", frame) or int(frame) > frames
+                           or not {f"inspect:{frame}", f"inspect-log:{frame}"}.intersection(inputs)
+                           or not isinstance(names, list)
+                           or any(not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9_.]+", name)
+                                  for name in names)
+                           for frame, names in checks.items())):
+                parser.error(f"scenario {index} window_checks must map inspect frames to FES window names")
+            settings = {**settings, "window_checks": {int(frame): names for frame, names in checks.items()}}
+        if "event_checks" in settings:
+            checks = settings["event_checks"]
+            if ("route" in settings or not isinstance(checks, list) or not checks
+                    or any(not isinstance(check, dict) or set(check) != {"from", "through", "contains"}
+                           or type(check["from"]) is not int or type(check["through"]) is not int
+                           or not 0 <= check["from"] <= check["through"] <= frames
+                           or not isinstance(check["contains"], str) or not check["contains"].strip()
+                           for check in checks)):
+                parser.error(f"scenario {index} event_checks require frame ranges and nonempty event text")
+        if "pixel_checks" in settings:
+            checks = settings["pixel_checks"]
+            if ("route" in settings or not isinstance(checks, list) or not checks
+                    or any(not isinstance(check, dict) or set(check) != {"before", "after", "bounds", "expect"}
+                           or type(check["before"]) is not int or type(check["after"]) is not int
+                           or not 1 <= check["before"] < check["after"] <= frames
+                           or any(not {f"inspect:{check[key]}", f"capture:{check[key]}"}.intersection(inputs)
+                                  for key in ("before", "after"))
+                           or not isinstance(check["bounds"], list) or len(check["bounds"]) != 4
+                           or any(type(value) is not int or value < 0 for value in check["bounds"])
+                           or check["bounds"][2] <= check["bounds"][0]
+                           or check["bounds"][3] <= check["bounds"][1]
+                           or check["expect"] not in ("same", "changed") for check in checks)):
+                parser.error(f"scenario {index} pixel_checks require two capture frames, a rectangle and an expectation")
+        if "defer" in settings and (not isinstance(settings["defer"], str) or not settings["defer"].strip()):
+            parser.error(f"scenario {index} defer must give a reason")
         if "neko_language" in settings and (
             index != 1 or settings["neko_language"] not in ("jp", "cn")
             or "route" not in settings or "ordinary_save" in settings
@@ -850,14 +1122,22 @@ def main():
     for index in indices:
         if index in cleared:
             write_json(output / f"{index:02}.json", cleared[index])
+            if ledger and not ledger.cleared(games[index]["root"]):
+                ledger.finish(games[index]["root"], cleared[index], output / f"{index:02}.json")
             print(f"{index:02}: skipped_cleared ({cleared[index]['ending']['id']})", flush=True)
     env = os.environ.copy()
-    env.setdefault("CS2_MEDIA_CACHE", str(output / "movie-input"))
+    if args.mute:
+        env["CS2_REPLAY_MUTE"] = "1"
+    env.setdefault("CS2_MEDIA_CACHE", str(cache_root / "movie-input"))
+    env.setdefault("RUST_BACKTRACE", "full")
     if os.name == "nt":
         env["PATH"] = os.pathsep.join(("C:/msys64/mingw64/bin", env.get("PATH", "")))
     reuse_attempts = (source["sha256"], load_attempt_history(cache_root, pending)) if args.reuse_attempts else None
+    if ledger:
+        cases = ledger.prioritize_blockers(cases)
     return run_batch(cases, player, output, args, env, ordinary_saves, fast_text=args.fast_text,
-                     reuse_attempts=reuse_attempts, game_root_override=args.game_root)
+                     reuse_attempts=reuse_attempts, game_root_override=args.game_root, ledger=ledger,
+                     strict=args.strict)
 
 
 if __name__ == "__main__":

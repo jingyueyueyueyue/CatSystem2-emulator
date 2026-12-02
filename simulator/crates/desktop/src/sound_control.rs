@@ -30,6 +30,37 @@ pub(super) fn audio_channel_for_type(kind: &[u8]) -> Option<AudioChannel> {
 }
 
 impl LoggingHost<'_> {
+    pub(super) fn sound_is_bgm(&self, resource: &str) -> bool {
+        self.configured_sound_channel(resource, false)
+            .unwrap_or_else(|| sound_audio_channel(resource)) == AudioChannel::Bgm
+    }
+
+    pub(super) fn release_fast_forward_sounds(&mut self) -> cs2_script::Result<()> {
+        let channels: Vec<_> = self.sound_channels.iter().filter_map(|(&channel, state)| {
+            if state.pending_start.as_ref().is_some_and(|pending| matches!(pending.operation,
+                crate::sound_async::Operation::StopForLoad(_) | crate::sound_async::Operation::PrepareLoad))
+            {
+                return None;
+            }
+            let resource = state.resource.as_deref()?;
+            (state.task.is_speech || !self.sound_is_bgm(resource)).then_some(channel)
+        }).collect();
+        for channel in channels {
+            self.cancel_audio_channel_start(channel)?;
+            if let Some(handle) = self.sound_channels[&channel].handle
+                && let cs2_runtime::AudioControl::Pending(ticket) = self.audio_host.begin_stop(handle)
+                    .map_err(|cause| self.sound_host_error(cause))?
+            {
+                self.audio_host.cancel_control(ticket).map_err(|cause| self.sound_host_error(cause))?;
+            }
+            let state = self.sound_channels.get_mut(&channel).unwrap();
+            let owner = state.task.owner;
+            state.release();
+            state.task.owner = owner;
+        }
+        Ok(())
+    }
+
     pub(super) fn configured_sound_channel(&self, resource: &str, speech: bool) -> Option<AudioChannel> {
         if speech {
             return Some(AudioChannel::Voice);
@@ -116,6 +147,9 @@ impl LoggingHost<'_> {
         if args.len() < required {
             return Err(audio_script_error("sound control arguments are truncated"));
         }
+        if matches!(index, 156..=159)
+            && let Some(result) = self.poll_task_audio_start(self.current_task_id)?
+        { return Ok(result); }
         let channel = read_u32(args, 0)?;
         let (value, duration) = if matches!(index, 163 | 166) {
             let target = u16::from_le_bytes(args[4..6].try_into().unwrap());
@@ -184,6 +218,9 @@ impl LoggingHost<'_> {
                     "sound task did not consume its control command",
                 ));
             }
+            if matches!(index, 156..=159) && self.task_waits_for_audio(self.current_task_id) {
+                return Ok(NativeReturn::Retry);
+            }
             if index == 349 {
                 let value = read_u32(&temporary, 0)?;
                 if value == u32::MAX {
@@ -216,6 +253,9 @@ impl LoggingHost<'_> {
         value: u32,
         duration: u32,
     ) -> cs2_script::Result<NativeReturn> {
+        if matches!(index, 156..=159)
+            && let Some(result) = self.poll_task_audio_start(self.current_task_id)?
+        { return Ok(result); }
         if index == 219 {
             self.control_sound_play_count(channel, value)?;
             return Ok(NativeReturn::Continue);
@@ -253,6 +293,9 @@ impl LoggingHost<'_> {
                     "sound task did not consume its direct control",
                 ));
             }
+            if matches!(index, 156..=159) && self.task_waits_for_audio(self.current_task_id) {
+                return Ok(NativeReturn::Retry);
+            }
             if index == 349 {
                 let value = u32::from_le_bytes(temporary);
                 if value == u32::MAX {
@@ -280,6 +323,15 @@ impl LoggingHost<'_> {
         value: u32,
         duration: u32,
     ) -> cs2_script::Result<NativeReturn> {
+        if index == 157 && self.data_services.fast_forward
+            && self.sound_channels.get(&channel).is_some_and(|state|
+                state.task.is_speech || state.resource.as_deref().is_some_and(|name| !self.sound_is_bgm(name)))
+        {
+            return Ok(NativeReturn::Continue);
+        }
+        if let Some(result) = self.begin_async_sound_control(index, channel, value)? {
+            return Ok(result);
+        }
         if index == 219 {
             self.control_sound_play_count(channel, value)?;
             return Ok(NativeReturn::Continue);
@@ -596,6 +648,7 @@ impl HeadlessPlayer {
         // 60Hz-to-milliseconds ratio or the separate physical host clock.
         let now = self.state.clock.elapsed_ticks as u32;
         for state in self.sound_channels.values_mut() {
+            if state.pending_start.is_some() { continue; }
             // Kind13's body uses its real TaskClock and owns queued control.
             if state.task.owner.is_none() {
                 if let Some(handle) = state.handle

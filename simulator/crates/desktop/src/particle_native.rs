@@ -2,6 +2,7 @@
 //! The 0x290-byte record owns its parameters and strings; no caller VM address
 //! survives dispatch. External draw is a separate sink, never a window overlay.
 use cs2_runtime::{TaskCommand, TaskCommandBuffers, TaskCommandOutcome};
+use cs2_runtime::native_table::ParticleMessages;
 use cs2_runtime::resource_router::ResourceMode;
 use cs2_script::{NativeReturn, Result, Vm};
 use super::{LoggingHost, ParticleObjectState, expand_kcs_format, native_state_error,
@@ -23,6 +24,19 @@ const PROFILES: &[(&str, u32, bool)] = &[
     // 1068193c00/1069194150. No identity is inferred for the packed EXEs.
     ("5869b7d03a636c200f5042f0c3fc37878a362615bf724f58d47aec5eb8b2d44c", 320, true),
     ("6f75ae3877e018de1982a68f1089c127870d895d748c6290dd2ee85cd8daa4de", 311, false),
+    // Tunaban native 271 pushes 0x109; the control wrappers use 0x10a..0x110.
+    (super::css_model::SHA, 265, false),
+    (super::css_model::UTATE_SHA, 277, false),
+    ("f6af7437475b8c066be973245aa79688bea510ca1192264add4f1914ebee4c0e", 285, false),
+    ("9f3a5ad0ed22074420685f1e2a3bc92436d68289c7bac854d5f7d7331dc3ef67", 285, false),
+    ("012c71635932c241cde4df986377516279a50b907166757e89ea7b86ff3f813f", 287, false),
+    ("985096b6064e35c7f48c080aa9008d67442fc0df7e33fec7210fe13fefc1dc4f", 265, false),
+    ("b70a802a74c49a5d6f429114f81d878f83e25a4acbcb2778c6f4d5f68528de7b", 292, false),
+    ("f36f63798eb27b1eb6742c2fe7c3a13f172a249ee6623a12fc79fd8c3dee3cfe", 297, false),
+    ("a099ac1cee7af60c8f32869485c9df4aab344b5eb91c1018ae8bb7df2c1f39f3", 302, false),
+    ("7bd9f6dcc7d62868d4ad9cc68d5580452e71bd907540ec4f993d960d051d2c45", 304, false),
+    ("a540b1dec1185a63cc68c4d283b6bc99bcce8de219e1bead3b8d113577de4027", 306, false),
+    ("cfb7f74ac3674962a8d982fe7e0ee53b3306fb47362653db794ad6dcb0fcb35d", 314, false),
     ("ac226c8455eff72114d6b1b9929fae01ac49ba90b8ba579f049f179c4c6dd8d5", 292, false),
     ("c2af2ee9baf4b26a3c2cf8a1c867f15f92b54ad1ac5fac381858046a47818f6c", 297, false),
     ("c47c9d883126f641ce07d92eb57b6ac9833fe7495996001c12c68c55b99974d3", 306, false),
@@ -70,17 +84,30 @@ fn kanmi_particle_operation(
 
 fn command_base(host: &LoggingHost<'_>) -> Result<u32> {
     if host.data_services.particle_external.legacy_kc_view() { return Ok(271); }
+    if let Some(messages) = registered_messages(host) {
+        return Ok(messages.base);
+    }
     let digest = host.data_services.particle_message_pe_sha256
         .or_else(|| host.data_services.native_profile.map(|profile| profile.pe_sha256));
     PROFILES.iter().find(|profile| Some(profile.0) == digest).map(|profile| profile.1)
         .ok_or_else(|| native_state_error("particle message numbering requires an identified PE profile"))
 }
 
-fn camera_commands(host: &LoggingHost<'_>) -> bool {
+fn camera_set_message(host: &LoggingHost<'_>) -> Option<u32> {
+    if let Some(messages) = registered_messages(host) {
+        return messages.camera_set;
+    }
     let digest = host.data_services.particle_message_pe_sha256
         .or_else(|| host.data_services.native_profile.map(|profile| profile.pe_sha256));
     PROFILES.iter().any(|profile| profile.2
-        && digest == Some(profile.0))
+        && digest == Some(profile.0)).then_some(591)
+}
+
+fn registered_messages(host: &LoggingHost<'_>) -> Option<ParticleMessages> {
+    host.data_services.ordinary_native_table.as_ref()
+        .and_then(|table| table.particle_messages())
+        .or_else(|| host.data_services.startup_companion_natives.as_ref()
+            .and_then(|table| table.particle_messages))
 }
 
 pub(super) fn identified_pe_sha256(sha: &str) -> Option<&'static str> {
@@ -412,10 +439,10 @@ impl LoggingHost<'_> {
         let Some((16, deletion, _)) = self.data_services.tasks.message_task_state(target) else {
             return Ok(None);
         };
-        if camera_commands(self) && matches!(command.code, 591 | 592) {
+        if let Some(set) = camera_set_message(self).filter(|&set| (set..=set + 1).contains(&command.code)) {
             if deletion == 0 {
                 let group = command.data[1];
-                let valid = command.code == 591 && self.scene_nodes.get(&group)
+                let valid = command.code == set && self.scene_nodes.get(&group)
                     .is_some_and(|node| node.kind == 65)
                     && !self.data_services.tasks.message_task_state(group)
                         .is_some_and(|(_, deleted, _)| deleted != 0);
@@ -425,12 +452,17 @@ impl LoggingHost<'_> {
                         .planes.cameras.entry(group).or_default();
                 }
                 self.retain_particle_controls(target);
-                self.apply_particle_command(target, command.code, Some(if valid { group } else { 0 }))?;
+                if let Some(particle) = self.particles.get_mut(&target) {
+                    particle.coordinate_group = if valid { group } else { 0 };
+                }
             }
             return Ok(Some(TaskCommandOutcome { done: true, propagate: false }));
         }
-        if !(271..=327).contains(&command.code) { return Ok(None); }
-        let base = command_base(self)?;
+        let base = match command_base(self) {
+            Ok(base) => base,
+            Err(error) if (271..=327).contains(&command.code) => return Err(error),
+            Err(_) => return Ok(None),
+        };
         let Some(offset) = command.code.checked_sub(base).filter(|offset| *offset < 8) else {
             return Ok(None);
         };
@@ -452,7 +484,18 @@ impl LoggingHost<'_> {
                     self.load_particle_record(target, &record)?;
                 } else { self.load_particle_record(target, bytes)?; }
             },
-            1 => { self.apply_particle_command(target, 321, None)?; }
+            1 => {
+                if self.data_services.particle_external.legacy_kc_view()
+                    && let Some(particle) = self.particles.get_mut(&target)
+                    && particle.runner.is_none() && particle.plugin.is_none()
+                {
+                    // 0x4359e9 sets the start flag. The update at 0x435787
+                    // returns without executing when either KCS pointer is null.
+                    particle.enabled = true;
+                } else {
+                    self.apply_particle_command(target, 321, None)?;
+                }
+            }
             2 => { self.apply_particle_command(target, 322, None)?; }
             3 => { self.apply_particle_command(target, 323, None)?; }
             4 => { *output = self.apply_particle_command(target, 324, None)?.unwrap_or(0); }
@@ -493,8 +536,20 @@ impl LoggingHost<'_> {
                 .and_then(|candidate| candidate.map(|candidate|
                     self.resources.read_candidate(candidate)).transpose())
         } else { self.resources.read_mode(&program_name, ResourceMode::LooseFirst) }
-            .map_err(|_| native_state_error("particle program resource read failed"))?
-            .ok_or_else(|| native_state_error("particle program resource is unavailable; old state released"))?;
+            .map_err(|_| native_state_error("particle program resource read failed"))?;
+        let Some(program_bytes) = program_bytes else {
+            if !plugin && self.data_services.particle_external.legacy_kc_view() {
+                // The original kind-16 loader returns zero with its VM released
+                // at 0x4360f9. The receiver at 0x4359c7 consumes the message.
+                self.events.push(super::LogicEvent {
+                    frame: self.frame,
+                    kind: "particle-resource-missing".into(),
+                    detail: format!("target={target} program={program_name:?}"),
+                });
+                return Ok(());
+            }
+            return Err(native_state_error("particle program resource is unavailable; old state released"));
+        };
         let program = if plugin { None } else { Some(particle_vm::ParticleProgram::parse(&program_bytes)?) };
         let legacy_external = external_draw != 0 && self.data_services.particle_external.legacy_kc_view();
         if legacy_external { self.data_services.particle_external.bound_canvas()?; }
@@ -506,8 +561,11 @@ impl LoggingHost<'_> {
                 // the real image dispatcher, including HG2/BMP/JPEG and HG
                 // metadata/translation, without introducing cache insertion
                 // or expanding a cropped HG frame to its canvas dimensions.
-                let bytes = self.read_managed_image_bytes(&image_name)?
-                    .ok_or_else(|| native_state_error("particle texture resource is unavailable; old state released"))?;
+                let bytes = self.read_managed_image_bytes(&image_name)?.ok_or_else(|| {
+                    super::native_state_error_owned(format!(
+                        "particle texture resource {image_name:?} is unavailable; old state released"
+                    ))
+                })?;
                 Some(self.decode_managed_image_frame(&bytes, 0)?
                     .ok_or_else(|| native_state_error("particle texture frame0 is unavailable; old state released"))?)
             };
@@ -567,7 +625,7 @@ impl LoggingHost<'_> {
         &mut self, target: u32, packet: [u32; 4], queued: bool, output: &mut u32,
         vm: Option<&mut Vm>,
     ) -> Result<Option<TaskCommandOutcome>> {
-        let camera = camera_commands(self) && matches!(packet[1], 591 | 592);
+        let camera = camera_set_message(self).is_some_and(|set| (set..=set + 1).contains(&packet[1]));
         if !(271..=327).contains(&packet[1]) && !camera { return Ok(None); }
         let base = command_base(self)?;
         let Some(offset) = packet[1].checked_sub(base).filter(|offset| *offset < 8)
@@ -603,13 +661,12 @@ impl LoggingHost<'_> {
         if !matches!(index, 1068 | 1069) { return Ok(None); }
         let target = read_u32(args, 0)?;
         if !self.scene_nodes.get(&target).is_some_and(|node| node.kind == 16) { return Ok(None); }
-        if !camera_commands(self) {
-            return Err(native_state_error("particle coordinate native is not identified for this PE"));
-        }
+        let set = camera_set_message(self)
+            .ok_or_else(|| native_state_error("particle coordinate native is not identified for this PE"))?;
         if args.len() != if index == 1068 { 8 } else { 4 } {
             return Err(native_state_error("particle coordinate native argument count is invalid"));
         }
-        let code = if index == 1068 { 591 } else { 592 };
+        let code = if index == 1068 { set } else { set + 1 };
         let value = if index == 1068 { read_u32(args, 4)? } else { 0 };
         let mut buffers = super::native_tasks::OwnedTaskBuffers::default();
         let result = self.route_task_command_buffers(TaskCommand {
@@ -743,6 +800,30 @@ fn snapshot_points(snapshot: &particle_vm::ParticleRenderSnapshot) -> Result<Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a local legacy PE with the registered particle receiver"]
+    fn tunaban_parameter_command_reaches_the_registered_particle_receiver() -> anyhow::Result<()> {
+        let root = crate::tests::TempDir::new();
+        let engine = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../games/ツナバン らぶみくす/cs2.exe");
+        let mut bytes = std::fs::read(engine)?;
+        bytes.extend_from_slice(b"test overlay");
+        std::fs::write(root.0.join("cs2.exe"), bytes)?;
+        let mut player = crate::HeadlessPlayer::open_with_save_root(&root.0, root.0.join("save"))?;
+        assert_eq!(player.data_services.particle_message_pe_sha256, None);
+        player.with_host(|host| {
+            let target = host.create_task_object(16, 0, b"particle", b"")?;
+            assert_eq!(command_base(host)?, 265);
+            let parameters = [42; 128];
+            let program = cs2_script::KcsProgram::from_code(&[0x3b], parameters.to_vec(), 128)?;
+            let mut vm = Vm::from_program(program)?;
+            let arguments = [target, 0].map(u32::to_le_bytes).concat();
+            assert_eq!(host.control_particle_native(275, &arguments, &mut vm)?, NativeReturn::Continue);
+            assert_eq!(host.particles[&target].parameters, parameters);
+            Ok(())
+        })
+    }
 
     #[test]
     fn kanmi_particle_producer_keeps_raw_numbering_unidentified() {

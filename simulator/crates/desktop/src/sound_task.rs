@@ -7,8 +7,6 @@ use cs2_script::{NativeReturn, Result, Vm};
 
 use super::{LoggingHost, SoundGroup, audio_script_error, read_u32, trim_nul};
 
-#[path = "sound_context_profile.rs"]
-mod creation_context_profile;
 #[path = "sound_task_state.rs"]
 pub(crate) mod checkpoint;
 
@@ -100,6 +98,8 @@ pub(super) struct SoundTaskChannel {
     release_when_finished: bool,
     transition: Option<ChannelTransition>,
     delayed: Option<(DelayedControl, u32)>,
+    #[serde(skip)]
+    pub(super) delayed_finish: Option<bool>,
 }
 
 impl Default for SoundTaskChannel {
@@ -132,12 +132,14 @@ impl Default for SoundTaskChannel {
             release_when_finished: false,
             transition: None,
             delayed: None,
+            delayed_finish: None,
         }
     }
 }
 
 impl SoundTaskChannel {
     pub(super) fn cancel_pending_control(&mut self) {
+        self.delayed_finish = None;
         self.delayed = None;
         self.release_priority = false;
         self.control_priority = false;
@@ -147,56 +149,45 @@ impl SoundTaskChannel {
 
 impl LoggingHost<'_> {
     /// Raw Top query numbers differ from our canonical typed command35.
-    /// Only independently identified images may bootstrap this service.
     fn discover_root_sound_query_code(&self) -> Option<u32> {
-        let sha = self.data_services.native_profile.map(|profile| profile.pe_sha256)
-            .or(self.data_services.css_task_pe_sha256)
-            .or(self.data_services.particle_message_pe_sha256);
-        super::sound_loop_table::legacy_sound_loop_root_query(sha).or_else(|| match sha {
-            Some("659d5f069f3c97f69a61e12449cf1510b45e48a10649b9ac6977c2b93d6d28ad") => Some(31),
-            Some("5869b7d03a636c200f5042f0c3fc37878a362615bf724f58d47aec5eb8b2d44c") => Some(35),
-            _ if self.data_services.native_profile.is_some() => Some(35),
-            _ => None,
-        })
+        self.data_services.ordinary_native_table.as_ref()
+            .and_then(|table| table.root_sound_query())
+            .or_else(|| self.data_services.startup_companion_natives.as_ref()
+                .and_then(|companion| companion.root_sound_query))
     }
 
     fn root_sound_query_code(&self) -> Option<u32> {
         self.data_services.sounds.root_query_code
     }
 
-    pub(super) fn initialize_root_sound_service(&mut self) -> Result<()> {
+    pub(super) fn initialize_root_sound_service(&mut self, startup_entry: Option<&str>) -> Result<()> {
         if self.data_services.sounds.root_task.is_some() {
             return Ok(());
         }
-        let mut query = self.discover_root_sound_query_code();
-        if query.is_none() && self.verified_utate_sound_loop_source()? {
-            query = Some(32);
-        }
-        if query.is_none() {
-            query = self.rebellions_sound_loop_query()?;
-        }
+        let query = self.discover_root_sound_query_code();
         self.data_services.sounds.root_query_code = query;
-        if query.is_none()
-            && !self.verified_kanmi_sound_loop_source()?
-            && !self.verified_sudden_sound_loop_source()?
-        {
+        if query.is_none() && !startup_entry.is_some_and(|entry| {
+            super::sound_loop_table::startup_loads_sound_loops(self.resources, entry)
+        }) {
             return Ok(());
         }
         if self.data_services.sounds.ever_created {
             return Err(audio_script_error("root sound service must be initialized before script sound tasks"));
         }
-        self.ensure_task_record(0)?;
         // PE Top constructors create type13 "SOUND TASK" before entering KCS:
         // V401 b9e4c..b9eb3, Newton a7157..a71b3, NEKO 1ddbfd..1ddc59,
         // Campanella 17f98..17ff2, Utate 1765b..176b5, Kamikaze 1893e,
         // Djibril5/Sudden's companion 189ee, Grisaia 1884e, and Tsunaban 17d58
         // (all RVAs). Packed sources have a portable SOUND owner but do not
         // publish a raw Top query number for an unverified image.
-        // The normal factory inserts parent/index/clock/store ownership, so
-        // its existing tree Body and Release phases also own this service.
+        self.create_root_sound_service().map(|_| ())
+    }
+
+    fn create_root_sound_service(&mut self) -> Result<u32> {
+        self.ensure_task_record(0)?;
         let id = self.create_task_object(13, 0, b"SOUND TASK", &[])?;
         self.data_services.sounds.root_task = Some(id);
-        Ok(())
+        Ok(id)
     }
 
     /// Internal wrappers use canonical35, just as loop records use canonical199.
@@ -223,36 +214,40 @@ impl LoggingHost<'_> {
             sender: packet[0] as i32, code: 35, data: [packet[2], packet[3], 0] }, output)?.is_some())
     }
 
-    pub(super) fn query_root_sound_task(&mut self) -> Result<Option<u32>> {
+    fn query_root_sound_task(&mut self) -> Result<Option<u32>> {
         let mut output = 0;
         let outcome = self.route_task_command_buffers(TaskCommand {
             target: 0, sender: self.current_task_id as i32, code: 35, data: [0; 3],
         }, &mut super::native_tasks::OwnedTaskBuffers::new(None, None)?, &mut output, 4096)?;
         match outcome {
             Some(result) if result.done && !result.propagate => {
-                if output == 0 { return Ok(None); }
-                if !self.task_is_reachable(output) || !self.data_services.tasks.message_task_state(output)
-                    .is_some_and(|(kind, _, _)| kind == 13) {
-                    return Err(audio_script_error("root35 returned a task without a reachable kind13 sound receiver"));
-                }
-                Ok(Some(output))
+                Ok((output != 0).then_some(output))
             }
             Some(result) if !result.done => Err(audio_script_error("root sound query unexpectedly suspended")),
             _ => self.default_sound_task(),
         }
     }
 
-    pub(super) fn register_sound_task(&mut self, id: u32, context: &[u8]) -> Result<()> {
-        // Native66 submits inherited caller bytes through command26 after
-        // construction. In the identified sound classes this reaches both
-        // default receivers without reading the context, so it is not an
-        // audio configuration packet. The generic task record owns its bytes.
-        let sha = self.data_services.native_profile.map_or("", |profile| profile.pe_sha256);
-        if !context.is_empty() && !creation_context_profile::ignores_creation_context(sha) {
-            return Err(audio_script_error(
-                "sound creation context requires an identified receiver contract",
-            ));
+    pub(super) fn required_sound_task(&mut self) -> Result<u32> {
+        let id = match self.query_root_sound_task()? {
+            Some(id) => id,
+            None if !self.data_services.sounds.ever_created
+                && self.task_is_reachable(0)
+                && self.data_services.tasks.message_task_state(0).is_some_and(|(_, deletion, _)| deletion == 0) =>
+            {
+                self.create_root_sound_service()?
+            }
+            None => return Err(audio_script_error("no live root sound service")),
+        };
+        if !self.task_is_reachable(id) || !self.data_services.tasks.message_task_state(id)
+            .is_some_and(|(kind, deletion, _)| kind == 13 && deletion == 0)
+        {
+            return Err(audio_script_error("sound command requires a reachable kind 13 receiver"));
         }
+        Ok(id)
+    }
+
+    pub(super) fn register_sound_task(&mut self, id: u32) -> Result<()> {
         self.ensure_legacy_sound_settings()?;
         let stereo = self.data_services.legacy_sound.stereo;
         self.data_services.sounds.ever_created = true;
@@ -281,7 +276,7 @@ impl LoggingHost<'_> {
         stereo: bool,
         jtalk: bool,
     ) -> Result<()> {
-        self.register_sound_task(id, &[])?;
+        self.register_sound_task(id)?;
         let task = self.data_services.sounds.tasks.get_mut(&id).unwrap();
         task.enabled = enabled;
         task.stereo = stereo;
@@ -357,7 +352,7 @@ impl LoggingHost<'_> {
         if deletion != 0 {
             return Ok(true);
         }
-        self.register_sound_task(id, &[])?;
+        self.register_sound_task(id)?;
         let mut task = self.data_services.sounds.tasks.remove(&id).unwrap();
         let result = if !task.enabled {
             *output = 0;
@@ -369,6 +364,9 @@ impl LoggingHost<'_> {
             Ok(false)
         };
         self.data_services.sounds.tasks.insert(id, task);
+        if let Some(cancelled) = self.data_services.sound_async.queued_cancellations.remove(&id) {
+            self.discard_cancelled_queued_sound_load(&cancelled);
+        }
         result
     }
 
@@ -395,7 +393,7 @@ impl LoggingHost<'_> {
                 "sound queue target differs from receiver",
             ));
         }
-        self.register_sound_task(id, &[])?;
+        self.register_sound_task(id)?;
         let task = self.data_services.sounds.tasks.get_mut(&id).unwrap();
         if !task.enabled {
             *output = 0;
@@ -459,7 +457,7 @@ impl LoggingHost<'_> {
         if deletion != 0 {
             return Ok(true);
         }
-        self.register_sound_task(id, &[])?;
+        self.register_sound_task(id)?;
         if !self.data_services.sounds.tasks[&id].enabled {
             *output = 0;
             return Ok(true);
@@ -699,20 +697,42 @@ impl LoggingHost<'_> {
                 *output = 1;
             }
             180 | 181 | 206..=209 => {
+                // A superseded invocation owns only its cancellation receipt.
+                // Consume it before group selection can reclaim another
+                // caller's newly published device or enqueue another stop.
+                if self.data_services.sound_async.cancelled.remove(&self.current_task_id) {
+                    *output = if code >= 206 { u32::MAX } else { 0 };
+                    return Ok(());
+                }
                 if code == 180 && channel >= 64 {
                     return Ok(());
                 }
-                let bytes = data1.as_deref().ok_or_else(|| {
+                let saved_load = self.data_services.sound_async.task_loads.get(&self.current_task_id)
+                    .filter(|saved| saved.task == id && saved.code == code).cloned();
+                let saved_record = saved_load.as_ref().map(|saved| saved.record.clone());
+                let bytes = saved_record.as_deref().or(data1.as_deref()).ok_or_else(|| {
                     audio_script_error("sound load requires an explicit record buffer")
                 })?;
                 let grouped = code >= 206;
-                let logical = if grouped {
+                if saved_load.is_none() && self.data_services.fast_forward
+                    && let Some(field) = bytes.get(12..272)
+                    && let Some(end) = field.iter().position(|&byte| byte == 0)
+                    && !self.sound_is_bgm(&super::sound_native::decode_name(self.text_encoding, &field[..end])?)
+                {
+                    *output = if grouped { u32::MAX } else { 0 };
+                    return Ok(());
+                }
+                let logical = if let Some(saved) = &saved_load { saved.logical } else if grouped {
                     let key = read_u32(bytes, if code <= 207 { 4 } else { 8 })?;
                     let Some(group) = sound_group(task, code <= 207, key) else {
                         *output = u32::MAX;
                         return Ok(());
                     };
-                    self.select_task_sound_group_channel(group)?
+                    let Some(selected) = self.select_task_sound_group_channel(group)? else {
+                        *output = u32::MAX;
+                        return Ok(());
+                    };
+                    selected
                 } else {
                     let target = read_u32(bytes, 0)?;
                     if code == 181 && target as i32 >= 64 {
@@ -726,7 +746,7 @@ impl LoggingHost<'_> {
                     ));
                 }
                 let mode = read_u32(bytes, 280)?;
-                let target = if mode == 0 {
+                let target = if let Some(saved) = &saved_load { saved.target } else if mode == 0 {
                     logical
                 } else {
                     logical.wrapping_add(32)
@@ -749,7 +769,7 @@ impl LoggingHost<'_> {
                     .sound_channels
                     .get(&target)
                     .map_or([0, -1], |state| state.task.loop_range);
-                let loop_range = if code == 209 {
+                let loop_range = if let Some(saved) = &saved_load { saved.loop_range } else if code == 209 {
                     previous_range
                 } else if !whole && read_u32(bytes, 272)? != 0 {
                     task.loops
@@ -759,6 +779,33 @@ impl LoggingHost<'_> {
                 } else {
                     [0, -1]
                 };
+                // Busy grouped allocation can first reclaim the logical
+                // slot, even when this record loads its alternate physical slot.
+                // Keep that exact allocation and record until its stop completes.
+                let reclaiming = self.sound_channels.values().any(|state| state.pending_start.as_ref().is_some_and(|pending|
+                    pending.owner == self.current_task_id && matches!(pending.operation, crate::sound_async::Operation::Release(_))));
+                if reclaiming {
+                    let reclaim_state = saved_load.as_ref().and_then(|saved| saved.reclaim_state)
+                        .or_else(|| self.sound_channels.get(&logical).map(|state|
+                            (state.task.last_tick, state.task.loop_range[1], state.task.linked)));
+                    self.data_services.sound_async.task_loads.entry(self.current_task_id).or_insert_with(|| crate::sound_native::PendingTaskSoundLoad {
+                        task: id, code, record: bytes.to_vec(), logical, target, loop_range,
+                        queued: self.data_services.sound_async.queued_owner == Some(id),
+                        reclaim_state,
+                    });
+                    if self.poll_task_audio_start(self.current_task_id)? == Some(NativeReturn::Retry) { return Ok(()); }
+                }
+                if let Some((last_tick, loop_end, linked)) = self.data_services.sound_async.task_loads
+                    .get(&self.current_task_id).and_then(|saved| saved.reclaim_state)
+                    && let Some(state) = self.sound_channels.get_mut(&logical)
+                    && state.pending_start.is_none()
+                {
+                    // The synchronous selector restored these after release.
+                    // Alternate loads retain the old logical slot's metadata.
+                    state.task.last_tick = last_tick;
+                    state.task.loop_range[1] = loop_end;
+                    state.task.linked = linked;
+                }
                 let result = self.load_sound_resolved_name(
                     target,
                     name,
@@ -771,6 +818,15 @@ impl LoggingHost<'_> {
                     state.task.owner = Some(id);
                 }
                 let result = result?;
+                if result == NativeReturn::Retry {
+                    self.data_services.sound_async.task_loads.entry(self.current_task_id).or_insert_with(|| crate::sound_native::PendingTaskSoundLoad {
+                        task: id, code, record: bytes.to_vec(), logical, target, loop_range,
+                        queued: self.data_services.sound_async.queued_owner == Some(id),
+                        reclaim_state: None,
+                    });
+                    return Ok(());
+                }
+                self.data_services.sound_async.task_loads.remove(&self.current_task_id);
                 let loaded = matches!(result, NativeReturn::Value(1));
                 if let Some(state) = self.sound_channels.get_mut(&target) {
                     state.task.owner = Some(id);
@@ -842,8 +898,12 @@ impl LoggingHost<'_> {
                     .get(&channel)
                     .is_some_and(|state| state.resource.is_some())
                 {
-                    self.control_sound_channel_values(157, channel, value, 0)?;
-                    self.begin_sound_transition(id, logical, channel)?;
+                    let result = self.control_sound_channel_values(157, channel, value, 0)?;
+                    if result == NativeReturn::Retry {
+                        if let Some(pending) = self.sound_channels.get_mut(&channel).and_then(|state| state.pending_start.as_mut()) {
+                            pending.transition = Some([id, logical, channel]);
+                        }
+                    } else { self.begin_sound_transition(id, logical, channel)?; }
                 }
             }
             186 => {
@@ -1180,6 +1240,10 @@ impl LoggingHost<'_> {
             }
             223 => {}
             225..=227 => {
+                if self.data_services.fast_forward {
+                    *output = if code == 225 { 0 } else { u32::MAX };
+                    return Ok(());
+                }
                 if !self.data_services.legacy_sound.jtalk {
                     if code != 225 { *output = u32::MAX; }
                     return Ok(());
@@ -1194,7 +1258,11 @@ impl LoggingHost<'_> {
                         *output = u32::MAX;
                         return Ok(());
                     };
-                    self.select_task_sound_group_channel(group)?
+                    let Some(selected) = self.select_task_sound_group_channel(group)? else {
+                        *output = u32::MAX;
+                        return Ok(());
+                    };
+                    selected
                 } else { read_u32(bytes, 0)? };
                 let mode = read_u32(bytes, 280)?;
                 let physical = if mode == 0 { origin } else { origin.wrapping_add(32) };
@@ -1286,7 +1354,7 @@ impl LoggingHost<'_> {
         })
     }
 
-    fn begin_sound_transition(&mut self, owner: u32, logical: u32, physical: u32) -> Result<()> {
+    pub(super) fn begin_sound_transition(&mut self, owner: u32, logical: u32, physical: u32) -> Result<()> {
         let Some(state) = self.sound_channels.get(&physical) else {
             return Ok(());
         };
@@ -1416,8 +1484,16 @@ impl LoggingHost<'_> {
             .completed_update
             .is_some_and(|serial| serial != update)
         {
+            if self.sound_channels.get(&transition.old).is_some_and(|state| state.pending_start.is_some()) {
+                return Ok(Some(physical));
+            }
             if old_matches {
-                self.control_sound_channel_values(156, transition.old, 0, 0)?;
+                if self.control_sound_channel_values(156, transition.old, 0, 0)? == NativeReturn::Retry {
+                    // The original source still owns its stop ticket. Keep
+                    // the new physical slot and transition until it releases;
+                    // replacing the logical slot here would orphan that ticket.
+                    return Ok(Some(physical));
+                }
             }
             let can_move = self
                 .sound_channels
@@ -1468,38 +1544,31 @@ impl LoggingHost<'_> {
         }
     }
 
-    fn select_task_sound_group_channel(&mut self, group: &SoundGroup) -> Result<u32> {
+    fn select_task_sound_group_channel(&mut self, group: &SoundGroup) -> Result<Option<u32>> {
         let first = group.range[0].clamp(0, 64) as u32;
         let last = group.range[1].clamp(0, 64) as u32;
         if first == 64 {
-            return Err(audio_script_error(
-                "sound group physical endpoint 64 is out of bounds",
-            ));
+            return Err(audio_script_error("sound group physical endpoint 64 is out of bounds"));
         }
+        let mut available = Vec::new();
         for channel in first..=last {
             if channel == 64 {
-                return Err(audio_script_error(
-                    "sound group physical endpoint 64 is out of bounds",
-                ));
+                return Err(audio_script_error("sound group physical endpoint 64 is out of bounds"));
             }
-            if self.sound_playing(channel)? == 0 {
-                return Ok(channel);
-            }
+            // A suspended load reserves the logical group slot even when its
+            // actual material is preparing in logical+32's alternate buffer.
+            let reserved = self.sound_channels.get(&channel).is_some_and(|state| state.pending_start.is_some())
+                || self.data_services.sound_async.task_loads.values().any(|load| load.logical == channel);
+            if reserved { continue; }
+            available.push(channel);
+            if self.sound_playing(channel)? == 0 { return Ok(Some(channel)); }
         }
-        let selected = (first..=last)
-            .find(|channel| {
-                self.sound_channels
-                    .get(channel)
-                    .is_some_and(|state| state.task.release_priority)
-            })
-            .or_else(|| {
-                (first..=last).find(|channel| {
-                    self.sound_channels
-                        .get(channel)
-                        .is_some_and(|state| state.task.control_priority)
-                })
-            })
-            .unwrap_or(first);
+        if first <= last && available.is_empty() { return Ok(None); }
+        let selected = available.iter().copied().find(|channel| self.sound_channels.get(channel)
+                .is_some_and(|state| state.task.release_priority))
+            .or_else(|| available.iter().copied().find(|channel| self.sound_channels.get(channel)
+                .is_some_and(|state| state.task.control_priority)))
+            .unwrap_or_else(|| available.first().copied().unwrap_or(first));
         // All busy (or reversed range) is an actual reclamation, even when a
         // subsequent alternate-mode load targets selected+32. Stop the old
         // device now; it must not survive merely because another slot loads.
@@ -1518,7 +1587,7 @@ impl LoggingHost<'_> {
             state.task.loop_range[1] = loop_end;
             state.task.linked = linked;
         }
-        Ok(selected)
+        Ok(Some(selected))
     }
 
     fn delay_or_control_sound(&mut self, channel: u32, action: DelayedControl) -> Result<()> {
@@ -1562,10 +1631,45 @@ impl LoggingHost<'_> {
         Ok(())
     }
 
+    pub(super) fn discard_cancelled_queued_sound_load(&mut self, load: &crate::sound_native::PendingTaskSoundLoad) {
+        if !load.queued { return; }
+        if let Some(task) = self.data_services.sounds.tasks.get_mut(&load.task) {
+            let owns_front = task.pending.front().is_some_and(|next|
+                next.packet[1] == load.code && next.input.as_deref() == Some(load.record.as_slice()));
+            if owns_front { task.pending.pop_front(); }
+        } else {
+            // The receiver temporarily owns its task outside the service map.
+            // Apply this exact receipt immediately after it is reinserted.
+            self.data_services.sound_async.queued_cancellations.insert(load.task, load.clone());
+        }
+    }
+
     /// Called from kind13's real task body after TaskClock::update. Queue
     /// inputs are retained on failure; successful commands are not repeated.
     pub(super) fn update_sound_task(&mut self, id: u32) -> Result<()> {
-        self.register_sound_task(id, &[])?;
+        self.register_sound_task(id)?;
+        // Queued commands are executed by the sound service, which owns
+        // their completion even though no script VM remains on the stack.
+        let caller = self.current_task_id;
+        self.current_task_id = id;
+        let result = (|| {
+        if self.poll_task_audio_start(id)? == Some(NativeReturn::Retry) {
+            return Ok(());
+        }
+        let finished: Vec<_> = self.sound_channels.iter().filter_map(|(&channel, state)|
+            (state.task.owner == Some(id) && state.pending_start.is_none())
+                .then_some(channel).filter(|_| state.task.delayed_finish.is_some())).collect();
+        for channel in finished {
+            let state = self.sound_channels.get_mut(&channel).unwrap();
+            let grouped = state.task.delayed_finish.take().unwrap();
+            state.task.owner = Some(id);
+            state.task.grouped = grouped;
+            state.task.started_tick = u32::MAX;
+            state.task.elapsed = 0;
+            state.task.last_tick = 0;
+            state.volume = x86_i32(state.task.requested_volume) as u32;
+            crate::sound_control::apply_live(state).map_err(|cause| self.sound_host_error(cause))?;
+        }
         if !self.data_services.sounds.tasks[&id].enabled {
             return Ok(());
         }
@@ -1578,7 +1682,8 @@ impl LoggingHost<'_> {
                 break;
             };
             let mut output = 0;
-            self.dispatch_sound_task_command(
+            let previous_queue_owner = self.data_services.sound_async.queued_owner.replace(id);
+            let dispatch = self.dispatch_sound_task_command(
                 id,
                 message_command(id, next.packet),
                 &mut TaskCommandBuffers {
@@ -1586,7 +1691,11 @@ impl LoggingHost<'_> {
                     data1: next.input.as_deref_mut(),
                 },
                 &mut output,
-            )?;
+            );
+            self.data_services.sound_async.queued_owner = previous_queue_owner;
+            dispatch?;
+            if self.data_services.sound_async.loads.contains_key(&id)
+                || self.data_services.sound_async.task_loads.contains_key(&id) { return Ok(()); }
             self.data_services
                 .sounds
                 .tasks
@@ -1594,6 +1703,9 @@ impl LoggingHost<'_> {
                 .unwrap()
                 .pending
                 .pop_front();
+            if self.task_waits_for_audio(id) {
+                return Ok(());
+            }
         }
         let clock = self.data_services.tasks.task_clock(id).unwrap_or_default();
         let stereo = self.data_services.sounds.tasks[&id].stereo;
@@ -1606,6 +1718,11 @@ impl LoggingHost<'_> {
             .filter_map(|(&channel, state)| (state.task.owner == Some(id)).then_some(channel))
             .collect();
         for channel in channels {
+            // Its script/FES caller may own the outstanding operation.
+            // Preserve its handle, timing and fades until that caller polls.
+            if self.sound_channels[&channel].pending_start.is_some() {
+                continue;
+            }
             let playing = self.sound_playing(channel)? != 0;
             if !playing
                 && self
@@ -1638,7 +1755,12 @@ impl LoggingHost<'_> {
             if let Some((action, ticks)) = state.task.delayed {
                 if ticks == 0 {
                     let grouped = state.task.grouped;
-                    self.control_sound_channel_values(control_index(action), channel, 0, 0)?;
+                    if self.control_sound_channel_values(control_index(action), channel, 0, 0)? == NativeReturn::Retry {
+                        if let Some(state) = self.sound_channels.get_mut(&channel) {
+                            state.task.delayed_finish = Some(grouped);
+                        }
+                        continue;
+                    }
                     if let Some(state) = self.sound_channels.get_mut(&channel) {
                         state.task.owner = Some(id);
                         state.task.grouped = grouped;
@@ -1678,9 +1800,12 @@ impl LoggingHost<'_> {
                 .map_err(|cause| self.sound_host_error(cause))?;
         }
         Ok(())
+        })();
+        self.current_task_id = caller;
+        result
     }
 
-    /// Stops device workers before destroying the task and its owned queue.
+    /// Retires device workers before destroying the task and its owned queue.
     /// FES object release does not call this: the sound service owns playback.
     pub(super) fn release_sound_task(&mut self, id: u32) -> Result<()> {
         let channels: Vec<_> = self
@@ -1689,9 +1814,24 @@ impl LoggingHost<'_> {
             .filter_map(|(&channel, state)| (state.task.owner == Some(id)).then_some(channel))
             .collect();
         for channel in channels {
-            self.control_sound_channel_values(156, channel, 0, 0)?;
+            // No task invocation survives release to consume a completion.
+            // Cancel its ticket, then give any published playback to the
+            // backend's retirement queue without joining the device thread.
+            self.cancel_audio_channel_start(channel)?;
+            if let Some(handle) = self.sound_channels.get(&channel).and_then(|state| state.handle) {
+                if let cs2_runtime::AudioControl::Pending(ticket) = self.audio_host.begin_stop(handle)
+                    .map_err(|cause| self.sound_host_error(cause))?
+                {
+                    self.audio_host.cancel_control(ticket)
+                        .map_err(|cause| self.sound_host_error(cause))?;
+                }
+            }
             self.sound_channels.remove(&channel);
         }
+        self.data_services.sound_async.cancelled.remove(&id);
+        self.data_services.sound_async.loads.remove(&id);
+        self.data_services.sound_async.task_loads.remove(&id);
+        self.data_services.sound_async.queued_cancellations.remove(&id);
         self.data_services.sounds.tasks.remove(&id);
         Ok(())
     }
@@ -1699,6 +1839,227 @@ impl LoggingHost<'_> {
 
 fn sound_specific(code: u32) -> bool {
     code == 19 || (180..=229).contains(&code)
+}
+
+#[cfg(test)]
+mod sound_loop_native_tests {
+    use super::*;
+    use crate::{HeadlessPlayer, tests::TempDir};
+    use cs2_script::{Host, KcsProgram};
+    use std::fs;
+
+    fn native400(player: &mut HeadlessPlayer, slot: u32, name: &[u8]) -> anyhow::Result<NativeReturn> {
+        let mut vm = Vm::from_program(KcsProgram::from_code(&[0x3b], vec![], 0)?)?;
+        let address = vm.allocate_region(name)?;
+        player.with_host(|host| Ok(host.call(400, &[slot, address].map(u32::to_le_bytes).concat(), &mut vm)?))
+    }
+
+    #[test]
+    #[ignore = "requires a local legacy PE with the registered Top sound receiver"]
+    fn root_sound_bootstraps_from_the_registered_legacy_query() -> anyhow::Result<()> {
+        let directory = TempDir::new();
+        let engine = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../games/祝福のカンパネラ/cs2.exe");
+        let mut bytes = fs::read(engine)?;
+        bytes.extend_from_slice(b"test overlay");
+        fs::write(directory.0.join("cs2.exe"), bytes)?;
+        let mut player = HeadlessPlayer::open_with_save_root(&directory.0, directory.0.join("profile"))?;
+        assert!(player.data_services.native_profile.is_none());
+        assert_eq!(player.data_services.sounds.root_query_code, Some(31));
+        let root_sound = player.data_services.sounds.root_task.unwrap();
+        assert_eq!(player.task_parents[&root_sound], 0);
+        player.with_host(|host| {
+            let mut output = 0;
+            assert!(host.receive_root_sound_message_query(0, [0, 31, 0, 0], &mut output)?);
+            assert_eq!(output, root_sound);
+            assert!(!host.receive_root_sound_message_query(0, [0, 35, 0, 0], &mut output)?);
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[ignore = "requires installed games with a launcher, localized companion, or packed startup"]
+    fn root_sound_uses_effective_startup_and_engine_contract() -> anyhow::Result<()> {
+        let profile = TempDir::new();
+        let games = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../games");
+        for (name, query) in [
+            ("\u{3046}\u{305f}\u{3066}\u{3081}\u{3050}\u{308a}", Some(32)),
+            ("\u{79d8}\u{5bc6}\u{6e38}\u{620f} \u{53cd}\u{53db}", Some(33)),
+            ("\u{7a81}\u{7136}\u{4e4b}\u{95f4}\u{53d1}\u{73b0}\u{6211}\u{5df2}\u{604b}\u{4e0a}\u{4f60}", Some(32)),
+            ("\u{5c1a}\u{6709}\u{4f73}\u{871c}\u{4f34}\u{604b}\u{5fc3}", None),
+        ] {
+            let mut player = HeadlessPlayer::open_with_save_root(games.join(name), profile.0.join(name))?;
+            assert_eq!(player.data_services.sounds.root_query_code, query, "{name}");
+            let root = player.data_services.sounds.root_task.expect("root sound service");
+            assert_eq!(player.task_parents[&root], 0);
+            player.load_startup()?;
+            player.run_frames(1, 4096)?;
+            assert_eq!(player.data_services.sounds.root_task, Some(root));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native400_uses_configured_slot_and_installs_a_lazy_typed_receiver() -> anyhow::Result<()> {
+        let directory = TempDir::new();
+        fs::create_dir(directory.0.join("media"))?;
+        fs::write(directory.0.join("startup.xml"), br#"<?xml version="1.0" encoding="Shift_JIS"?><document><INT>
+          <int07><name>music</name><int>music.int</int><dir>media</dir><ext>ogg</ext></int07>
+        </INT></document>"#)?;
+        fs::write(directory.0.join("media/points.txt"), b"theme 5 27\nmedia/second.ogg 2 -1")?;
+        fs::write(directory.0.join("media/other.txt"), b"media/third.ogg 6 31")?;
+        let mut player = HeadlessPlayer::open_with_save_root(&directory.0, directory.0.join("profile"))?;
+        assert!(player.data_services.native_profile.is_none());
+        assert_eq!(player.data_services.sounds.root_task, None);
+
+        assert_eq!(native400(&mut player, 7, b"points.txt\0")?, NativeReturn::Continue);
+        let root = player.data_services.sounds.root_task.unwrap();
+        assert_eq!(player.task_parents[&root], 0);
+        assert_eq!(player.data_services.sounds.root_query_code, None);
+        let loops = &player.data_services.sounds.tasks[&root].loops;
+        assert_eq!(loops[b"music.int/theme.ogg".as_slice()], [5, 27]);
+        assert_eq!(loops[b"media/second.ogg".as_slice()], [2, -1]);
+
+        assert_eq!(native400(&mut player, 7, b"media/other.txt\0")?, NativeReturn::Continue);
+        assert_eq!(player.data_services.sounds.tasks.len(), 1);
+        assert_eq!(player.data_services.sounds.root_task, Some(root));
+        assert_eq!(player.data_services.sounds.tasks[&root].loops[b"media/third.ogg".as_slice()], [6, 31]);
+        Ok(())
+    }
+
+    #[test]
+    fn native400_missing_empty_and_invalid_ranges_do_not_create_a_receiver() -> anyhow::Result<()> {
+        let directory = TempDir::new();
+        fs::create_dir(directory.0.join("media"))?;
+        fs::write(directory.0.join("media/empty.txt"), b"")?;
+        fs::write(directory.0.join("media/ignored.txt"), b"// comment\nmedia/song.ogg 9 8")?;
+        let mut player = HeadlessPlayer::open_with_save_root(&directory.0, directory.0.join("profile"))?;
+        for name in [b"media/missing.txt\0".as_slice(), b"media/empty.txt\0", b"media/ignored.txt\0"] {
+            assert_eq!(native400(&mut player, 19, name)?, NativeReturn::Continue);
+        }
+        assert!(!player.data_services.sounds.ever_created);
+        assert!(player.data_services.sounds.tasks.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn native400_uses_an_existing_kind13_receiver() -> anyhow::Result<()> {
+        let directory = TempDir::new();
+        fs::create_dir(directory.0.join("media"))?;
+        fs::write(directory.0.join("media/points.txt"), b"media/song.ogg 9 13")?;
+        let mut player = HeadlessPlayer::open_with_save_root(&directory.0, directory.0.join("profile"))?;
+        let owner = player.with_host(|host| Ok(host.create_task_object(13, 0, b"existing sound", &[])?))?;
+
+        assert_eq!(native400(&mut player, 19, b"media/points.txt\0")?, NativeReturn::Continue);
+        assert_eq!(player.data_services.sounds.root_task, None);
+        assert_eq!(player.data_services.sounds.tasks.len(), 1);
+        assert_eq!(player.data_services.sounds.tasks[&owner].loops[b"media/song.ogg".as_slice()], [9, 13]);
+        Ok(())
+    }
+
+    #[test]
+    fn fes_uses_one_root_sound_receiver_without_a_pe_profile() -> anyhow::Result<()> {
+        let directory = TempDir::new();
+        let mut player = HeadlessPlayer::open_with_save_root(&directory.0, directory.0.join("profile"))?;
+        assert!(player.data_services.native_profile.is_none());
+        assert!(player.data_services.sounds.root_task.is_none());
+        let root = player.with_host(|host| {
+            // An empty filename or unmatched group still needs the typed
+            // receiver so FES can query the result of its load.
+            assert_eq!(host.load_sound_name_mode(8, b"", 1, 0, 0)?, NativeReturn::Value(0));
+            assert_eq!(host.load_sound_group_name_mode(0, true, b"", 1, 0, 0)?,
+                NativeReturn::Value(u32::MAX));
+            Ok(host.required_sound_task()?)
+        })?;
+        assert_eq!(player.data_services.sounds.root_task, Some(root));
+        assert_eq!(player.data_services.sounds.tasks.len(), 1);
+        assert_eq!(player.task_parents[&root], 0);
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_66_sound_task_preserves_inherited_context_without_a_pe_profile() -> anyhow::Result<()> {
+        let directory = TempDir::new();
+        let mut player = HeadlessPlayer::open_with_save_root(&directory.0, directory.0.join("profile"))?;
+        assert!(player.data_services.native_profile.is_none());
+        let mut vm = Vm::from_program(KcsProgram::from_code(&[0x3b], vec![], 0)?)?;
+        let name = vm.allocate_region(b"sound child\0")?;
+        let context = [0x81, 0x40, 0xff];
+        let child = player.with_host(|host| {
+            let parent = host.create_unloaded_ordinary_task(0, &context)?;
+            host.current_task_id = parent;
+            let NativeReturn::Value(child) = host.call(
+                66, &[13, parent, name].map(u32::to_le_bytes).concat(), &mut vm,
+            )? else {
+                anyhow::bail!("native 66 did not return a sound task");
+            };
+            assert_eq!(host.data_services.tasks.task_context(child), Some(context.as_slice()));
+            Ok(child)
+        })?;
+        let sound = &player.data_services.sounds.tasks[&child];
+        assert!(sound.enabled);
+        assert_eq!(sound.stereo, player.data_services.legacy_sound.stereo);
+        assert!(sound.pending.is_empty());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod async_transition_tests {
+    use super::*;
+    use crate::{HeadlessPlayer, SoundChannelState};
+    use cs2_runtime::{AudioChannel, AudioHost, AudioRequest, AudioStart};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn async_crossfade_handoff_preserves_the_old_owners_stop_ticket() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let directory = std::env::temp_dir().join(format!("cs2-crossfade-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let mut player = HeadlessPlayer::open_with_save_root(&directory, directory.join("profile")).unwrap();
+        let (started, startup) = std::sync::mpsc::channel();
+        let (cleanup, controls) = std::sync::mpsc::channel();
+        let AudioStart::Pending(ticket) = player.audio_host.begin_test_pending_start_with_controls(AudioRequest {
+            channel: AudioChannel::Bgm, resource: "old.ogg".into(), volume: 1., pan: 0., looped: false,
+        }, startup, Some(controls)).unwrap() else { panic!("pending startup required"); };
+        started.send(Ok(())).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let playback = loop {
+            if let Some(playback) = player.audio_host.poll_play(ticket).unwrap() { break playback; }
+            assert!(Instant::now() < deadline); std::thread::yield_now();
+        };
+        let owner = player.current_task_id;
+        let other = player.with_host(|host| Ok(host.create_task_object(0, owner, b"other owner", b"")?)).unwrap();
+        player.sound_channels.insert(6, SoundChannelState { resource: Some("old.ogg".into()),
+            handle: Some(playback.handle), task: SoundTaskChannel { owner: Some(owner), resource_id: 1,
+                ..Default::default() }, ..Default::default() });
+        player.sound_channels.insert(38, SoundChannelState { resource: Some("new.ogg".into()),
+            task: SoundTaskChannel { owner: Some(owner), resource_id: 2,
+                transition: Some(ChannelTransition { logical: 6, old: 6, clock: 1, remaining: 0,
+                    completed_update: Some(1), new_volume: 100., old_handle: Some(playback.handle),
+                    old_resource_id: 1, new_start: 100. }), ..Default::default() }, ..Default::default() });
+        assert_eq!(player.with_host(|host| Ok(host.advance_sound_transition(38, 2, 2)?)).unwrap(), Some(38));
+        assert_eq!(player.sound_channels[&6].pending_start.as_ref().unwrap().owner, owner);
+        player.with_host(|host| {
+            host.current_task_id = other;
+            assert_eq!(host.advance_sound_transition(38, 3, 3)?, Some(38));
+            Ok(())
+        }).unwrap();
+        assert_eq!(player.sound_channels[&6].pending_start.as_ref().unwrap().owner, owner);
+        assert_eq!(player.sound_channels[&38].resource.as_deref(), Some("new.ogg"));
+        cleanup.send(Ok(())).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while player.sound_channels[&6].pending_start.is_some() {
+            player.with_host(|host| Ok(host.poll_task_audio_start(owner)?)).unwrap();
+            assert!(Instant::now() < deadline); std::thread::yield_now();
+        }
+        assert_eq!(player.with_host(|host| Ok(host.advance_sound_transition(38, 4, 4)?)).unwrap(), Some(6));
+        assert!(!player.sound_channels.contains_key(&38));
+        assert_eq!(player.sound_channels[&6].resource.as_deref(), Some("new.ogg"));
+        assert!(player.sound_channels[&6].task.transition.is_none());
+        drop(player);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 }
 
 fn message_command(id: u32, packet: TaskMessage) -> TaskCommand {

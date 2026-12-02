@@ -1196,6 +1196,7 @@ pub trait CanvasReadback: std::any::Any + std::fmt::Debug + Send + Sync {
 #[derive(Debug, Clone)]
 enum CanvasPixels {
     Cpu(Vec<u8>),
+    SharedCpu(Arc<Vec<u8>>),
     Device(Arc<DevicePixels>),
 }
 
@@ -1227,15 +1228,21 @@ impl DevicePixels {
 
     #[track_caller]
     fn pixels(&self) -> &[u8] {
+        self.try_pixels().expect("device pixel readback failed; rebuild the frame instead of using stale pixels")
+    }
+
+    #[track_caller]
+    fn try_pixels(&self) -> Result<&[u8]> {
         let location = std::panic::Location::caller();
-        self.pixels.get_or_init(|| {
+        if self.pixels.get().is_none() {
             let mut pixels = self.take_recycled();
             pixels.resize(self.bytes, 0);
             if !self.source.read_rgba_at(&mut pixels, location) {
-                panic!("device pixel readback failed; rebuild the frame instead of using stale pixels");
+                return self.pixels.get().map(Vec::as_slice).ok_or(RendererError::DeviceReadbackFailed);
             }
-            pixels
-        })
+            let _ = self.pixels.set(pixels);
+        }
+        self.pixels.get().map(Vec::as_slice).ok_or(RendererError::DeviceReadbackFailed)
     }
 
     #[track_caller]
@@ -1248,24 +1255,27 @@ impl DevicePixels {
 impl CanvasPixels {
     #[track_caller]
     fn make_cpu(&mut self) -> &mut Vec<u8> {
-        if matches!(self, Self::Device(_)) {
+        if !matches!(self, Self::Cpu(_)) {
             let current = std::mem::replace(self, Self::Cpu(Vec::new()));
-            let Self::Device(pixels) = current else { unreachable!() };
-            *self = Self::Cpu(match Arc::try_unwrap(pixels) {
-                Ok(pixels) => pixels.into_vec(),
-                Err(pixels) => {
-                    let mut output = pixels.take_recycled();
-                    if let Some(cached) = pixels.pixels.get() {
-                        output.clear();
-                        output.extend_from_slice(cached);
-                    } else {
-                        output.resize(pixels.bytes, 0);
-                        if !pixels.source.read_rgba_at(&mut output, std::panic::Location::caller()) {
-                            panic!("device pixel readback failed; rebuild the frame instead of using stale pixels");
+            *self = Self::Cpu(match current {
+                Self::SharedCpu(pixels) => Arc::unwrap_or_clone(pixels),
+                Self::Device(pixels) => match Arc::try_unwrap(pixels) {
+                    Ok(pixels) => pixels.into_vec(),
+                    Err(pixels) => {
+                        let mut output = pixels.take_recycled();
+                        if let Some(cached) = pixels.pixels.get() {
+                            output.clear();
+                            output.extend_from_slice(cached);
+                        } else {
+                            output.resize(pixels.bytes, 0);
+                            if !pixels.source.read_rgba_at(&mut output, std::panic::Location::caller()) {
+                                panic!("device pixel readback failed; rebuild the frame instead of using stale pixels");
+                            }
                         }
+                        output
                     }
-                    output
-                }
+                },
+                Self::Cpu(_) => unreachable!(),
             });
         }
         let Self::Cpu(pixels) = self else { unreachable!() };
@@ -1273,22 +1283,25 @@ impl CanvasPixels {
     }
 
     fn overwrite(&mut self) -> &mut Vec<u8> {
-        if matches!(self, Self::Device(_)) {
+        if !matches!(self, Self::Cpu(_)) {
             let current = std::mem::replace(self, Self::Cpu(Vec::new()));
-            let Self::Device(pixels) = current else { unreachable!() };
-            *self = Self::Cpu(match Arc::try_unwrap(pixels) {
-                Ok(pixels) => {
-                    let bytes = pixels.bytes;
-                    let recycled = pixels.recycled.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let mut output = pixels.pixels.into_inner().unwrap_or(recycled);
-                    output.resize(bytes, 0);
-                    output
-                }
-                Err(pixels) => {
-                    let mut output = pixels.take_recycled();
-                    output.resize(pixels.bytes, 0);
-                    output
-                }
+            *self = Self::Cpu(match current {
+                Self::SharedCpu(pixels) => Arc::try_unwrap(pixels).unwrap_or_else(|pixels| vec![0; pixels.len()]),
+                Self::Device(pixels) => match Arc::try_unwrap(pixels) {
+                    Ok(pixels) => {
+                        let bytes = pixels.bytes;
+                        let recycled = pixels.recycled.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let mut output = pixels.pixels.into_inner().unwrap_or(recycled);
+                        output.resize(bytes, 0);
+                        output
+                    }
+                    Err(pixels) => {
+                        let mut output = pixels.take_recycled();
+                        output.resize(pixels.bytes, 0);
+                        output
+                    }
+                },
+                Self::Cpu(_) => unreachable!(),
             });
         }
         let Self::Cpu(pixels) = self else { unreachable!() };
@@ -1299,6 +1312,7 @@ impl CanvasPixels {
         let current = std::mem::replace(self, Self::Cpu(Vec::new()));
         match current {
             Self::Cpu(pixels) => pixels,
+            Self::SharedCpu(pixels) => Arc::try_unwrap(pixels).unwrap_or_default(),
             Self::Device(pixels) => match Arc::try_unwrap(pixels) {
                 Ok(pixels) => {
                     let mut recycled = pixels.recycled.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1316,6 +1330,7 @@ impl CanvasPixels {
     fn into_vec(self) -> Vec<u8> {
         match self {
             Self::Cpu(pixels) => pixels,
+            Self::SharedCpu(pixels) => Arc::unwrap_or_clone(pixels),
             Self::Device(pixels) => match Arc::try_unwrap(pixels) {
                 Ok(pixels) => pixels.into_vec(),
                 Err(pixels) => pixels.pixels().to_vec(),
@@ -1331,6 +1346,7 @@ impl Deref for CanvasPixels {
     fn deref(&self) -> &[u8] {
         match self {
             Self::Cpu(pixels) => pixels,
+            Self::SharedCpu(pixels) => pixels,
             Self::Device(pixels) => pixels.pixels(),
         }
     }
@@ -1395,8 +1411,27 @@ impl Canvas {
     pub fn pixels(&self) -> &[u8] {
         match &self.pixels {
             CanvasPixels::Cpu(pixels) => pixels,
+            CanvasPixels::SharedCpu(pixels) => pixels,
             CanvasPixels::Device(pixels) => pixels.pixels(),
         }
+    }
+
+    #[track_caller]
+    pub fn try_pixels(&self) -> Result<&[u8]> {
+        match &self.pixels {
+            CanvasPixels::Cpu(pixels) => Ok(pixels),
+            CanvasPixels::SharedCpu(pixels) => Ok(pixels),
+            CanvasPixels::Device(pixels) => pixels.try_pixels(),
+        }
+    }
+
+    /// Retain an immutable frame without copying CPU pixels or reading back a device frame.
+    /// A later CPU write detaches the canvas only if the snapshot still holds its data.
+    pub fn share_snapshot(&mut self) -> Self {
+        if let CanvasPixels::Cpu(pixels) = &mut self.pixels {
+            self.pixels = CanvasPixels::SharedCpu(Arc::new(std::mem::take(pixels)));
+        }
+        self.clone()
     }
 
     #[track_caller]
@@ -1407,11 +1442,21 @@ impl Canvas {
     /// Commit only a recoverable frame. On failure the caller can redraw the
     /// same operations on the complete input, including any earlier GPU layers.
     pub fn set_device_pixels(&mut self, source: Arc<dyn CanvasReadback>) -> Result<()> {
-        let bytes = self.pixels.len();
+        let readback = source.clone();
+        self.set_device_pixels_with(source, |pixels| readback.read_rgba(pixels))
+    }
+
+    /// Commit verified pixels from a readback already encoded by the caller.
+    pub fn set_device_pixels_with(
+        &mut self,
+        source: Arc<dyn CanvasReadback>,
+        readback: impl FnOnce(&mut [u8]) -> bool,
+    ) -> Result<()> {
+        let bytes = rgba_len(self.width, self.height)?;
         let mut pixels = Vec::new();
         pixels.try_reserve_exact(bytes).map_err(|_| RendererError::AllocationFailed { bytes })?;
         pixels.resize(bytes, 0);
-        if !source.read_rgba(&mut pixels) {
+        if !readback(&mut pixels) {
             return Err(RendererError::DeviceReadbackFailed);
         }
         self.pixels = CanvasPixels::Device(Arc::new(DevicePixels::new(source, Some(pixels), bytes)));
@@ -1424,7 +1469,7 @@ impl Canvas {
         source: Arc<dyn CanvasReadback>,
         pixels: &[u8],
     ) -> Result<()> {
-        let bytes = self.pixels.len();
+        let bytes = rgba_len(self.width, self.height)?;
         if pixels.len() != bytes {
             return Err(RendererError::BufferLength { expected: bytes, actual: pixels.len() });
         }
@@ -1447,8 +1492,16 @@ impl Canvas {
     pub fn device_pixels(&self) -> Option<&dyn CanvasReadback> {
         match &self.pixels {
             CanvasPixels::Device(pixels) => Some(&*pixels.source),
-            CanvasPixels::Cpu(_) => None,
+            CanvasPixels::Cpu(_) | CanvasPixels::SharedCpu(_) => None,
         }
+    }
+
+    /// Borrow the deferred device source only when this canvas can replace it
+    /// without changing a published snapshot or an already materialized image.
+    pub fn exclusive_deferred_pixels(&self) -> Option<&dyn CanvasReadback> {
+        let CanvasPixels::Device(pixels) = &self.pixels else { return None; };
+        (Arc::strong_count(pixels) == 1 && Arc::strong_count(&pixels.source) == 1
+            && pixels.pixels.get().is_none()).then_some(&*pixels.source)
     }
 
     /// Publish the rendered pixels without copying the backing allocation.
@@ -1639,7 +1692,7 @@ impl Canvas {
     }
 
     /// Draws a frame with an optional worker budget for large, uncached linear
-    /// affine transforms. The budget includes the caller and is capped at four.
+    /// scaling and affine transforms. The budget includes the caller and is capped at four.
     /// Other paths, including cache hits, draw serially in layer order.
     pub fn draw_frame_with_workers(
         &mut self,
@@ -1708,7 +1761,7 @@ impl Canvas {
             return Ok(());
         }
 
-        raster::draw_axis_aligned(self, frame, options, (left, top, right, bottom));
+        raster::draw_axis_aligned(self, frame, options, (left, top, right, bottom), workers);
         Ok(())
     }
 
@@ -5110,8 +5163,22 @@ impl FontRasterizer {
 
     pub fn rasterize(&self, character: char, size: u32) -> Result<GlyphMask> {
         let metrics = self.metrics(character, size)?;
+        self.rasterize_indexed(self.font.lookup_glyph_index(character), size, metrics)
+    }
+
+    /// Draws the selected face's glyph zero, the font's missing-glyph outline.
+    pub fn rasterize_missing_glyph(&self, size: u32, bold: bool, italic: bool) -> Result<GlyphMask> {
+        Self::validate_metrics_size(size)?;
+        let metrics = self.font.metrics_indexed(0, size as f32);
+        Self::validate_metrics(metrics)?;
+        let glyph = self.rasterize_indexed(0, size, metrics)?;
+        let glyph = if bold { embolden_glyph(&glyph)? } else { glyph };
+        if italic { italicize_glyph(&glyph) } else { Ok(glyph) }
+    }
+
+    fn rasterize_indexed(&self, index: u16, size: u32, metrics: fontdue::Metrics) -> Result<GlyphMask> {
         let baseline = self.baseline(size);
-        let (_, coverage) = self.font.rasterize(character, size as f32);
+        let (_, coverage) = self.font.rasterize_indexed(index, size as f32);
         let coverage = coverage
             .into_iter()
             .map(|value| {
@@ -5230,18 +5297,28 @@ impl FontRasterizer {
     }
 
     fn metrics(&self, character: char, size: u32) -> Result<fontdue::Metrics> {
-        if size == 0 {
-            return Err(RendererError::InvalidEffectParameter { name: "font size" });
-        }
-        if size > i32::MAX as u32 {
-            return Err(RendererError::ScaledDimensionsOverflow);
-        }
+        Self::validate_metrics_size(size)?;
         if !self.has_character(character) {
             return Err(RendererError::Decode {
                 message: format!("font is missing U+{:04X}", character as u32),
             });
         }
         let metrics = self.font.metrics(character, size as f32);
+        Self::validate_metrics(metrics)?;
+        Ok(metrics)
+    }
+
+    fn validate_metrics_size(size: u32) -> Result<()> {
+        if size == 0 {
+            return Err(RendererError::InvalidEffectParameter { name: "font size" });
+        }
+        if size > i32::MAX as u32 {
+            return Err(RendererError::ScaledDimensionsOverflow);
+        }
+        Ok(())
+    }
+
+    fn validate_metrics(metrics: fontdue::Metrics) -> Result<()> {
         let advance = metrics.advance_width.round();
         if !metrics.advance_width.is_finite()
             || advance < i32::MIN as f32
@@ -5252,7 +5329,7 @@ impl FontRasterizer {
             return Err(RendererError::ScaledDimensionsOverflow);
         }
         glyph_len(metrics.width as u32, metrics.height as u32)?;
-        Ok(metrics)
+        Ok(())
     }
 }
 
@@ -6584,27 +6661,46 @@ fn sample_frame(frame: &RgbaFrame, x: f64, y: f64, filter: ScaleFilter) -> Color
     }
 }
 
+#[derive(Clone, Copy)]
+struct LinearTaps {
+    first: usize,
+    second: usize,
+    fraction: f64,
+}
+
+impl LinearTaps {
+    fn new(position: f64, size: u32) -> Self {
+        let first = (position as u32).min(size - 1);
+        Self {
+            first: first as usize,
+            second: first.saturating_add(1).min(size - 1) as usize,
+            fraction: (position - f64::from(first)).clamp(0.0, 1.0),
+        }
+    }
+}
+
 fn sample_linear(frame: &RgbaFrame, x: f64, y: f64) -> Color {
-    let x0 = (x as u32).min(frame.width - 1);
-    let y0 = (y as u32).min(frame.height - 1);
-    let x1 = x0.saturating_add(1).min(frame.width - 1);
-    let y1 = y0.saturating_add(1).min(frame.height - 1);
-    let tx = (x - f64::from(x0)).clamp(0.0, 1.0);
-    let ty = (y - f64::from(y0)).clamp(0.0, 1.0);
-    let top_left = frame.pixel_unchecked(x0, y0);
-    let top_right = frame.pixel_unchecked(x1, y0);
-    let bottom_left = frame.pixel_unchecked(x0, y1);
-    let bottom_right = frame.pixel_unchecked(x1, y1);
+    sample_linear_taps(frame.pixels.as_chunks::<4>().0, frame.width as usize,
+        LinearTaps::new(x, frame.width), LinearTaps::new(y, frame.height))
+}
+
+fn sample_linear_taps(pixels: &[[u8; 4]], width: usize, x: LinearTaps, y: LinearTaps) -> Color {
+    let tx = x.fraction;
+    let ty = y.fraction;
+    let top_left = pixels[y.first * width + x.first];
+    let top_right = pixels[y.first * width + x.second];
+    let bottom_left = pixels[y.second * width + x.first];
+    let bottom_right = pixels[y.second * width + x.second];
     let interpolate = |a: u8, b: u8, c: u8, d: u8| {
         let top = f64::from(a) * (1.0 - tx) + f64::from(b) * tx;
         let bottom = f64::from(c) * (1.0 - tx) + f64::from(d) * tx;
         (top * (1.0 - ty) + bottom * ty).round().clamp(0.0, 255.0) as u8
     };
     Color::rgba(
-        interpolate(top_left.r, top_right.r, bottom_left.r, bottom_right.r),
-        interpolate(top_left.g, top_right.g, bottom_left.g, bottom_right.g),
-        interpolate(top_left.b, top_right.b, bottom_left.b, bottom_right.b),
-        interpolate(top_left.a, top_right.a, bottom_left.a, bottom_right.a),
+        interpolate(top_left[0], top_right[0], bottom_left[0], bottom_right[0]),
+        interpolate(top_left[1], top_right[1], bottom_left[1], bottom_right[1]),
+        interpolate(top_left[2], top_right[2], bottom_left[2], bottom_right[2]),
+        interpolate(top_left[3], top_right[3], bottom_left[3], bottom_right[3]),
     )
 }
 

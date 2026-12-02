@@ -5,6 +5,7 @@
 //! pixel work; a made-up font advance or a successful empty painter is not a
 //! substitute. Native routing belongs to the desktop adapter.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
@@ -25,6 +26,122 @@ const MAX_ENTRIES: usize = 1_000_000;
 
 fn invalid(message: &'static str) -> ScriptError {
     ScriptError::InvalidStructuredText { offset: 0, message }
+}
+
+pub fn decode_cp932_display(bytes: &[u8]) -> Option<Cow<'_, str>> {
+    let cp932 = encoding_rs::SHIFT_JIS;
+    if let Some(text) = cp932.decode_without_bom_handling_and_without_replacement(bytes) {
+        return Some(text);
+    }
+
+    // Win32's CP932 display conversion consumes 81 01 as one U+30FB.
+    // Check the character boundary before substituting its CP932 spelling.
+    let mut normalized = bytes.to_vec();
+    let mut index = 0;
+    while let Some(&lead) = bytes.get(index) {
+        if matches!(lead, 0x81..=0x9f | 0xe0..=0xfc) && index + 1 < bytes.len() {
+            if lead == 0x81 && bytes[index + 1] == 0x01 {
+                normalized[index + 1] = 0x45;
+            }
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+    cp932.decode_without_bom_handling_and_without_replacement(&normalized)
+        .map(|text| Cow::Owned(text.into_owned()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ScriptTextEncoding {
+    #[default]
+    Cp932,
+    Gbk,
+    Utf8,
+}
+
+impl ScriptTextEncoding {
+    fn encoding(self) -> &'static encoding_rs::Encoding {
+        match self {
+            Self::Cp932 => encoding_rs::SHIFT_JIS,
+            Self::Gbk => encoding_rs::GBK,
+            Self::Utf8 => encoding_rs::UTF_8,
+        }
+    }
+
+    pub fn decode(self, bytes: &[u8]) -> String {
+        match self {
+            Self::Utf8 => String::from_utf8_lossy(bytes).into_owned(),
+            _ => self.encoding().decode(bytes).0.into_owned(),
+        }
+    }
+
+    pub fn decode_strict(self, bytes: &[u8]) -> Option<Cow<'_, str>> {
+        if self == Self::Cp932 {
+            decode_cp932_display(bytes)
+        } else {
+            self.encoding().decode_without_bom_handling_and_without_replacement(bytes)
+        }
+    }
+
+    /// Legacy message buffers use FF for a segment break, independently of the code page.
+    pub fn decode_message(self, bytes: &[u8]) -> (String, Option<usize>) {
+        let mut text = String::new();
+        let mut bad_at = None;
+        let mut offset = 0;
+        let parts = bytes.split(|&byte| self != Self::Utf8 && byte == 0xff);
+        for (index, part) in parts.enumerate() {
+            if index != 0 { text.push('\u{ffff}'); }
+            if let Some(decoded) = self.decode_strict(part) {
+                text.push_str(&decoded);
+            } else {
+                let encoding = self.encoding();
+                if bad_at.is_none() {
+                    let mut decoder = encoding.new_decoder_without_bom_handling();
+                    let mut consumed = 0;
+                    let mut scratch = [0; 256];
+                    loop {
+                        let (result, read, _) = decoder.decode_to_utf8_without_replacement(
+                            &part[consumed..], &mut scratch, true,
+                        );
+                        consumed += read;
+                        match result {
+                            encoding_rs::DecoderResult::OutputFull => continue,
+                            encoding_rs::DecoderResult::Malformed(length, after) => {
+                                bad_at = Some(offset + consumed.saturating_sub(
+                                    usize::from(length) + usize::from(after),
+                                ));
+                            }
+                            encoding_rs::DecoderResult::InputEmpty => {}
+                        }
+                        break;
+                    }
+                }
+                text.push_str(&encoding.decode_without_bom_handling(part).0);
+            }
+            offset += part.len() + 1;
+        }
+        (text, bad_at)
+    }
+}
+
+#[test]
+fn display_encoding_preserves_ambiguous_bytes_and_recovers_only_invalid_characters() {
+    let ambiguous = b"\xc2\xa9";
+    assert_eq!(ScriptTextEncoding::Cp932.decode_message(ambiguous), ("\u{ff82}\u{ff69}".into(), None));
+    assert_eq!(ScriptTextEncoding::Gbk.decode_message(ambiguous), ("\u{6f0f}".into(), None));
+    assert_eq!(ScriptTextEncoding::Utf8.decode_message(ambiguous), ("\u{a9}".into(), None));
+    assert_eq!(ScriptTextEncoding::Gbk.decode_message(b"A\xffB\x81"), ("A\u{ffff}B\u{fffd}".into(), Some(3)));
+}
+
+#[test]
+fn cp932_display_preserves_character_boundaries_and_rejects_other_errors() {
+    assert_eq!(decode_cp932_display(b"\x81\x75\x81\x01\x81\x01\x81\x76").as_deref(),
+        Some("\u{300c}\u{30fb}\u{30fb}\u{300d}"));
+    assert_eq!(decode_cp932_display(b"\x82\x81\x01\x81\x01").as_deref(),
+        Some("\u{ff41}\u{0001}\u{30fb}"));
+    assert!(decode_cp932_display(b"\x81\x01\x81").is_none());
+    assert!(decode_cp932_display(b"\x81\x02").is_none());
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2174,50 +2291,25 @@ impl MessageObject {
     }
 
     pub fn append(&mut self, bytes: &[u8]) -> Result<()> {
-        self.append_with_legacy_codec(bytes, encoding_rs::SHIFT_JIS)
+        self.append_with_legacy_codec(bytes, ScriptTextEncoding::Cp932)
     }
 
     pub fn append_legacy_gbk(&mut self, bytes: &[u8]) -> Result<()> {
-        self.append_with_legacy_codec(bytes, encoding_rs::GBK)
+        self.append_with_legacy_codec(bytes, ScriptTextEncoding::Gbk)
     }
 
-    fn append_with_legacy_codec(&mut self, bytes: &[u8], codec: &'static encoding_rs::Encoding) -> Result<()> {
+    fn append_with_legacy_codec(&mut self, bytes: &[u8], codec: ScriptTextEncoding) -> Result<()> {
         if !self.configured() {
             return Ok(());
         }
         if bytes.contains(&0) {
             return Err(invalid("message append contains an embedded zero"));
         }
-        let text = match self.encoding {
-            MessageEncoding::Cp932 => {
-                // The original append front-end (0x1ea047) recognizes a raw
-                // FF before CP932 decoding and stores the U+FFFF separator.
-                // SHIFT_JIS alone would turn FF into a private-use glyph.
-                let mut text = String::new();
-                for (index, part) in bytes.split(|&byte| byte == 0xff).enumerate() {
-                    if index != 0 {
-                        text.push('\u{ffff}');
-                    }
-                    let decoded = if std::ptr::eq(codec, encoding_rs::GBK) {
-                        codec.decode_without_bom_handling_and_without_replacement(part)
-                            .ok_or_else(|| invalid("message append has invalid GBK input"))?
-                    } else {
-                        let (decoded, _, errors) = codec.decode(part);
-                        if errors {
-                            return Err(invalid("message append has invalid CP932 input"));
-                        }
-                        decoded
-                    };
-                    text.push_str(&decoded);
-                }
-                text
-            }
-            MessageEncoding::Unicode => {
-                let text = std::str::from_utf8(bytes)
-                    .map_err(|_| invalid("message append has invalid UTF-8 input"))?;
-                text.to_owned()
-            }
+        let codec = match self.encoding {
+            MessageEncoding::Cp932 => codec,
+            MessageEncoding::Unicode => ScriptTextEncoding::Utf8,
         };
+        let (text, _) = codec.decode_message(bytes);
         self.append_decoded(bytes, &text)
     }
 
@@ -3001,6 +3093,23 @@ mod reveal_tests {
     }
 
     #[test]
+    fn legacy_gbk_substitute_byte_does_not_request_a_glyph() {
+        let mut backend = RecordingBackend::default();
+        let mut message = timed_message(&mut backend, None);
+        let raw = b"\xd6\xd0\x1aB";
+        message.append_legacy_gbk(raw).unwrap();
+        message.prepare(None, &mut backend).unwrap();
+
+        let displayed: String = message.atoms().iter().filter_map(|atom| match atom.kind {
+            MessageAtomKind::Glyph { character, .. } => Some(character),
+            _ => None,
+        }).collect();
+        assert_eq!(displayed, "\u{300c}ABC\u{4e2d}B");
+        assert!(message.source().ends_with("\u{4e2d}\u{1a}B"));
+        assert_eq!(message.raw_appends().last().unwrap(), raw);
+    }
+
+    #[test]
     fn message_reveal_ticks_cross_character_deadlines_without_input() {
         let mut backend = RecordingBackend::default();
         let scale = Some(5);
@@ -3392,6 +3501,11 @@ impl MarkupParser<'_> {
         }
         if character == '\0' {
             return Err(self.error(start, "message contains a zero scalar"));
+        }
+        if character == '\u{1a}' {
+            // Legacy code-page conversions can emit SUB for an unencodable character.
+            // Keep it in the source and omit it from the display and reveal timing.
+            return Ok(());
         }
         if character == '\u{ffff}' {
             return self.emit(MessageAtomKind::Separator, start);

@@ -101,7 +101,17 @@ impl LoggingHost<'_> {
     }
 
     pub(super) fn register_image_wrapper(&mut self, frame: RgbaFrame, owned: bool) -> Result<u32> {
-        if self.image_handles.len() >= MAX_WRAPPERS || frame.pixels().len() > MAX_PIXELS {
+        self.register_image_wrapper_with_limit(frame, owned, MAX_PIXELS)
+    }
+
+    pub(super) fn register_image_list_wrapper(&mut self, frame: RgbaFrame) -> Result<u32> {
+        self.register_image_wrapper_with_limit(frame, false, self.data_services.image_list_memory.limit() as usize)
+    }
+
+    fn register_image_wrapper_with_limit(
+        &mut self, frame: RgbaFrame, owned: bool, limit: usize,
+    ) -> Result<u32> {
+        if self.image_handles.len() >= MAX_WRAPPERS || frame.pixels().len() > limit {
             return Err(native_state_error("ordinary image storage limit exceeded"));
         }
         let handle = self.allocate_handle();
@@ -165,7 +175,7 @@ impl LoggingHost<'_> {
 }
 
 fn rebuild(frame: &RgbaFrame, pixels: Vec<u8>) -> Result<RgbaFrame> {
-    RgbaFrame::from_native_rgba8(frame.width(), frame.height(), pixels, frame.metadata())
+    RgbaFrame::from_native_rgba8_with_limit(frame.width(), frame.height(), pixels, frame.metadata(), frame.pixels().len())
         .map(|rebuilt| rebuilt.with_raw_metadata(frame.metadata()).with_hg_attributes(frame.hg_attributes().clone()))
         .map_err(|_| native_state_error("ordinary image pixel rebuild failed"))
 }

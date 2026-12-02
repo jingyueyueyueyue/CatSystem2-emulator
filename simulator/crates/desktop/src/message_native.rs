@@ -125,6 +125,7 @@ pub(super) trait MessageNativeContext: MessageBackend {
     fn message_time_scale(&self) -> Option<u32>;
     /// Ordinary task time base, independent of GAME/strframe_frame.
     fn legacy_frame_rate(&self) -> u32;
+    fn note_legacy_text_decode(&mut self, _offset: usize) {}
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -689,7 +690,8 @@ impl MessageNativeServices {
             614 => {
                 let text = expand_kcs_format(vm, &vm.read_string(word(1))?, 0)?;
                 let text = text.split(|&byte| byte == 0).next().unwrap_or_default();
-                object.append(text)?;
+                let (decoded, _) = super::ScriptTextEncoding::Cp932.decode_message(text);
+                object.append_decoded(text, &decoded)?;
                 object.prepare(scale, context)?;
             }
             615 => {

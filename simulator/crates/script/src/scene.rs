@@ -11,6 +11,9 @@ use std::collections::BTreeMap;
 
 #[path = "fes_snapshot.rs"]
 mod fes_snapshot;
+#[path = "fes_lookahead.rs"]
+mod fes_lookahead;
+pub use fes_lookahead::{FesStaticCommand, FesStaticLookahead};
 
 const MAX_FES_CALL_DEPTH: usize = 128;
 const MAX_FES_BLOCKS: usize = 1_000_000;
@@ -153,6 +156,65 @@ pub struct FesProgram {
     #[serde(skip)]
     pub diagnostics: Vec<ScriptError>,
     macros: BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FesBranch {
+    If,
+    Else,
+    End,
+    Statement,
+}
+
+// Some compiled FES blocks have an extra ENDIF immediately before ELSE.
+// Only recover an otherwise orphaned ELSE with its own closing ENDIF.
+fn remove_premature_fes_endings(lines: &mut Vec<FesLine>, branches: &mut Vec<FesBranch>) {
+    use FesBranch::{Else, End, If};
+    let mut depth = 0;
+    let mut root_has_else = false;
+    let mut removed = Vec::new();
+    for (index, branch) in branches.iter().enumerate() {
+        match branch {
+            If => {
+                if depth == 0 { root_has_else = false; }
+                depth += 1;
+            }
+            Else if depth == 1 => root_has_else = true,
+            End if depth == 1 && !root_has_else && branches.get(index + 1) == Some(&Else)
+                && fes_alternative_has_end(&branches[index + 2..]) => removed.push(index),
+            End if depth != 0 => depth -= 1,
+            _ => {}
+        }
+    }
+    if !removed.is_empty() {
+        let mut index = 0;
+        let mut keep = || {
+            let keep = removed.binary_search(&index).is_err();
+            index += 1;
+            keep
+        };
+        lines.retain(|_| keep());
+        let mut index = 0;
+        branches.retain(|_| {
+            let keep = removed.binary_search(&index).is_err();
+            index += 1;
+            keep
+        });
+    }
+}
+
+fn fes_alternative_has_end(branches: &[FesBranch]) -> bool {
+    let mut nested = 0;
+    for branch in branches {
+        match branch {
+            FesBranch::If => nested += 1,
+            FesBranch::End if nested == 0 => return true,
+            FesBranch::Else if nested == 0 => return false,
+            FesBranch::End => nested -= 1,
+            _ => {}
+        }
+    }
+    false
 }
 
 impl FesProgram {
@@ -329,31 +391,40 @@ impl FesProgram {
         }
         let (blocks, diagnostics) = (&mut program.blocks, &mut program.diagnostics);
         for block in blocks {
+            let mut branches = block.lines.iter().map(|line| {
+                let structural = expand_fes_macros(&line.bytes, &macros)?;
+                Ok(match structural.as_slice() {
+                    b"else" => FesBranch::Else,
+                    b"endif" => FesBranch::End,
+                    _ if split_fes_condition(&structural)?.is_some_and(|(_, tail)| tail.is_empty()) => FesBranch::If,
+                    _ => FesBranch::Statement,
+                })
+            }).collect::<Result<Vec<_>>>()?;
+            remove_premature_fes_endings(&mut block.lines, &mut branches);
             block.false_jump = vec![None; block.lines.len()];
             block.end_jump = vec![None; block.lines.len()];
             let mut stack = Vec::<(usize, Option<usize>)>::new();
-            for index in 0..block.lines.len() {
-                let line = &block.lines[index];
-                let structural = expand_fes_macros(&line.bytes, &macros)?;
-                if let Some((_, tail)) = split_fes_condition(&structural)? {
-                    if tail.is_empty() {
-                        stack.push((index, None));
-                    }
-                } else if structural == b"else" {
-                    if let Some((start, alternative @ None)) = stack.last_mut() {
-                        block.false_jump[*start] = Some(index + 1);
-                        *alternative = Some(index);
-                    } else {
-                        diagnostics.push(scene_error(line.offset, "isolated or repeated else"));
-                    }
-                } else if structural == b"endif" {
-                    if let Some((start, alternative)) = stack.pop() {
-                        if let Some(alternative) = alternative {
-                            block.end_jump[alternative] = Some(index + 1);
+            for (index, branch) in branches.into_iter().enumerate() {
+                match branch {
+                    FesBranch::If => stack.push((index, None)),
+                    FesBranch::Else => {
+                        if let Some((start, alternative @ None)) = stack.last_mut() {
+                            block.false_jump[*start] = Some(index + 1);
+                            *alternative = Some(index);
                         } else {
-                            block.false_jump[start] = Some(index + 1);
+                            diagnostics.push(scene_error(block.lines[index].offset, "isolated or repeated else"));
                         }
                     }
+                    FesBranch::End => {
+                        if let Some((start, alternative)) = stack.pop() {
+                            if let Some(alternative) = alternative {
+                                block.end_jump[alternative] = Some(index + 1);
+                            } else {
+                                block.false_jump[start] = Some(index + 1);
+                            }
+                        }
+                    }
+                    FesBranch::Statement => {}
                 }
             }
             for (start, _) in stack {
@@ -365,6 +436,17 @@ impl FesProgram {
 
     pub fn block(&self, name: &[u8]) -> Option<&FesBlock> {
         self.blocks.iter().find(|block| block.name == name)
+    }
+
+    fn push_empty_block(&mut self, name: &[u8]) -> usize {
+        let index = self.blocks.len();
+        self.blocks.push(FesBlock {
+            name: name.to_vec(),
+            lines: Vec::new(),
+            false_jump: Vec::new(),
+            end_jump: Vec::new(),
+        });
+        index
     }
 
     pub fn macro_value(&self, name: &[u8]) -> Option<&[u8]> {
@@ -397,7 +479,7 @@ impl FesProgram {
         input: &[u8],
         strings: &BTreeMap<u32, Vec<u8>>,
     ) -> Result<Vec<Vec<u8>>> {
-        let line = expand_strings(input, strings);
+        let line = expand_fes_command_strings(input, strings);
         let line = expand_fes_macros(&line, &self.macros)?;
         Ok(fes_parameters(&line)?.into_iter()
             .map(|word| expand_strings(&word, strings)).collect())
@@ -1271,6 +1353,18 @@ fn fes_parameters(input: &[u8]) -> Result<Vec<Vec<u8>>> {
     Ok(words)
 }
 
+fn expand_fes_command_strings(input: &[u8], strings: &BTreeMap<u32, Vec<u8>>) -> Vec<u8> {
+    let command = split_fes_condition(input).ok().flatten().map_or(input, |(_, tail)| tail);
+    let name = command.split(u8::is_ascii_whitespace).next();
+    // Parse the placeholder before expanding prose, which can contain spaces
+    // and punctuation that would otherwise be parsed as FES syntax.
+    if name == Some(b"saveapend_str") || fes_appended_string(input) {
+        input.to_vec()
+    } else {
+        expand_strings(input, strings)
+    }
+}
+
 fn fes_appended_string(input: &[u8]) -> bool {
     let mut fields = input.split(|byte| *byte == b' ').filter(|field| !field.is_empty());
     let (Some(_), Some(b"apend"), Some(operand), None) =
@@ -1617,13 +1711,7 @@ impl FesInterpreter {
         {
             index
         } else {
-            program.blocks.push(FesBlock {
-                name: b"START".to_vec(),
-                lines: Vec::new(),
-                false_jump: Vec::new(),
-                end_jump: Vec::new(),
-            });
-            program.blocks.len() - 1
+            program.push_empty_block(b"START")
         };
         Ok(Self {
             declarations_pending,
@@ -1655,8 +1743,22 @@ impl FesInterpreter {
         (self.block, self.pc)
     }
 
+    /// Return the next source line in the command's block, without executing it.
+    pub fn command_continuation(&self, context: &FesExecutionContext, offset: usize) -> Option<&[u8]> {
+        let block = self.program.blocks.iter().find(|block| block.name == context.block)?;
+        let command = block.lines.get(context.position.checked_sub(1)?)?;
+        if command.offset != offset {
+            return None;
+        }
+        block.lines.get(context.position).map(|line| line.bytes.as_slice())
+    }
+
     pub fn call_depth(&self) -> usize {
         self.calls.len()
+    }
+
+    pub fn discard_calls_above(&mut self, depth: usize) {
+        self.calls.truncate(depth);
     }
 
     pub fn at_block_end(&self) -> bool {
@@ -1723,6 +1825,7 @@ impl FesInterpreter {
 
     /// Restores only control position. Calls consumed/cleared by an event
     /// remain consumed/cleared, matching FES event `next`/default-call behavior.
+    /// The caller is responsible for discarding any unfinished nested calls.
     pub fn restore_control_position(&mut self, saved: FesControlPosition) -> Result<()> {
         let block = self.program.blocks.get(saved.block)
             .ok_or_else(|| scene_error(saved.position, "FES saved block is invalid"))?;
@@ -1834,13 +1937,7 @@ impl FesInterpreter {
             {
                 return Err(error.clone());
             }
-            // An append from a string slot inserts message bytes verbatim.
-            // Parse the placeholder first so prose punctuation stays literal.
-            let expanded_strings = if fes_appended_string(&line.bytes) {
-                line.bytes.clone()
-            } else {
-                expand_strings(&line.bytes, &state.strings)
-            };
+            let expanded_strings = expand_fes_command_strings(&line.bytes, &state.strings);
             let macro_expanded = expand_fes_macros(&expanded_strings, &self.program.macros)?;
             let mut bytes = macro_expanded.as_slice();
             if let Some((condition, tail)) = split_fes_condition(bytes)? {
@@ -1889,7 +1986,14 @@ impl FesInterpreter {
                         .program
                         .blocks
                         .iter()
-                        .position(|block| block.name == *target);
+                        .position(|block| block.name == *target)
+                        .or_else(|| {
+                            // Some save/load scripts transfer to the idle
+                            // block after exit without declaring its empty body.
+                            (command == b"next" && target == b"SLEEP"
+                                && self.program.blocks.len() < MAX_FES_BLOCKS)
+                                .then(|| self.program.push_empty_block(b"SLEEP"))
+                        });
                     if command == b"call" {
                         if self.calls.len() >= MAX_FES_CALL_DEPTH {
                             return Err(scene_error(line.offset, "FES call stack is too deep"));
@@ -3206,6 +3310,28 @@ mod tests {
     use crate::{CstRecord, CstlLocalization, CstlMessage, CstlTable, expression::ExpressionState};
 
     #[test]
+    fn fes_recovers_premature_endif_only_for_an_orphaned_else() {
+        let extra_end = b"#START\nif ($1==0)\n$2=31\nendif\nelse\n$2=42\nendif\nexit $2\n";
+        let nested = b"#START\nif ($1==0)\nif (1)\n$2=31\nendif\nelse\n$2=42\nendif\nexit $2\n";
+        for script in [extra_end.as_slice(), nested] {
+            let program = FesProgram::from_text(script).unwrap();
+            assert!(program.diagnostics.is_empty());
+            for (selector, expected) in [(0, 31), (1, 42)] {
+                let mut state = ExpressionState::default();
+                state.shared[1] = selector;
+                let mut interpreter = FesInterpreter::new(program.clone()).unwrap();
+                interpreter.run(&mut state, 16).unwrap();
+                assert_eq!(interpreter.pending(), Some(&FesEvent::Exit(expected)));
+            }
+        }
+        let unterminated = b"#START\nif ($1==0)\n$2=31\nendif\nelse\n$2=42\n";
+        let program = FesProgram::from_text(unterminated).unwrap();
+        assert!(matches!(program.diagnostics.as_slice(), [crate::ScriptError::InvalidSceneControl {
+            message: "isolated or repeated else", ..
+        }]));
+    }
+
+    #[test]
     fn fes_integer_formatting_keeps_width_precision_and_argument_widths() {
         for (format, arguments, expected) in [
             (b"%+06d".as_slice(), vec![12], b"+00012".as_slice()),
@@ -3286,6 +3412,48 @@ mod tests {
         ).unwrap();
         assert!(headers.block(b"\x82\xa0").is_some());
         assert!(headers.block(b"\x82\xa0.PUSH_L").is_some());
+    }
+
+    #[test]
+    fn fes_next_to_implicit_sleep_idles_and_can_be_reopened() {
+        let program = FesProgram::from_text(
+            b"#START\ncall WAIT_USER\nexit 99\n#WAIT_USER\nexit 0\nnext SLEEP\nexit 98\n",
+        )
+        .unwrap();
+        let mut interpreter = FesInterpreter::new(program).unwrap();
+        let mut state = ExpressionState::default();
+
+        interpreter.run(&mut state, 8).unwrap();
+        assert_eq!(interpreter.pending(), Some(&FesEvent::Exit(0)));
+        for _ in 0..2 {
+            interpreter.resume();
+            interpreter.run(&mut state, 8).unwrap();
+            assert_eq!(interpreter.current_block(), b"SLEEP");
+            assert_eq!(interpreter.pending(), Some(&FesEvent::Frame));
+            assert_eq!(interpreter.call_depth(), 0);
+        }
+
+        assert!(interpreter.enter_block(b"WAIT_USER"));
+        interpreter.run(&mut state, 8).unwrap();
+        assert_eq!(interpreter.pending(), Some(&FesEvent::Exit(0)));
+    }
+
+    #[test]
+    fn fes_next_uses_explicit_sleep_and_reports_other_missing_blocks() {
+        let mut state = ExpressionState::default();
+        let program = FesProgram::from_text(b"#START\nnext SLEEP\n#SLEEP\nexit 7\n").unwrap();
+        let mut interpreter = FesInterpreter::new(program).unwrap();
+        interpreter.run(&mut state, 8).unwrap();
+        assert_eq!(interpreter.pending(), Some(&FesEvent::Exit(7)));
+
+        let program = FesProgram::from_text(b"#START\nnext MISSING\n").unwrap();
+        let mut interpreter = FesInterpreter::new(program).unwrap();
+        assert!(matches!(
+            interpreter.run(&mut state, 8),
+            Err(crate::ScriptError::InvalidSceneControl {
+                message: "FES target block does not exist", ..
+            })
+        ));
     }
 
     #[test]
