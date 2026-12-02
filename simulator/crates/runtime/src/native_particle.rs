@@ -27,7 +27,8 @@ const EARLY_CONTROL_PREFIX: [&[u8]; 2] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ParticleMessages {
     pub base: u32,
-    pub camera: bool,
+    /// Set the particle coordinate group. The following message clears it.
+    pub camera_set: Option<u32>,
 }
 
 pub(super) fn registered<'a>(
@@ -73,7 +74,7 @@ pub(super) fn registered<'a>(
     ];
     if let Some((prefix, saved, load, copy)) = variants.iter().find(|variant| body.starts_with(variant.0)) {
         validate_record_switch(body.strip_prefix(*prefix)?, base, saved, load, copy, image_base, &code)?;
-        return Some(ParticleMessages { base, camera: false });
+        return Some(ParticleMessages { base, camera_set: None });
     }
 
     if let Some([skip]) = operands(body,
@@ -83,7 +84,7 @@ pub(super) fn registered<'a>(
         validate_record_switch(body.get(skip.0 + 8..)?, base, b"",
             b"\x8b\x75\x14\x3b\xf2\x0f\x84", b"\x8d\xbb\x80\x00\x00\x00\xb9\xa4\x00\x00\x00\x53\xf3\xa5",
             image_base, &code)?;
-        return Some(ParticleMessages { base, camera: false });
+        return Some(ParticleMessages { base, camera_set: None });
     }
 
     if let Some([skip]) = operands(body,
@@ -96,23 +97,32 @@ pub(super) fn registered<'a>(
             b"\x8d\x7b\x74\xb9\x62\x00\x00\x00\x53\xf3\xa5",
             b"\x8d\x7b\x74\xb9\xa3\x00\x00\x00\x53\xf3\xa5",
         ].iter().find_map(|copy| validate_record_switch(dispatch, base, b"", load, *copy, image_base, &code))?;
-        return Some(ParticleMessages { base, camera: false });
+        return Some(ParticleMessages { base, camera_set: None });
     }
 
-    let [_, clear, set] = operands(body,
+    let [_, (_, camera), clear, set] = operands(body,
         b"\x8b\x54\x24\x10\x53\x8b\xd9\x56\x83\x7b\x70\x00\x0f\x84",
-        [b"\x8b\x44\x24\x10\x3d\x4f\x02\x00\x00\x0f\x8f", b"\x0f\x84", b"\x05"],
+        [b"\x8b\x44\x24\x10\x3d", b"\x0f\x8f", b"\x0f\x84", b"\x05"],
     )?;
     validate_record_switch(body.get(set.0 + 5..)?, base, b"",
         b"\x85\xd2\x0f\x84", b"\x57\x8b\xf2\x8d\xbb\x84\x00\x00\x00\xb9\xa4\x00\x00\x00\xf3\xa5",
         image_base, &code)?;
-    let camera = control(1068, true) == Some(591)
-        && control(1069, false) == Some(592)
-        && relative_target(receiver, set.0, set.1).and_then(&code)
-            .is_some_and(|body| body.starts_with(b"\x8b\x03\x8d\x4c\x24\x18\x51\x6a\x00\x6a\x00\x6a\x00\x68\x4d\x02\x00\x00"))
-        && relative_target(receiver, clear.0, clear.1).and_then(&code)
-            .is_some_and(|body| body.starts_with(b"\x3d\x50\x02\x00\x00\x75"));
-    Some(ParticleMessages { base, camera })
+    let lookup = relative_target(receiver, set.0, set.1).and_then(&code).and_then(|body| {
+        let [(_, message)] = operands(body,
+            b"\x8b\x03\x8d\x4c\x24\x18\x51\x6a\x00\x6a\x00\x6a\x00\x68", [b"\x52"])?;
+        Some(message)
+    });
+    let clear_message = relative_target(receiver, clear.0, clear.1).and_then(&code).and_then(|body| {
+        let [(_, message)] = operands(body, b"\x3d", [b"\x75"])?;
+        Some(message)
+    });
+    let camera_set = (matches!(camera, 591 | 592)
+        && control(1068, true) == Some(camera)
+        && control(1069, false) == camera.checked_add(1)
+        && clear_message == camera.checked_add(1)
+        && lookup == camera.checked_sub(2))
+        .then_some(camera);
+    Some(ParticleMessages { base, camera_set })
 }
 
 fn control_message(body: &[u8], takes_value: bool) -> Option<u32> {
@@ -185,7 +195,7 @@ mod tests {
         for (name, base, camera) in cases {
             let mut bytes = std::fs::read(games.join(name)).expect("read particle PE");
             bytes.extend_from_slice(b"test overlay");
-            let expected = Some(super::ParticleMessages { base, camera });
+            let expected = Some(super::ParticleMessages { base, camera_set: camera.then_some(591) });
             let actual = OrdinaryNativeTable::from_pe(&bytes).and_then(|table| table.particle_messages());
             if actual != expected {
                 failures.push(format!("{name}: expected {expected:?}, got {actual:?}"));
@@ -196,5 +206,12 @@ mod tests {
         let table = OrdinaryNativeTable::from_game_scan(&scan, Some("kcs.int/main.kcs"))
             .expect("registered ordinary table from the actual game scan");
         assert_eq!(table.particle_messages().map(|messages| messages.base), Some(309));
+        let scan = crate::GameRoot::open(games.join("戦国†恋姫EX壱 ～奥州の独眼竜編～ パッケージ版"))
+            .unwrap().scan().unwrap();
+        let table = OrdinaryNativeTable::from_game_scan(&scan, Some("kcs.int/main.kcs"))
+            .expect("registered ordinary table for Sengoku Koihime EX1");
+        assert_eq!(table.particle_messages(), Some(super::ParticleMessages {
+            base: 320, camera_set: Some(592),
+        }));
     }
 }

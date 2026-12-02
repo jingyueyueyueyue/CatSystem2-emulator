@@ -2525,6 +2525,27 @@ mod media_lifecycle_tests {
     }
 
     #[test]
+    fn fes_tips_get_writes_title_and_description_by_id() -> Result<()> {
+        with_script_sections(&[
+            (b"DEFINE", &[b"TIPS tips"]),
+            (b"OBJECT FILE", &[b"tips wordtable.csv"]),
+            (b"START", &[b"tips get $60 40 41", b"tips get 3 40 41"]),
+        ], &[("wordtable.csv", b"ID,Title,Description\r\n002,title,\x82\xa0\\nsecond, third\r\n")],
+        |host, view, runtime, driver, shared| {
+            shared.shared[60] = 2;
+            command(host, view, runtime, driver, shared)?;
+            assert_eq!(shared.strings[&40], b"title");
+            assert_eq!(shared.strings[&41], b"\x82\xa0\\nsecond, third");
+            assert_eq!(host.data_services.cst_text_origins.shared(41, &shared.strings[&41]),
+                Some(crate::ScriptTextEncoding::Cp932));
+            command(host, view, runtime, driver, shared)?;
+            assert!(shared.strings[&40].is_empty());
+            assert!(shared.strings[&41].is_empty());
+            Ok(())
+        })
+    }
+
+    #[test]
     fn fes_bgtable2_queries_enabled_rows_and_exact_variant_cells() -> Result<()> {
         let commands: &[&[u8]] = &[
             b"bg[0] max 880",
@@ -2737,6 +2758,8 @@ mod media_lifecycle_tests {
     #[test]
     fn fes_setsndconfex_updates_live_config_and_restores_defaults() -> Result<()> {
         let commands: &[&[u8]] = &[
+            b"setsndconfexnonotify 38 volume bgm",
+            b"getsndconfex 22 volume bgm",
             b"setsndconfex 65 volume master",
             b"getsndconfex 10 volume master",
             b"setsndconfex 41 volume bgm",
@@ -2759,6 +2782,15 @@ mod media_lifecycle_tests {
             b"getsndconfex 20 voicebgm bgm",
             b"setsndconfex 0 reset master",
             b"getsndconfex 21 volume master",
+            b"setsndconfex 1 mute master",
+            b"getsndconfex 23 mute master",
+            b"setsndconfex 1 mute bgm",
+            b"getsndconfex 24 mute bgm",
+            b"setsndconfex 1 voicemute bgm",
+            b"getsndconfex 25 voicemute BGM",
+            b"setsndconfex 0 reset bgm",
+            b"getsndconfex 26 mute bgm",
+            b"getsndconfex 27 voicemute bgm",
         ];
         with_script(b"IMAGE dummy", commands, |host, view, runtime, driver, shared| {
             *host.sound_config = crate::parse_desktop_sound_config(br#"<?xml version="1.0" encoding="UTF-8"?>
@@ -2769,8 +2801,11 @@ mod media_lifecycle_tests {
                 <second><id>1</id><type>man</type><volume>95</volume></second>
                 </part></voice></PART></document>
             "#)?;
-            for _ in commands { command(host, view, runtime, driver, shared)?; }
+            command(host, view, runtime, driver, shared)?;
+            assert_eq!(host.data_services.language.system_settings_dirty, 0);
+            for _ in &commands[1..] { command(host, view, runtime, driver, shared)?; }
             assert_eq!(shared.shared[10..22], [65, 41, 52, 37, 37, 0, 0, 85, 1, 1, 80, 90]);
+            assert_eq!(shared.shared[22..28], [38, 1, 1, 1, 0, 0]);
             assert_eq!(host.data_services.language.system_settings_dirty, 1);
             Ok(())
         })

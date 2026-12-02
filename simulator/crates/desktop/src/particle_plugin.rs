@@ -191,6 +191,7 @@ mod tests {
         let innocence = games.join(
             "\u{3053}\u{3053}\u{304b}\u{3089}\u{590f}\u{306e}\u{30a4}\u{30ce}\u{30bb}\u{30f3}\u{30b9}\u{ff01}",
         );
+        let sengoku_ex1 = games.join("戦国†恋姫EX壱 ～奥州の独眼竜編～ パッケージ版");
         let samples = [
             (&happiness, "em_note.ppi", PathEffect::Note, 0xb6, 0x19, 0x29),
             (&neko, "em_note.ppi", PathEffect::Note, 0xb6, 0x19, 0x29),
@@ -204,6 +205,7 @@ mod tests {
             (&happiness, "em_shy.ppi", PathEffect::Shy, 0x1b, 0x43, 0x6a),
             (&happiness, "steam.ppi", PathEffect::Steam, 0x1b, 0x43, 0x6a),
             (&innocence, "steam.ppi", PathEffect::Steam, 0x1b, 0x43, 0x6a),
+            (&sengoku_ex1, "steam.ppi", PathEffect::Steam, 0x1f, 0x44, 0x57),
             (&happiness, "wc_steam.ppi", PathEffect::SteamAligned, 0x1b, 0x43, 0x6a),
         ];
         let resources = crate::ResourceIndex::scan(&happiness)?;
@@ -227,6 +229,13 @@ mod tests {
             let mut changed = load(&overlaid)?;
             let mut original_random = ParticleRandom::default();
             let mut changed_random = original_random.clone();
+            let mut parameters = parameters;
+            if effect == PathEffect::Steam {
+                // Exercise nonzero endpoints, emission step and initial active particles.
+                for (index, value) in [(13, 112_f32), (14, 176.), (15, 60.), (16, 2.), (17, 1.)] {
+                    parameters[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
+                }
+            }
             original_plugin.start(&parameters, [1280, 720], &resources, &mut original_random)?;
             changed.start(&parameters, [1280, 720], &resources, &mut changed_random)?;
             for tick in (0..=100).step_by(5) {

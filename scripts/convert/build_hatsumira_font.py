@@ -11,12 +11,17 @@ from fontTools.ttLib.tables._c_m_a_p import CmapSubtable
 
 BASE_FACE = "NotoSansCJKSC-Regular"
 MS_GOTHIC = "\uff2d\uff33 \u30b4\u30b7\u30c3\u30af"
+MEIRYO = "\u30e1\u30a4\u30ea\u30aa"
 FONT_PROFILES = {
     "hatsumira": ("Hatsumira Simplified Chinese", "HatsumiraSimplifiedChinese-Regular", (MS_GOTHIC,)),
     "tunaban": ("Tunaban Simplified Chinese", "TunabanSimplifiedChinese-Regular", (MS_GOTHIC,)),
     "utatemeguri": (
         "Utate Meguri Simplified Chinese", "UtateMeguriSimplifiedChinese-Regular",
         ("HG\uff7a\uff9e\uff7c\uff6f\uff78E", MS_GOTHIC),
+    ),
+    "sengokuex1": (
+        "Sengoku Koihime EX1 Simplified Chinese", "SengokuKoihimeEX1SimplifiedChinese-Regular",
+        (MEIRYO, MS_GOTHIC),
     ),
 }
 
@@ -44,7 +49,7 @@ def build_font(config, base, font_number, output, profile="hatsumira"):
         if missing:
             raise ValueError("base font lacks " + ", ".join(f"U+{char:04X}" for char in sorted(missing)))
 
-        if profile in ("hatsumira", "tunaban"):
+        if profile in ("hatsumira", "tunaban", "sengokuex1"):
             # Dialogue mixes UIF placeholders with ordinary CP932 characters.
             # Keep both on the same face, with UIF taking precedence on overlap.
             direct = {

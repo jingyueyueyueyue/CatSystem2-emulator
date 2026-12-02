@@ -1591,7 +1591,23 @@ impl Vm {
             0x25 => {
                 if a[0].flags.is_address() {
                     let address = self.raw(a[0])?;
-                    self.push_word(self.read_u32(address)?)?;
+                    match self.read_u32(address) {
+                        Ok(value) => self.push_word(value)?,
+                        Err(error @ ScriptError::MemoryOutOfBounds { .. }) => {
+                            match self.storage_location(address, 1) {
+                                Err(ScriptError::MemoryOutOfBounds { .. }) => {
+                                    // The original push handler advances SP without writing
+                                    // when address translation fails. An address popped from
+                                    // the stack therefore survives as the pushed word.
+                                    let end = self.sp.checked_add(4).ok_or(ScriptError::StackOverflow)?;
+                                    self.set_sp(end)?;
+                                }
+                                Ok(_) => return Err(error),
+                                Err(error) => return Err(error),
+                            }
+                        }
+                        Err(error) => return Err(error),
+                    }
                 } else if !a[0].flags.from_stack() {
                     self.push_word(a[0].payload)?;
                 }
@@ -2490,6 +2506,35 @@ mod tests {
         host.gate = false;
         assert_eq!(vm.run(&mut host, 1000).unwrap(), Step::Halted);
         assert_eq!(host.calls, 2);
+    }
+
+    #[test]
+    fn address_push_preserves_the_stack_slot_for_unmapped_addresses() {
+        let mut host = TestHost { result: NativeReturn::Continue, calls: Vec::new() };
+        for (address, expected) in [(4, 42), (0xb4972c, 0xb4972c)] {
+            let mut code = Vec::new();
+            instruction(&mut code, 0x25, &[immediate(address)]);
+            instruction(&mut code, 0x25, &[Operand::new(0x73, 0)]);
+            code.push(0x3b);
+            let mut vm = Vm::from_program(KcsProgram::from_code(&code, vec![0; 32], 16).unwrap()).unwrap();
+            vm.write(4, &42u32.to_le_bytes()).unwrap();
+            assert_eq!(vm.run(&mut host, 8).unwrap(), Step::Halted);
+            assert_eq!(vm.stack_bits().collect::<Vec<_>>(), vec![expected]);
+        }
+
+        let mut code = Vec::new();
+        instruction(&mut code, 0x25, &[Operand::new(0x13, 0xb4972c)]);
+        code.push(0x3b);
+        let mut vm = Vm::from_program(KcsProgram::from_code(&code, vec![0; 32], 16).unwrap()).unwrap();
+        vm.write(32, &91u32.to_le_bytes()).unwrap();
+        assert_eq!(vm.run(&mut host, 8).unwrap(), Step::Halted);
+        assert_eq!(vm.stack_bits().collect::<Vec<_>>(), vec![91]);
+
+        let mut code = Vec::new();
+        instruction(&mut code, 0x25, &[Operand::new(0x13, 47)]);
+        code.push(0x3b);
+        let mut vm = Vm::from_program(KcsProgram::from_code(&code, vec![0; 32], 16).unwrap()).unwrap();
+        assert!(matches!(vm.run(&mut host, 8), Err(ScriptError::MemoryOutOfBounds { address: 47, length: 4 })));
     }
 
     #[test]

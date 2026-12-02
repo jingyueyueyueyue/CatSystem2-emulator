@@ -1,4 +1,4 @@
-//! FES string tables expose numbered rows of tab-separated message bytes.
+//! FES string and tips tables expose numbered rows of message bytes.
 use std::borrow::Cow;
 
 use anyhow::{Context, Result};
@@ -16,12 +16,13 @@ pub(super) fn apply_effect(
 ) -> Result<bool> {
     let is_table = |name: &[u8]| {
         driver.adapter.object(name).is_some_and(|object| {
-            object.definition.kind == FesObjectKind::StringTable
+            matches!(object.definition.kind, FesObjectKind::StringTable | FesObjectKind::Tips)
         })
     };
     let command = match effect {
         FesDriverEffect::Initialize { event: FesEvent::CreateObject(definition), .. } => {
-            return Ok(definition.kind.eq_ignore_ascii_case(b"STRTABLE"));
+            return Ok(definition.kind.eq_ignore_ascii_case(b"STRTABLE")
+                || definition.kind.eq_ignore_ascii_case(b"TIPS"));
         }
         FesDriverEffect::Initialize { dispatch: FesDispatch::ObjectInitialized { name, .. }, .. } => {
             return Ok(is_table(name));
@@ -50,10 +51,11 @@ pub(super) fn apply_effect(
         driver.fallback_command(command, shared)?;
         return Ok(true);
     };
-    if definition.kind != FesObjectKind::StringTable {
+    let kind = definition.kind;
+    if !matches!(kind, FesObjectKind::StringTable | FesObjectKind::Tips) {
         return Ok(false);
     }
-    let bank = driver.adapter.object_bank(name, bank).context("FES STRTABLE bank is unavailable")?;
+    let bank = driver.adapter.object_bank(name, bank).context("FES text table bank is unavailable")?;
     // The adapter owns all applied initializers and restores them with the
     // driver checkpoint. Reading the FILE binding needs no separate state.
     let path = bank.initializers.iter().rev()
@@ -62,8 +64,8 @@ pub(super) fn apply_effect(
     let Some(path) = path.filter(|path| !path.is_empty()) else {
         return Ok(true);
     };
-    let [row, column, destination] = operands else {
-        anyhow::bail!("FES STRTABLE get expects a row, column and shared string destination");
+    let [row, second, third] = operands else {
+        anyhow::bail!("FES {:?} get expects three operands", kind);
     };
     // Resolve and read before evaluating the operands so a resource read
     // failure does not replay their expression side effects on retry.
@@ -72,18 +74,45 @@ pub(super) fn apply_effect(
         .transpose()?
         .unwrap_or_default();
     let row = driver.evaluate_parameter(row, current, shared)?;
-    let column = driver.evaluate_parameter(column, current, shared)?;
-    let destination = driver.evaluate_parameter(destination, current, shared)?;
+    let second = driver.evaluate_parameter(second, current, shared)?;
+    let third = driver.evaluate_parameter(third, current, shared)?;
+    let (data, encoding) = data.strip_prefix(b"\xef\xbb\xbf")
+        .map_or((data.as_slice(), ScriptTextEncoding::Cp932), |data| {
+            (data, ScriptTextEncoding::Utf8)
+        });
+    let data = trim_nul(data);
+    if kind == FesObjectKind::Tips {
+        let (title, description) = tips_row(data, row).unwrap_or_default();
+        write_string(host, shared, second, Cow::Borrowed(title), encoding);
+        write_string(host, shared, third, Cow::Borrowed(description), encoding);
+    } else {
+        let value = cell(data, row, second).unwrap_or_default();
+        write_string(host, shared, third, value, encoding);
+    }
+    Ok(true)
+}
+
+fn write_string(
+    host: &mut LoggingHost<'_>,
+    shared: &mut ExpressionState,
+    destination: i32,
+    value: Cow<'_, [u8]>,
+    encoding: ScriptTextEncoding,
+) {
     if let Ok(destination) = u32::try_from(destination) {
-        let (data, encoding) = data.strip_prefix(b"\xef\xbb\xbf")
-            .map_or((data.as_slice(), ScriptTextEncoding::Cp932), |data| {
-                (data, ScriptTextEncoding::Utf8)
-            });
-        let value = cell(trim_nul(data), row, column).unwrap_or_default();
         host.data_services.cst_text_origins.set_shared_encoding(destination, &value, encoding);
         shared.strings.insert(destination, value.into_owned());
     }
-    Ok(true)
+}
+
+fn tips_row(data: &[u8], id: i32) -> Option<(&[u8], &[u8])> {
+    data.split(|&byte| matches!(byte, b'\r' | b'\n')).find_map(|line| {
+        let mut fields = line.splitn(3, |&byte| byte == b',');
+        let key = std::str::from_utf8(fields.next()?.trim_ascii()).ok()?.parse::<i32>().ok()?;
+        let title = fields.next()?;
+        let description = fields.next()?;
+        (key == id).then_some((title, description))
+    })
 }
 
 fn cell(mut data: &[u8], row: i32, column: i32) -> Option<Cow<'_, [u8]>> {

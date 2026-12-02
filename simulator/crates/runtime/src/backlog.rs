@@ -8,6 +8,8 @@ use thiserror::Error;
 
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ITEMS: usize = 1_000_000;
+const LEGACY_SEGMENT_BYTES: usize = 28;
+const TIPS_SEGMENT_BYTES: usize = 32;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum BacklogError {
@@ -96,6 +98,7 @@ pub struct Segment {
     pub last_line: u32,
     pub name: u32,
     pub extra: u32,
+    pub tips: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,6 +124,7 @@ pub struct Backlog {
     names: Vec<Vec<u8>>,
     segment_start: u32,
     line_start: u32,
+    segment_bytes: usize,
     serialized_size: usize,
 }
 
@@ -160,7 +164,7 @@ impl Backlog {
         settings.validate()?;
         Ok(Self { settings, limit: 100, sources: Vec::new(), segments: VecDeque::new(), encodings: VecDeque::new(),
             lines: VecDeque::new(), names: Vec::new(), segment_start: 0, line_start: 0,
-            serialized_size: 40 })
+            segment_bytes: LEGACY_SEGMENT_BYTES, serialized_size: 40 })
     }
 
     pub fn settings(&self) -> &Settings { &self.settings }
@@ -202,7 +206,7 @@ impl Backlog {
             let name = intern(&mut next_names, &formatted)?;
             bindings[segment] = Some(name);
         }
-        let mut size = 40usize.checked_add(self.segments.len() * 28)
+        let mut size = 40usize.checked_add(self.segments.len() * self.segment_bytes)
             .ok_or(BacklogError::TooLarge)?;
         for name in self.sources.iter().chain(&next_names) {
             size = size.checked_add(name.len()).and_then(|n| n.checked_add(1))
@@ -237,6 +241,7 @@ impl Backlog {
     pub fn clear(&mut self) {
         self.sources.clear(); self.segments.clear(); self.lines.clear(); self.names.clear();
         self.encodings.clear();
+        self.segment_bytes = LEGACY_SEGMENT_BYTES;
         self.serialized_size = 40;
         // 0x68cb40 leaves both cumulative starts and the limit unchanged.
     }
@@ -297,7 +302,7 @@ impl Backlog {
         &mut self, source: &[u8], input: u32, name: &[u8], text: &[u8],
         mark: u32, space: u32, extra: u32,
     ) -> Result<bool> {
-        self.append_with_encoding(source, input, name, text, mark, space, extra, SegmentEncoding::default())
+        self.append_sourced(source, input, name, text, mark, space, extra, SegmentEncoding::default())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -305,7 +310,7 @@ impl Backlog {
         &mut self, source: &[u8], input: u32, name: &[u8], text: &[u8],
         mark: u32, space: u32, extra: u32, encodings: SegmentEncoding,
     ) -> Result<bool> {
-        self.append_with_encoding(source, input, name, text, mark, space, extra, encodings)
+        self.append_with_tips(source, input, name, text, mark, space, extra, u32::MAX, encodings)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -315,16 +320,16 @@ impl Backlog {
     ) -> Result<bool> {
         let name = String::from_utf8_lossy(nul(name));
         let text = String::from_utf8_lossy(nul(text));
-        self.append_with_encoding(
+        self.append_sourced(
             source, input, name.as_bytes(), text.as_bytes(), mark, space, extra,
             SegmentEncoding { name: Some(ScriptTextEncoding::Utf8), body: Some(ScriptTextEncoding::Utf8) },
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn append_with_encoding(
+    pub fn append_with_tips(
         &mut self, source: &[u8], input: u32, name: &[u8], text: &[u8],
-        mark: u32, space: u32, extra: u32, encodings: SegmentEncoding,
+        mark: u32, space: u32, extra: u32, tips: u32, encodings: SegmentEncoding,
     ) -> Result<bool> {
         let source = nul(source);
         if self.segments.back().is_some_and(|last| last.input == input
@@ -368,7 +373,8 @@ impl Backlog {
         }
         if let Some(index) = separate_name { first = index; }
         // A separate name without body leaves last at its native zero value.
-        let mut addition = 28usize;
+        let segment_bytes = if tips == u32::MAX { self.segment_bytes } else { TIPS_SEGMENT_BYTES };
+        let mut addition = segment_bytes + (segment_bytes - self.segment_bytes) * self.segments.len();
         for row in &rows { addition = addition.saturating_add(5).saturating_add(row.text.len()); }
         if !self.sources.iter().any(|value| value == source) {
             addition = addition.saturating_add(source.len()).saturating_add(1);
@@ -390,10 +396,11 @@ impl Backlog {
             | (u32::from(mark != 0) << 2);
         self.segments.push_back(Segment {
             flags, source: source_id, input, first_line: first, last_line: last,
-            name: name_id, extra,
+            name: name_id, extra, tips,
         });
         self.encodings.push_back(encodings);
         self.lines.extend(rows);
+        self.segment_bytes = segment_bytes;
         self.serialized_size += addition;
         self.trim();
         Ok(true)
@@ -404,7 +411,7 @@ impl Backlog {
         while self.segments.len() > self.limit as usize {
             let Some(segment) = self.segments.pop_front() else { break; };
             self.encodings.pop_front();
-            self.serialized_size -= 28;
+            self.serialized_size -= self.segment_bytes;
             // Empty segment endpoints remain zero. The PE still advances
             // line_start for each nonnegative absolute range, even if the
             // current deque contains no corresponding display line.
@@ -427,6 +434,7 @@ impl Backlog {
             }
             self.segment_start = self.segment_start.wrapping_add(1);
         }
+        if self.segments.is_empty() { self.segment_bytes = LEGACY_SEGMENT_BYTES; }
     }
 
     pub fn serialize(&self) -> Result<Vec<u8>> {
@@ -446,6 +454,7 @@ impl Backlog {
                 1 => for item in &self.segments {
                     for value in [item.flags, item.source, item.input, item.first_line,
                         item.last_line, item.name, item.extra] { put(&mut output, value)?; }
+                    if self.segment_bytes == TIPS_SEGMENT_BYTES { put(&mut output, item.tips)?; }
                 },
                 2 => for item in &self.lines {
                     put(&mut output, item.segment)?; put_string(&mut output, &item.text)?;
@@ -473,14 +482,27 @@ impl Backlog {
                     let text = string(data, &mut cursor)?.to_vec();
                     if table == 0 { restored.sources.push(text); } else { restored.names.push(text); }
                 },
-                1 => for _ in 0..count {
-                    let mut fields = [0; 7];
-                    for field in &mut fields { *field = word(data, cursor)?; cursor += 4; }
-                    restored.segments.push_back(Segment {
-                        flags: fields[0], source: fields[1], input: fields[2], first_line: fields[3],
-                        last_line: fields[4], name: fields[5], extra: fields[6],
-                    });
-                },
+                1 => {
+                    let end = word(data, 8)? as usize;
+                    if count != 0 && end.checked_sub(cursor) == Some(count * TIPS_SEGMENT_BYTES) {
+                        restored.segment_bytes = TIPS_SEGMENT_BYTES;
+                    }
+                    for _ in 0..count {
+                        let mut fields = [0; 7];
+                        for field in &mut fields { *field = word(data, cursor)?; cursor += 4; }
+                        let tips = if restored.segment_bytes == TIPS_SEGMENT_BYTES {
+                            let value = word(data, cursor)?;
+                            cursor += 4;
+                            value
+                        } else {
+                            u32::MAX
+                        };
+                        restored.segments.push_back(Segment {
+                            flags: fields[0], source: fields[1], input: fields[2], first_line: fields[3],
+                            last_line: fields[4], name: fields[5], extra: fields[6], tips,
+                        });
+                    }
+                }
                 2 => for _ in 0..count {
                     let segment = word(data, cursor)?; cursor += 4;
                     let text = string(data, &mut cursor)?.to_vec();
@@ -499,7 +521,8 @@ impl Backlog {
         for text in restored.sources.iter().chain(&restored.names) {
             restored.serialized_size = restored.serialized_size.saturating_add(text.len()).saturating_add(1);
         }
-        restored.serialized_size = restored.serialized_size.saturating_add(restored.segments.len() * 28);
+        restored.serialized_size = restored.serialized_size
+            .saturating_add(restored.segments.len() * restored.segment_bytes);
         for line in &restored.lines {
             restored.serialized_size = restored.serialized_size.saturating_add(5).saturating_add(line.text.len());
         }
@@ -704,6 +727,23 @@ fn preprocess(data: &[u8], escape: bool, encoding: TextEncoding) -> Result<Vec<u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tips_id_survives_history_round_trip() -> Result<()> {
+        let mut log = Backlog::new(Settings::default())?;
+        log.append(b"scene", 1, b"", b"first", 0, 0, 9)?;
+        let legacy = Backlog::from_snapshot(&log.snapshot()?)?;
+        assert_eq!(legacy.segments()[0].tips, u32::MAX);
+        log.append_with_tips(b"scene", 2, b"", b"second", 0, 0, 11, 7, SegmentEncoding::default())?;
+
+        let mut restored = Backlog::from_snapshot(&log.snapshot()?)?;
+        assert_eq!(restored, log);
+        let (segment, _) = restored.segment_for_row(1).unwrap();
+        assert_eq!((segment.extra, segment.tips), (11, 7));
+        restored.set_limit(1);
+        assert_eq!(restored.segment_for_row(0).unwrap().0.tips, 7);
+        Ok(())
+    }
 
     #[test]
     fn history_codec_survives_trim_and_graph_restore() -> Result<()> {

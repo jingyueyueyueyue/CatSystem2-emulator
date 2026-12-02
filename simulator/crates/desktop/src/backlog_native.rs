@@ -12,6 +12,9 @@ const MAX_ITEMS: usize = 1_000_000;
 
 impl LoggingHost<'_> {
     pub(super) fn backlog_native(&mut self, index: u32, args: &[u8], vm: &mut Vm) -> Result<NativeReturn> {
+        if matches!(index, 1081 | 1082) && args.len() != if index == 1081 { 8 } else { 36 } {
+            return Err(native_state_error("invalid TIPS backlog native argument size"));
+        }
         if index == 696 {
             // Its original wrapper does not read the argument block.
             let settings = match self.read_legacy_sound_xml("startup.xml")
@@ -76,7 +79,7 @@ impl LoggingHost<'_> {
             return Err(native_state_error("invalid/wrong-type backlog handle"));
         }
         match index {
-            698 | 977 => {
+            698 | 977 | 1082 => {
                 let source = formatted(vm, read_u32(args, 4)?, 64)?;
                 let input = read_u32(args, 8)?;
                 let (mut name, name_codec) = self.formatted_history_text(vm, read_u32(args, 12)?, 256)?;
@@ -84,13 +87,26 @@ impl LoggingHost<'_> {
                 let scene_codec = self.cst_contexts.values().find_map(|context|
                     context.story.scene_name().as_bytes().eq_ignore_ascii_case(&source).then_some(context.encoding));
                 body_codec = body_codec.or(scene_codec);
-                strip_name_prefix(&mut name, b"\xef\xbc\xa0");
-                self.backlogs.get_mut(&handle).unwrap().append_sourced(
+                let delimiter = if index == 1082 && name_codec.or(scene_codec).unwrap_or(self.text_encoding)
+                    != ScriptTextEncoding::Utf8 {
+                    b"\x81\x97".as_slice()
+                } else {
+                    b"\xef\xbc\xa0".as_slice()
+                };
+                strip_name_prefix(&mut name, delimiter);
+                self.backlogs.get_mut(&handle).unwrap().append_with_tips(
                     &source, input, &name, &text,
                     read_u32(args, 20)?, read_u32(args, 24)?,
-                    if index == 977 { read_u32(args, 28)? } else { u32::MAX },
+                    if index == 698 { u32::MAX } else { read_u32(args, 28)? },
+                    if index == 1082 { read_u32(args, 32)? } else { u32::MAX },
                     SegmentEncoding { name: name_codec, body: body_codec },
                 ).map_err(|_| native_state_error("backlog byte layout or storage is invalid"))?;
+            }
+            1081 => {
+                let row = read_u32(args, 4)?;
+                let tips = self.backlogs[&handle].segment_for_row(row)
+                    .map_or(u32::MAX, |(segment, _)| segment.tips);
+                return Ok(NativeReturn::Value(tips));
             }
             700 => {
                 let target = read_u32(args, 4)?;

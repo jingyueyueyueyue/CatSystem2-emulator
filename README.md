@@ -59,7 +59,9 @@
 | `scripts/build/` | Windows 与 Android 构建脚本 |
 | `scripts/convert/` | 游戏资源与汉化补丁转换脚本 |
 | `scripts/analysis/` | PC 自动化回放测试、Android 性能分析与静态检查脚本 |
+| `archive/` | 按日期归档的临时检查产物、字体来源与构建日志 |
 | `localization/sengokux/` | 《战国恋姬 X》的模拟器汉化封包和加载清单 |
+| `localization/sengokuex1/` | 《战国恋姬 EX 壹 ～奥州的独眼龙篇～》的模拟器汉化封包、加载清单和分享压缩包 |
 
 ## 测试过的游戏
 

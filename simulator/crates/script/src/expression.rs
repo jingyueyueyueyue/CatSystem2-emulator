@@ -159,8 +159,13 @@ pub fn eval_kcs_expression_parameter(source: &[u8], state: &mut ExpressionState)
         // Native 213 returns zero on a bracket mismatch, including fragments
         // such as `[2` and `3]` from an earlier comma-delimited split.
         Err(ScriptError::InvalidExpression { message, .. }) if message == UNMATCHED_BRACKET => Ok(0),
-        // Preserve zero for leading separators with no left operand, including
-        // a slash introducing an option or a fragment of consecutive commas.
+        // Native 213 returns zero for incomplete equality conditions in CST.
+        Err(ScriptError::InvalidExpression { offset, message })
+            if message == "expression operand is missing" && scalar[offset..].starts_with(b"==") =>
+        {
+            Ok(0)
+        }
+        // A leading slash or comma can be a standalone command parameter.
         Err(ScriptError::InvalidExpression { offset, message })
             if message == "expression operand is missing"
                 && matches!(scalar.get(offset), Some(b'/' | b','))
@@ -930,6 +935,16 @@ mod tests {
         }
         assert_eq!(state.shared[0], 0);
         assert_eq!(eval_kcs_expression_parameter(b"4/2", &mut state).unwrap(), 2);
+    }
+
+    #[test]
+    fn kcs_empty_equality_condition_is_false_for_both_rhs_values() {
+        let mut state = ExpressionState::new(1);
+        for parameter in [b"  == 1 ".as_slice(), b"  == 0 ", b"(  == 1 )", b"(  == 0 )", b"0 =="] {
+            assert!(matches!(eval_kcs_expression_parameter(parameter, &mut state), Ok(0)), "{parameter:?}");
+            assert!(eval_expression_parameter(parameter, &mut state).is_err());
+        }
+        assert_eq!(eval_kcs_expression_parameter(b"0 == 0", &mut state).unwrap(), 1);
     }
 
     #[test]

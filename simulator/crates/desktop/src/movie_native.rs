@@ -1,5 +1,5 @@
 //! Ordinary movie natives, independently implemented from docs/movie.md ABI.
-//! 267 is stop; the portable host's pause API remains separate.
+//! The EX movie controls add pause, resume, and playback rate to the original ABI.
 use crate::{LoggingHost, expand_kcs_format, native_state_error, read_u32};
 use cs2_runtime::{MovieHost, MovieLoadResult, MovieRequest};
 use cs2_script::{NativeReturn, Vm};
@@ -200,12 +200,13 @@ impl LoggingHost<'_> {
         arguments: &[u8],
     ) -> cs2_script::Result<NativeReturn> {
         let implicit = arguments.is_empty() && (266..=270).contains(&index);
-        let expected = if index == 266 { 8 } else { 4 };
+        let expected = if matches!(index, 266 | 1085) { 8 } else { 4 };
         if !implicit && arguments.len() != expected {
-            return Err(native_state_error(if index == 266 {
-                "native 266 requires 0 or 8 argument bytes"
-            } else {
-                "native movie control requires 0 or 4 argument bytes"
+            return Err(native_state_error(match index {
+                266 => "native 266 requires 0 or 8 argument bytes",
+                1083 | 1084 => "native movie pause/resume requires one handle",
+                1085 => "native movie rate requires a handle and percentage",
+                _ => "native movie control requires 0 or 4 argument bytes",
             }));
         }
         let handle = if implicit {
@@ -233,6 +234,25 @@ impl LoggingHost<'_> {
             } else {
                 NativeReturn::Value(u32::from(index == 268))
             });
+        }
+        if matches!(index, 1083 | 1084) {
+            let Some(playback) = self.movie_playbacks.get(&handle).copied() else {
+                return Ok(NativeReturn::Value(0));
+            };
+            let host = self.movie_host.as_deref_mut()
+                .ok_or_else(|| native_state_error("movie pause/resume has no real movie host"))?
+                .movie_player_mut(handle);
+            let changed = host.pause_active_playback(playback, index == 1083)
+                .map_err(|cause| record_host_error(self.events, cause))?;
+            return Ok(NativeReturn::Value(u32::from(changed)));
+        }
+        if index == 1085 {
+            let rate = read_u32(arguments, 4)?;
+            let host = self.movie_host.as_deref_mut()
+                .ok_or_else(|| native_state_error("movie rate has no real movie host"))?
+                .movie_player_mut(handle);
+            host.set_playback_rate(rate);
+            return Ok(NativeReturn::Value(1));
         }
         let trace_daydream_end1 = self.data_services.story_trace
             && self.css_task_sha() == Some("1f3288d5fd5408bee4d395faab708aca78c9eeaa6c172dc06dcce09c844ba9d5")

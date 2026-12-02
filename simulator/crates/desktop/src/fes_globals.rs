@@ -66,6 +66,7 @@ pub(super) fn apply_effect(
             | b"sysvoiceex"
             | b"getsndconfex"
             | b"setsndconfex"
+            | b"setsndconfexnonotify"
             | b"rand"
             | b"bitcount"
             | b"fileexist"
@@ -122,7 +123,7 @@ pub(super) fn apply_effect(
     if verb == b"getsndconfex" {
         if let Some(query) = query {
             if !matches!(query, b"volume_id" | b"sysplay_id" | b"play_id"
-                | b"volume" | b"voicebgm" | b"volume_type" | b"play_type")
+                | b"volume" | b"voicebgm" | b"mute" | b"voicemute" | b"volume_type" | b"play_type")
             { bail!("getsndconfex query {:?} has no documented host contract", String::from_utf8_lossy(query)); }
         }
     }
@@ -155,7 +156,7 @@ pub(super) fn apply_effect(
         let output = match progress.output {
             Some(output) => output,
             None => {
-                let current = if matches!(verb, b"sysvoice" | b"sysvoiceex" | b"getsndconfex" | b"setsndconfex") {
+                let current = if matches!(verb, b"sysvoice" | b"sysvoiceex" | b"getsndconfex" | b"setsndconfex" | b"setsndconfexnonotify") {
                     0
                 } else {
                     command.context.current
@@ -169,7 +170,8 @@ pub(super) fn apply_effect(
             write(shared, output, 0);
             return Ok(());
         }
-        if verb == b"setsndconfex" {
+        if matches!(verb, b"setsndconfex" | b"setsndconfexnonotify") {
+            let notify = verb == b"setsndconfex";
             let Some((setting, selector)) = query.and_then(SoundSetting::parse) else { return Ok(()); };
             if selector == SoundSelector::Id {
                 for source in args.iter().skip(2 + progress.values.len()) {
@@ -183,7 +185,7 @@ pub(super) fn apply_effect(
                 let name = normalize_sound_name(raw_name);
                 if selector == SoundSelector::Name {
                     if raw_name == b"master" && setting.apply_master(host.sound_config, output) {
-                        host.data_services.language.system_settings_dirty = 1;
+                        if notify { host.data_services.language.system_settings_dirty = 1; }
                         return Ok(());
                     }
                     if let Some(part) = sound_part_by_name(&mut host.sound_config.parts, &name) {
@@ -194,7 +196,7 @@ pub(super) fn apply_effect(
                                 SoundSetting::VoiceBgm => overrides.voice_volume = None,
                                 SoundSetting::Mute => overrides.mute = None,
                                 SoundSetting::Reset => *overrides = Default::default(),
-                                SoundSetting::Play | SoundSetting::SystemPlay => {}
+                                SoundSetting::Play | SoundSetting::SystemPlay | SoundSetting::VoiceMute => {}
                             }
                         }
                     }
@@ -202,7 +204,7 @@ pub(super) fn apply_effect(
                     setting.apply_type(&mut host.sound_config.parts, &name, output);
                 }
             }
-            host.data_services.language.system_settings_dirty = 1;
+            if notify { host.data_services.language.system_settings_dirty = 1; }
             return Ok(());
         }
         if matches!(verb, b"rand" | b"bitcount") {
@@ -296,6 +298,11 @@ pub(super) fn apply_effect(
                     .unwrap_or_else(|| host.sound_config.group_volume(name)),
                 b"voicebgm" => host.sound_config.override_value(name, 1)
                     .unwrap_or_else(|| host.sound_config.group_voice_volume(name)),
+                b"mute" if name == b"master" => sound_mute_value(host.sound_config.master_mute),
+                b"voicemute" if name == b"master" => sound_mute_value(host.sound_config.master_voice_mute),
+                b"mute" => sound_mute_value(host.sound_config.override_value(name, 2)
+                    .unwrap_or_else(|| host.sound_config.group_part(name).map_or(0, |part| part.mute))),
+                b"voicemute" => sound_mute_value(host.sound_config.group_part(name).map_or(0, |part| part.voice_mute)),
                 b"volume_type" => host.sound_config.type_part(name).map_or(100, |part| part.volume),
                 b"play_type" => host.sound_config.type_part(name).map_or(0, |part| part.play_enabled),
                 _ => unreachable!(),
@@ -308,8 +315,12 @@ pub(super) fn apply_effect(
     result.map(|_| Some(true))
 }
 
+fn sound_mute_value(value: i32) -> i32 {
+    if value == -1 { 0 } else { value }
+}
+
 #[derive(Clone, Copy)]
-enum SoundSetting { Volume, Play, SystemPlay, Mute, VoiceBgm, Reset }
+enum SoundSetting { Volume, Play, SystemPlay, Mute, VoiceBgm, VoiceMute, Reset }
 
 #[derive(PartialEq, Eq)]
 enum SoundSelector { Name, Type, Id }
@@ -329,6 +340,7 @@ impl SoundSetting {
             b"sysplay" => Self::SystemPlay,
             b"mute" => Self::Mute,
             b"voicebgm" => Self::VoiceBgm,
+            b"voicemute" => Self::VoiceMute,
             b"reset" => Self::Reset,
             _ => return None,
         };
@@ -341,13 +353,15 @@ impl SoundSetting {
             Self::Volume => config.master_volume = Some(value),
             Self::Play if defaults.play.is_some_and(|play| play != -1) => config.master_play_enabled = Some(value),
             Self::Mute if defaults.mute.is_some_and(|mute| mute != -1) => config.master_mute = value,
-            Self::Play | Self::Mute => {}
+            Self::VoiceMute if defaults.voice_mute.is_some_and(|mute| mute != -1) => config.master_voice_mute = value,
+            Self::Play | Self::Mute | Self::VoiceMute => {}
             Self::Reset => {
                 config.master_volume = defaults.volume;
                 config.master_play_enabled = defaults.play;
                 config.master_system_voice = defaults.system_voice;
                 config.master_voice_volume = defaults.voice_volume;
                 config.master_mute = defaults.mute.unwrap_or(0);
+                config.master_voice_mute = defaults.voice_mute.unwrap_or(0);
             }
             Self::SystemPlay | Self::VoiceBgm => return false,
         }
@@ -361,6 +375,7 @@ impl SoundSetting {
             Self::Play if defaults.play != Some(-1) => (&mut part.play_enabled, defaults.play),
             Self::SystemPlay if defaults.system_voice != Some(-1) => (&mut part.system_voice, defaults.system_voice),
             Self::Mute if defaults.mute != Some(-1) => (&mut part.mute, defaults.mute),
+            Self::VoiceMute if defaults.voice_mute != Some(-1) => (&mut part.voice_mute, defaults.voice_mute),
             Self::VoiceBgm => (&mut part.voice_volume, defaults.voice_volume),
             Self::Reset => {
                 part.volume = defaults.volume.unwrap_or(part.volume);
@@ -368,9 +383,10 @@ impl SoundSetting {
                 part.system_voice = defaults.system_voice.unwrap_or(part.system_voice);
                 part.voice_volume = defaults.voice_volume.unwrap_or(part.voice_volume);
                 part.mute = defaults.mute.unwrap_or(part.mute);
+                part.voice_mute = defaults.voice_mute.unwrap_or(part.voice_mute);
                 return;
             }
-            Self::Play | Self::SystemPlay | Self::Mute => return,
+            Self::Play | Self::SystemPlay | Self::Mute | Self::VoiceMute => return,
         };
         *destination = if reset_minus_one && value == -1 { default.unwrap_or(*destination) } else { value };
     }

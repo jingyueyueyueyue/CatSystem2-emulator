@@ -8,7 +8,7 @@ use cs2_runtime::{
     MovieHost, MovieLoadResult, MovieRequest, PlaybackState, ResourceIndex, RuntimeError,
     RuntimeResult,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 const START_TIMEOUT: Duration = Duration::from_secs(20);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
+const MOVIE_PCM_FRAMES: usize = 480;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MovieFormat {
@@ -297,6 +298,7 @@ where
 #[derive(Clone)]
 struct LoadedMovie {
     resource: String,
+    rate_percent: Arc<AtomicU32>,
     #[cfg(not(target_os = "android"))]
     input: Arc<MediaInput>,
     #[cfg(target_os = "android")]
@@ -792,6 +794,39 @@ impl MpegMovieHost {
                     .and_then(|completion| completion.last_time)
             }))
     }
+
+    pub(super) fn pause_active_playback(&mut self, handle: u64, paused: bool) -> RuntimeResult<bool> {
+        if self.finished(handle)? {
+            return Ok(false);
+        }
+        match self.send_pause(handle, paused) {
+            Ok(()) => Ok(true),
+            Err(_) if self.finished(handle)? => Ok(false),
+            Err(cause) => Err(cause),
+        }
+    }
+
+    pub(super) fn set_playback_rate(&mut self, rate_percent: u32) {
+        // A rejected zero rate leaves the DirectShow graph's rate unchanged.
+        if let Some(movie) = self.loaded.as_ref().filter(|_| rate_percent != 0) {
+            movie.rate_percent.store(rate_percent, Ordering::Release);
+        }
+    }
+
+    fn send_pause(&self, handle: u64, paused: bool) -> RuntimeResult<()> {
+        let playback = self
+            .active
+            .get(&handle)
+            .ok_or_else(|| error(format!("movie handle {handle} is not active")))?;
+        let (acknowledge, response) = mpsc::sync_channel(1);
+        playback
+            .commands
+            .send(MovieCommand::Pause(paused, acknowledge))
+            .map_err(|_| error("movie worker stopped before pause"))?;
+        response
+            .recv_timeout(CONTROL_TIMEOUT)
+            .map_err(|cause| error(format!("movie pause was not acknowledged: {cause}")))?
+    }
 }
 
 impl MpegMovieHost {
@@ -1022,6 +1057,7 @@ impl MovieHost for MpegMovieHost {
         }
         self.loaded = Some(LoadedMovie {
             resource: request.resource,
+            rate_percent: Arc::new(AtomicU32::new(100)),
             #[cfg(not(target_os = "android"))]
             input,
             #[cfg(target_os = "android")]
@@ -1048,18 +1084,7 @@ impl MovieHost for MpegMovieHost {
 
     fn pause(&mut self, handle: u64, paused: bool) -> RuntimeResult<()> {
         self.poll()?;
-        let playback = self
-            .active
-            .get(&handle)
-            .ok_or_else(|| error(format!("movie handle {handle} is not active")))?;
-        let (acknowledge, response) = mpsc::sync_channel(1);
-        playback
-            .commands
-            .send(MovieCommand::Pause(paused, acknowledge))
-            .map_err(|_| error("movie worker stopped before pause"))?;
-        response
-            .recv_timeout(CONTROL_TIMEOUT)
-            .map_err(|cause| error(format!("movie pause was not acknowledged: {cause}")))?
+        self.send_pause(handle, paused)
     }
 
     fn finished(&mut self, handle: u64) -> RuntimeResult<bool> {
@@ -1762,31 +1787,210 @@ fn read_packet(reader: &mut impl Read, packet: &mut [u8]) -> RuntimeResult<bool>
 
 struct WallClock {
     origin: Instant,
-    paused_at: Option<Instant>,
+    media_origin: f64,
+    rate_percent: u32,
+    paused: bool,
 }
 
 impl WallClock {
-    fn new() -> Self {
+    fn new(media_origin: f64, rate_percent: u32) -> Self {
         Self {
             origin: Instant::now(),
-            paused_at: None,
+            media_origin,
+            rate_percent,
+            paused: false,
         }
     }
+
     fn seconds(&self) -> f64 {
-        self.paused_at
-            .unwrap_or_else(Instant::now)
-            .duration_since(self.origin)
-            .as_secs_f64()
-    }
-    fn pause(&mut self, value: bool) {
-        match (value, self.paused_at) {
-            (true, None) => self.paused_at = Some(Instant::now()),
-            (false, Some(start)) => {
-                self.origin += start.elapsed();
-                self.paused_at = None;
-            }
-            _ => {}
+        if self.paused {
+            self.media_origin
+        } else {
+            self.media_origin
+                + self.origin.elapsed().as_secs_f64() * f64::from(self.rate_percent) / 100.
         }
+    }
+
+    fn pause(&mut self, paused: bool) {
+        self.configure(paused, self.rate_percent);
+    }
+
+    fn configure(&mut self, paused: bool, rate_percent: u32) {
+        if self.paused != paused || self.rate_percent != rate_percent {
+            self.media_origin = self.seconds();
+            self.origin = Instant::now();
+            self.paused = paused;
+            self.rate_percent = rate_percent;
+        }
+    }
+}
+
+struct AudioRateSection {
+    output_frame: u64,
+    source_phase: u64,
+    rate_percent: u32,
+}
+
+#[derive(Default)]
+struct MoviePcm {
+    // Position of the next output sample, in hundredths of an input frame.
+    // A negative phase interpolates between the previous packet and this one.
+    phase: i64,
+    previous: [i16; 2],
+    pending: Vec<i16>,
+    pending_rate: u32,
+    adjusted: Vec<i16>,
+    output_frames: u64,
+    source_phase: u64,
+    rate_sections: VecDeque<AudioRateSection>,
+}
+
+impl MoviePcm {
+    fn submit(
+        &mut self,
+        samples: &[i16],
+        rate_percent: u32,
+        gain: i32,
+        mut accept: impl FnMut(&[i16]) -> RuntimeResult<bool>,
+    ) -> RuntimeResult<bool> {
+        if self.pending_rate != rate_percent && !self.flush(gain, &mut accept)? {
+            return Ok(false);
+        }
+        self.pending_rate = rate_percent;
+        let packet_end = (samples.len() / 2) as i64 * 100;
+        // An empty packet marks EOF. Repeat the last pair for any remaining
+        // fractional source positions before the end of the audio track.
+        let last_phase = if samples.is_empty() { -1 } else { packet_end - 100 };
+        while self.phase <= last_phase && self.pending.len() < MOVIE_PCM_FRAMES * 2 {
+            let frame = self.phase.div_euclid(100);
+            let fraction = self.phase.rem_euclid(100) as i32;
+            for channel in 0..2 {
+                let left = if frame < 0 {
+                    self.previous[channel]
+                } else {
+                    samples[frame as usize * 2 + channel]
+                };
+                let right = if fraction == 0 || samples.is_empty() {
+                    left
+                } else {
+                    samples[(frame + 1) as usize * 2 + channel]
+                };
+                let interpolated = i32::from(left) * (100 - fraction) + i32::from(right) * fraction;
+                self.pending.push((interpolated / 100) as i16);
+            }
+            self.phase += i64::from(rate_percent);
+        }
+        let packet_consumed = self.phase > last_phase;
+        if packet_consumed && !samples.is_empty() {
+            self.phase -= packet_end;
+            self.previous.copy_from_slice(&samples[samples.len() - 2..]);
+        }
+        if self.pending.len() == MOVIE_PCM_FRAMES * 2 || samples.is_empty() {
+            let flushed = self.flush(gain, &mut accept)?;
+            return Ok(packet_consumed && (flushed || !samples.is_empty()));
+        }
+        Ok(packet_consumed)
+    }
+
+    fn flush(
+        &mut self,
+        gain: i32,
+        accept: impl FnOnce(&[i16]) -> RuntimeResult<bool>,
+    ) -> RuntimeResult<bool> {
+        if self.pending.is_empty() {
+            return Ok(true);
+        }
+        self.adjusted.clear();
+        self.adjusted.extend(
+            self.pending.iter().map(|sample| (i32::from(*sample) * gain / 100) as i16),
+        );
+        if !accept(&self.adjusted)? {
+            return Ok(false);
+        }
+        self.record_output((self.pending.len() / 2) as u64, self.pending_rate);
+        self.pending.clear();
+        Ok(true)
+    }
+
+    fn record_output(&mut self, frames: u64, rate_percent: u32) {
+        if self
+            .rate_sections
+            .back()
+            .is_none_or(|last| last.rate_percent != rate_percent)
+        {
+            self.rate_sections.push_back(AudioRateSection {
+                output_frame: self.output_frames,
+                source_phase: self.source_phase,
+                rate_percent,
+            });
+        }
+        self.output_frames += frames;
+        self.source_phase += frames * u64::from(rate_percent);
+    }
+
+    fn position_seconds(&mut self, device_seconds: f64) -> f64 {
+        let consumed = (device_seconds * 48_000.).min(self.output_frames as f64);
+        // A rate change applies to new output. Keep previous sections until
+        // the device has consumed their samples, even if playback is paused.
+        while self
+            .rate_sections
+            .get(1)
+            .is_some_and(|next| next.output_frame as f64 <= consumed)
+        {
+            self.rate_sections.pop_front();
+        }
+        self.rate_sections.front().map_or(0., |section| {
+            let source_phase = section.source_phase as f64
+                + (consumed - section.output_frame as f64) * f64::from(section.rate_percent);
+            source_phase / 4_800_000.
+        })
+    }
+}
+
+#[cfg(test)]
+mod movie_rate_tests {
+    use super::*;
+
+    #[test]
+    fn queued_pcm_keeps_its_rate_across_backpressure_and_speed_changes() {
+        let mut pcm = MoviePcm::default();
+        let constant = vec![200; MOVIE_PCM_FRAMES * 2];
+        assert!(pcm.submit(&constant, 100, 100, |_| Ok(false)).unwrap());
+        assert_eq!(pcm.output_frames, 0);
+        assert!(!pcm.submit(&constant, 200, 100, |_| Ok(false)).unwrap());
+
+        let mut output = Vec::new();
+        let mut accept = |samples: &[i16]| {
+            output.push(samples.len() / 2);
+            assert!(samples.iter().all(|sample| *sample == 100));
+            Ok(true)
+        };
+        assert!(pcm.submit(&constant, 200, 50, &mut accept).unwrap());
+        assert!(pcm.submit(&constant, 200, 50, &mut accept).unwrap());
+        assert_eq!(output, [MOVIE_PCM_FRAMES, MOVIE_PCM_FRAMES]);
+        assert!((pcm.position_seconds(0.005) - 0.005).abs() < 1e-9);
+        assert!((pcm.position_seconds(0.010) - 0.010).abs() < 1e-9);
+        assert!((pcm.position_seconds(0.015) - 0.020).abs() < 1e-9);
+        assert!((pcm.position_seconds(0.020) - 0.030).abs() < 1e-9);
+    }
+
+    #[test]
+    fn half_speed_interpolates_between_packets_and_finishes_at_the_source_duration() {
+        let mut pcm = MoviePcm::default();
+        let mut output = Vec::<i16>::new();
+        let mut accept = |samples: &[i16]| {
+            output.extend_from_slice(samples);
+            Ok(true)
+        };
+        for packet in [[0, 40, 100, 140], [200, 240, 300, 340]] {
+            assert!(pcm.submit(&packet, 50, 100, &mut accept).unwrap());
+        }
+        assert!(pcm.submit(&[], 50, 100, &mut accept).unwrap());
+        assert_eq!(
+            output,
+            [0, 40, 50, 90, 100, 140, 150, 190, 200, 240, 250, 290, 300, 340, 300, 340],
+        );
+        assert!((pcm.position_seconds(8. / 48_000.) - 4. / 48_000.).abs() < 1e-9);
     }
 }
 
@@ -1820,16 +2024,17 @@ fn run_iteration(
     if let Some(output) = audio.as_mut() {
         output.pause(true)?;
     }
-    let mut clock = WallClock::new();
+    let mut rate_percent = movie.rate_percent.load(Ordering::Acquire);
+    let mut clock = WallClock::new(0., rate_percent);
     clock.pause(true);
     let mut running = false;
     let mut paused = false;
     let mut next_video = None;
     let mut pending_pcm = None;
+    let mut pcm = MoviePcm::default();
     let mut video_eof = false;
     let mut audio_eof = audio.is_none();
-    let mut submitted_audio = false;
-    let mut audio_tail = None;
+    let mut audio_tail: Option<WallClock> = None;
     let mut last_video_time = None;
     let nominal_frame = movie
         .metadata
@@ -1861,6 +2066,9 @@ fn run_iteration(
                 }
                 MovieCommand::Pause(value, acknowledge) => {
                     let suspended = host_paused.load(Ordering::Acquire);
+                    if let Some(tail) = audio_tail.as_mut() {
+                        tail.pause(value || suspended);
+                    }
                     let result = if let Some(output) = audio.as_mut() {
                         output.pause(value || suspended || !running)
                     } else {
@@ -1873,6 +2081,9 @@ fn run_iteration(
                 }
                 MovieCommand::HostPause(acknowledge) => {
                     let suspended = host_paused.load(Ordering::Acquire);
+                    if let Some(tail) = audio_tail.as_mut() {
+                        tail.pause(paused || suspended);
+                    }
                     let result = if let Some(output) = audio.as_mut() {
                         output.pause(paused || suspended || !running)
                     } else {
@@ -1903,7 +2114,10 @@ fn run_iteration(
             match stream.packets.try_recv() {
                 Ok(samples) => match samples? {
                     Some(samples) => pending_pcm = Some(samples),
-                    None => audio_eof = true,
+                    None => {
+                        audio_eof = true;
+                        pending_pcm = Some(Vec::new());
+                    }
                 },
                 Err(mpsc::TryRecvError::Disconnected) => {
                     return Err(error("audio reader exited without a validated EOF"));
@@ -1912,6 +2126,8 @@ fn run_iteration(
             }
         }
         let suspended = host_paused.load(Ordering::Acquire);
+        rate_percent = movie.rate_percent.load(Ordering::Acquire);
+        clock.configure(paused || suspended || !running, rate_percent);
         if !running
             && suspended
             && let Some(frame) = next_video.as_ref()
@@ -1921,30 +2137,35 @@ fn run_iteration(
                 let _ = started.send(Ok(()));
             }
         }
-        if !paused
+        let submitted_before = pcm.output_frames;
+        let consumed_packet = if !paused
             && !suspended
             && let (Some(output), Some(samples)) = (audio.as_mut(), pending_pcm.as_ref())
         {
-            let gain = volume.load(Ordering::Acquire).min(100) as i32;
-            let adjusted = samples
-                .iter()
-                .map(|sample| (i32::from(*sample) * gain / 100) as i16)
-                .collect::<Vec<_>>();
-            if output.submit(&adjusted)? {
-                submitted_audio = true;
-                pending_pcm = None;
-            }
+            pcm.submit(
+                samples,
+                rate_percent,
+                volume.load(Ordering::Acquire).min(100) as i32,
+                |samples| output.submit(samples),
+            )?
+        } else {
+            false
+        };
+        if consumed_packet {
+            pending_pcm = None;
         }
-        if !running && next_video.is_some() && (audio.is_none() || submitted_audio) {
+        let audio_primed = pcm.output_frames >= MOVIE_PCM_FRAMES as u64
+            || audio_eof && pending_pcm.is_none();
+        if !running && next_video.is_some() && (audio.is_none() || audio_primed) {
             running = true;
-            clock = WallClock::new();
+            clock = WallClock::new(0., rate_percent);
             clock.pause(paused || suspended);
             if let Some(output) = audio.as_mut() {
                 output.pause(paused || suspended)?;
             }
         }
         let mut now = if let Some(output) = audio.as_mut() {
-            output.position_seconds()?
+            pcm.position_seconds(output.position_seconds()?)
         } else {
             clock.seconds()
         };
@@ -1956,9 +2177,9 @@ fn run_iteration(
             && let Some(output) = audio.as_mut()
             && output.drained()?
         {
-            let tail = audio_tail.get_or_insert_with(|| (now, WallClock::new()));
-            tail.1.pause(paused || suspended);
-            now = tail.0 + tail.1.seconds();
+            let tail = audio_tail.get_or_insert_with(|| WallClock::new(now, rate_percent));
+            tail.configure(paused || suspended, rate_percent);
+            now = tail.seconds();
         }
         if running
             && !paused
@@ -2005,6 +2226,8 @@ fn run_iteration(
                 return Ok(true);
             }
         }
-        thread::sleep(Duration::from_millis(2));
+        if !consumed_packet && pcm.output_frames == submitted_before {
+            thread::sleep(Duration::from_millis(2));
+        }
     }
 }

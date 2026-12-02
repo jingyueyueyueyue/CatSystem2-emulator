@@ -93,14 +93,14 @@ fn command_base(host: &LoggingHost<'_>) -> Result<u32> {
         .ok_or_else(|| native_state_error("particle message numbering requires an identified PE profile"))
 }
 
-fn camera_commands(host: &LoggingHost<'_>) -> bool {
+fn camera_set_message(host: &LoggingHost<'_>) -> Option<u32> {
     if let Some(messages) = registered_messages(host) {
-        return messages.camera;
+        return messages.camera_set;
     }
     let digest = host.data_services.particle_message_pe_sha256
         .or_else(|| host.data_services.native_profile.map(|profile| profile.pe_sha256));
     PROFILES.iter().any(|profile| profile.2
-        && digest == Some(profile.0))
+        && digest == Some(profile.0)).then_some(591)
 }
 
 fn registered_messages(host: &LoggingHost<'_>) -> Option<ParticleMessages> {
@@ -439,10 +439,10 @@ impl LoggingHost<'_> {
         let Some((16, deletion, _)) = self.data_services.tasks.message_task_state(target) else {
             return Ok(None);
         };
-        if camera_commands(self) && matches!(command.code, 591 | 592) {
+        if let Some(set) = camera_set_message(self).filter(|&set| (set..=set + 1).contains(&command.code)) {
             if deletion == 0 {
                 let group = command.data[1];
-                let valid = command.code == 591 && self.scene_nodes.get(&group)
+                let valid = command.code == set && self.scene_nodes.get(&group)
                     .is_some_and(|node| node.kind == 65)
                     && !self.data_services.tasks.message_task_state(group)
                         .is_some_and(|(_, deleted, _)| deleted != 0);
@@ -452,7 +452,9 @@ impl LoggingHost<'_> {
                         .planes.cameras.entry(group).or_default();
                 }
                 self.retain_particle_controls(target);
-                self.apply_particle_command(target, command.code, Some(if valid { group } else { 0 }))?;
+                if let Some(particle) = self.particles.get_mut(&target) {
+                    particle.coordinate_group = if valid { group } else { 0 };
+                }
             }
             return Ok(Some(TaskCommandOutcome { done: true, propagate: false }));
         }
@@ -623,7 +625,7 @@ impl LoggingHost<'_> {
         &mut self, target: u32, packet: [u32; 4], queued: bool, output: &mut u32,
         vm: Option<&mut Vm>,
     ) -> Result<Option<TaskCommandOutcome>> {
-        let camera = camera_commands(self) && matches!(packet[1], 591 | 592);
+        let camera = camera_set_message(self).is_some_and(|set| (set..=set + 1).contains(&packet[1]));
         if !(271..=327).contains(&packet[1]) && !camera { return Ok(None); }
         let base = command_base(self)?;
         let Some(offset) = packet[1].checked_sub(base).filter(|offset| *offset < 8)
@@ -659,13 +661,12 @@ impl LoggingHost<'_> {
         if !matches!(index, 1068 | 1069) { return Ok(None); }
         let target = read_u32(args, 0)?;
         if !self.scene_nodes.get(&target).is_some_and(|node| node.kind == 16) { return Ok(None); }
-        if !camera_commands(self) {
-            return Err(native_state_error("particle coordinate native is not identified for this PE"));
-        }
+        let set = camera_set_message(self)
+            .ok_or_else(|| native_state_error("particle coordinate native is not identified for this PE"))?;
         if args.len() != if index == 1068 { 8 } else { 4 } {
             return Err(native_state_error("particle coordinate native argument count is invalid"));
         }
-        let code = if index == 1068 { 591 } else { 592 };
+        let code = if index == 1068 { set } else { set + 1 };
         let value = if index == 1068 { read_u32(args, 4)? } else { 0 };
         let mut buffers = super::native_tasks::OwnedTaskBuffers::default();
         let result = self.route_task_command_buffers(TaskCommand {

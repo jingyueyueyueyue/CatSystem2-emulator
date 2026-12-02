@@ -40,6 +40,7 @@ pub enum FesObjectKind {
     Scroll,
     CharacterTable2,
     StringTable,
+    Tips,
 }
 
 impl FesObjectKind {
@@ -86,6 +87,8 @@ impl FesObjectKind {
             Some(Self::SoundTable)
         } else if name.eq_ignore_ascii_case(b"STRTABLE") {
             Some(Self::StringTable)
+        } else if name.eq_ignore_ascii_case(b"TIPS") {
+            Some(Self::Tips)
         } else if name.eq_ignore_ascii_case(b"SAVEPANEL") {
             Some(Self::SavePanel)
         } else if name.eq_ignore_ascii_case(b"BGTABLE2") {

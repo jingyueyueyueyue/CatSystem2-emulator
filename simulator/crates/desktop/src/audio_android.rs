@@ -3,6 +3,7 @@
 //! FFI declarations follow the installed Android NDK28.2 public AAudio.h.
 use std::collections::VecDeque;
 use std::ffi::{CStr, c_char, c_void};
+use std::ops::Range;
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
@@ -125,6 +126,8 @@ pub(crate) struct Output {
     accepted_frames: u64,
     last_consumed: u64,
     frame_origin: u64,
+    consumed_padding: u64,
+    startup_padding: VecDeque<Range<u64>>,
     // The first positive program-frame counter may arrive after PLAY's ack.
     first_consumption: Option<(crate::perf_detail::audio::Shared, u64, &'static str)>,
     staged_device: Option<StagedDevice>,
@@ -190,6 +193,8 @@ impl Output {
             accepted_frames: 0,
             last_consumed: 0,
             frame_origin: 0,
+            consumed_padding: 0,
+            startup_padding: VecDeque::new(),
             first_consumption: None,
             staged_device: None,
             paused: true,
@@ -305,14 +310,21 @@ impl Output {
                 "AAudio returned invalid or regressing device frame counters",
             ));
         }
-        let program_read = (read as u64).saturating_sub(self.frame_origin);
-        let program_written = (written as u64).saturating_sub(self.frame_origin);
+        let device_read = (read as u64).min(written as u64);
+        while self.startup_padding.front().is_some_and(|range| range.end <= device_read) {
+            let range = self.startup_padding.pop_front().unwrap();
+            self.consumed_padding += range.end - range.start;
+        }
+        let partial_padding = self.startup_padding.front()
+            .map_or(0, |range| device_read.saturating_sub(range.start));
+        let program_read = device_read.saturating_sub(self.frame_origin)
+            .saturating_sub(self.consumed_padding + partial_padding);
         if program_read < self.last_consumed {
             return Err(error("AAudio returned invalid or regressing device frame counters"));
         }
         // Endpoint counters are the actual audio consumer, not the game frame
         // clock. Clamp underrun silence to samples the app submitted.
-        let consumed = program_read.min(program_written).min(self.accepted_frames);
+        let consumed = program_read.min(self.accepted_frames);
         self.last_consumed = self.last_consumed.max(consumed);
         if self.first_consumption.as_ref().is_some_and(|(_, position, _)| consumed > *position)
             && let Some((command, position, route)) = self.first_consumption.take()
@@ -326,7 +338,26 @@ impl Output {
                 self.accepted_frames, self.pending_frames, self.frame_origin,
             ));
         }
-        Ok((self.last_consumed, program_written))
+        Ok((self.last_consumed, (written as u64).saturating_sub(self.frame_origin)))
+    }
+
+    fn pad_start_buffer(&mut self, stream: NonNull<AAudioStream>) -> RuntimeResult<Option<u64>> {
+        if !self.pending.is_empty() { return Ok(None); }
+        let (read, written) = unsafe {
+            (AAudioStream_getFramesRead(stream.as_ptr()), AAudioStream_getFramesWritten(stream.as_ptr()))
+        };
+        if read < 0 || written < 0 { return Ok(None); }
+        let queued = written.saturating_sub(read).max(0);
+        let frames = (i64::from(self.device_buffer_size) - queued).max(0) as i32;
+        if frames == 0 { return Ok(None); }
+        let silence = vec![0_i16; frames as usize * usize::from(self.channels)];
+        let result = unsafe { AAudioStream_write(stream.as_ptr(), silence.as_ptr().cast(), frames, 0) };
+        if result == WOULD_BLOCK || result == 0 { return Ok(None); }
+        if result < 0 { return Err(self.device_error("write startup padding", result)); }
+        if result > frames { return Err(self.device_error("write startup padding exceeded frame count", -896)); }
+        self.startup_padding.push_back(written as u64..written as u64 + result as u64);
+        report_audio(&format!("AAudio startup padded {result} frames after {queued} queued frames"));
+        Ok(Some(read as u64))
     }
 
     fn observe_start(&mut self, position: u64, route: &'static str) {
@@ -400,6 +431,7 @@ impl Output {
         let deadline = start + CONTROL_TIMEOUT;
         let mut can_expand_start_buffer = expected == STARTED
             && self.device_buffer_size < self.device_buffer_capacity;
+        let mut padding_start = None;
         loop {
             let state = unsafe { AAudioStream_getState(stream.as_ptr()) };
             if state == expected {
@@ -418,7 +450,7 @@ impl Output {
             if expected == STARTED {
                 // A shared AudioTrack may still be waiting for enough PCM to
                 // start. Feed the queued tail while its request is in flight.
-                if can_expand_start_buffer && !self.pending.is_empty()
+                if state == STARTING && can_expand_start_buffer
                     && start.elapsed() >= START_BUFFER_RETRY_DELAY
                 {
                     can_expand_start_buffer = false;
@@ -434,6 +466,17 @@ impl Output {
                 }
                 let _timing = Stage::ConfirmPump.begin();
                 self.pump()?;
+                if state == STARTING && start.elapsed() >= START_BUFFER_RETRY_DELAY {
+                    // A paused AudioTrack can retain less PCM than the device
+                    // requires to restart. Supply silence after the queued PCM
+                    // and exclude those frames from playback and save cursors.
+                    if let Some(position) = padding_start {
+                        let read = unsafe { AAudioStream_getFramesRead(stream.as_ptr()) };
+                        if read >= 0 && read as u64 > position { return Ok(()); }
+                    } else {
+                        padding_start = self.pad_start_buffer(stream)?;
+                    }
+                }
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {

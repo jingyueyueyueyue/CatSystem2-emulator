@@ -204,17 +204,35 @@ fn legacy_pool_effect(pe: &ParticlePluginPe<'_>, factory: &[u8]) -> Option<PathE
     }
     if matches_at(factory, 0x21, b"\x68????\xe8????\x83\xc4\x04\x89\x44\x24\x04\xc7\x44\x24\x10\0\0\0\0\x85\xc0\x74\x1b\x8b\x4c\x24\x18\x51\x50\xe8") {
         let constructor = pe.constructor_call(0x44)?;
-        if !matches_at(constructor, 0x46, b"\x6a\x14\x6a\x20\x8d\x7e?\x89\x5c\x24\x28\x57\xc7\x06") {
+        let object_size = word(factory, 0x22)?;
+        let table_offset = if object_size == 0x328
+            && matches_at(constructor, 0x46, b"\x6a\x14\x6a\x20\x8d\xbe\x88\0\0\0\x89\x5c\x24\x28\x57\xc7\x06")
+            && matches_at(constructor, 0x68, b"\xc7\x87\x88\x02\0\0\x14\0\0\0\x89\x9f\x8c\x02\0\0")
+        {
+            0x57
+        } else if matches_at(constructor, 0x46, b"\x6a\x14\x6a\x20\x8d\x7e?\x89\x5c\x24\x28\x57\xc7\x06") {
+            0x54
+        } else {
             return None;
-        }
-        let table = word(constructor, 0x54)?;
+        };
+        let table = word(constructor, table_offset)?;
         let [destroy, start, update, finish] = pe.callbacks(table)?;
         if !matches_at(destroy, 0, b"\x56\x8b\xf1\x56\xe8????\xf6\x44\x24\x08\x01")
             || !finish.starts_with(b"\xc2\x04\0")
         {
             return None;
         }
-        return match word(factory, 0x22)? {
+        return match object_size {
+            // The x87 Steam callbacks use the same two-point baseline, particle
+            // stride and preseed controls as the frame-pointer build.
+            0x328 if table_offset == 0x57
+                && matches_at(start, 0x13, b"\x39\x9e\x84\0\0\0\x75\x2a\x8b\x07\x69\xc0\xbc\x02\0\0\x50\xe8????\x89\x86\x84\0\0\0\x8b\x0f\x69\xc9\xbc\x02\0\0")
+                && matches_at(start, 0x234, b"\xe8????\xd9\x47\x48\x83\xec\x0c")
+                && matches_at(start, 0x270, b"\xe8????\xd9\xe8\x83\xec\x08")
+                && std::ptr::eq(pe.start_call(table, 0x234)?, pe.start_call(table, 0x270)?)
+                && matches_at(start, 0x41f, b"\x83\x7f\x34\0\x89\x87\x80\0\0\0\x0f\x84????\x85\xc0\x74\x7f\x8b\x47\x38\xd1\xe8\x89\x87\x24\x03\0\0")
+                && matches_at(update, 0x3d, b"\xff\xd0\x33\xd2\xf7\x76\x78\x85\xd2\x75\x09\x8b\x4e\x7c\x01\x8e\x24\x03\0\0\x8b\x46\x38\x39\x86\x24\x03\0\0")
+                => Some(PathEffect::Steam),
             0x308 if constructor[0x4c] == 0x48
                 && matches_at(start, 0x11, b"\x39\x5e\x3c\x75\x27\x8b\x07\x69\xc0\xbc\x02\0\0\x50\xe8????\x89\x46\x3c\x8b\x0f\x69\xc9\xbc\x02\0\0")
                 && matches_at(update, 0x40, b"\x8b\x43\x38\x3b\xc8\x7e\x03\x89\x43\x40\x39\x73\x40") => Some(PathEffect::Splash),

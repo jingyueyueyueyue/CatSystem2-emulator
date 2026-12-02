@@ -357,6 +357,7 @@ struct DesktopSoundDefaults {
     system_voice: Option<i32>,
     voice_volume: Option<i32>,
     mute: Option<i32>,
+    voice_mute: Option<i32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -4415,14 +4416,16 @@ impl LoggingHost<'_> {
             451 | 645 | 646 | 649 | 650 | 882 | 883 => self.fes_data_native(index, arguments, vm),
             1045 | 1046 => utf8_text_native(index, arguments, vm),
             1051 => self.cst_speaker_search_native(arguments, vm),
-            696..=700 | 785 | 850 | 851 | 876 | 977 | 1034 => {
+            696..=700 | 785 | 850 | 851 | 876 | 977 | 1034 | 1081 | 1082 => {
                 self.backlog_native(index, arguments, vm)
             }
+            // The EX-era movie query is registered as a constant-zero callback.
+            1080 if arguments.len() == 8 => Ok(NativeReturn::Value(0)),
             1063 => cp932_utf8_native(vm, arguments),
             265 => self.load_movie_native(arguments, vm),
             201 | 214 | 215 | 903..=905 => self.media_family_native(index, arguments, vm),
             674 => self.resource_category_native674(arguments, vm),
-            266..=270 => self.control_movie_native(index, arguments),
+            266..=270 | 1083..=1085 => self.control_movie_native(index, arguments),
             417 | 788 | 997 | 998 => self.movie_options_native(index, arguments),
             271 | 669 | 693 => self.load_particle_native(index, arguments, vm),
             272 | 273 | 274 | 275 | 426 | 427 => self.control_particle_native(index, arguments, vm),
@@ -11030,6 +11033,7 @@ fn parse_desktop_sound_config(bytes: &[u8]) -> Result<DesktopSoundConfig> {
         system_voice: config.master_system_voice,
         voice_volume: config.master_voice_volume,
         mute: Some(config.master_mute),
+        voice_mute: Some(config.master_voice_mute),
     };
     Ok(config)
 }
@@ -11092,6 +11096,7 @@ fn parse_desktop_sound_part(
         system_voice: Some(part.system_voice),
         voice_volume: Some(part.voice_volume),
         mute: Some(part.mute),
+        voice_mute: Some(part.voice_mute),
     };
     if let Some(children) = sound_child(node, b"part") {
         part.children = children
@@ -12930,8 +12935,6 @@ impl LoggingHost<'_> {
                 let value = value.unwrap_or_default();
                 particle.transform_source = if value == 0 { u32::MAX } else { value };
             }
-            591 => particle.coordinate_group = value.unwrap_or_default(),
-            592 => particle.coordinate_group = 0,
             _ => {}
         }
         Ok(None)
@@ -14504,9 +14507,13 @@ mod tests {
             host.call(427, &source, &mut vm)?;
             assert_eq!(host.particles[&target].transform_source, 99);
 
-            host.apply_particle_command(target, 591, Some(4))?;
-            assert_eq!(host.particles[&target].coordinate_group, 4);
-            host.apply_particle_command(target, 592, None)?;
+            host.data_services.particle_message_pe_sha256 =
+                Some("1f3288d5fd5408bee4d395faab708aca78c9eeaa6c172dc06dcce09c844ba9d5");
+            let camera = host.create_task_object(65, 0, b"camera", b"")?;
+            let coordinates = [target, camera].map(u32::to_le_bytes).concat();
+            assert_eq!(host.call(1068, &coordinates, &mut vm)?, NativeReturn::Continue);
+            assert_eq!(host.particles[&target].coordinate_group, camera);
+            assert_eq!(host.call(1069, &receiver, &mut vm)?, NativeReturn::Continue);
             assert_eq!(host.particles[&target].coordinate_group, 0);
             host.apply_particle_command(target, 323, None)?;
             let released = &host.particles[&target];
