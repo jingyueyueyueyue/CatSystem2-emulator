@@ -1,10 +1,56 @@
 use crate::{Result, ScriptError};
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Arc;
 
 const MAX_EXPRESSION_BYTES: usize = 64 * 1024;
 const MAX_EXPRESSION_NODES: usize = 512;
 const MAX_EXPRESSION_DEPTH: usize = 128;
 const UNMATCHED_BRACKET: &str = "unmatched expression bracket";
+const EXPRESSION_CACHE_ENTRIES: usize = 256;
+const EXPRESSION_CACHE_BYTES: usize = 512 * 1024;
+
+/// Cache syntax only. Variable reads, assignments and named values still run
+/// against the current state on every evaluation. Parser modes have separate
+/// keys because their compatibility/error rules deliberately differ.
+#[derive(Default)]
+struct ExpressionCache {
+    modes: [HashMap<Vec<u8>, Arc<Node>>; 4],
+    insertion_order: VecDeque<(usize, Vec<u8>, usize)>,
+    bytes: usize,
+}
+
+impl ExpressionCache {
+    fn insert(&mut self, mode: usize, source: &[u8], node: Arc<Node>) {
+        let bytes = node.storage_bytes() + 2 * size_of::<usize>() + source.len() * 2
+            + size_of::<(Vec<u8>, Arc<Node>)>() + size_of::<(usize, Vec<u8>, usize)>();
+        if bytes > EXPRESSION_CACHE_BYTES { return; }
+        while self.insertion_order.len() >= EXPRESSION_CACHE_ENTRIES
+            || self.bytes + bytes > EXPRESSION_CACHE_BYTES
+        {
+            let Some((old_mode, old_source, old_bytes)) = self.insertion_order.pop_front() else { break; };
+            self.modes[old_mode].remove(old_source.as_slice());
+            self.bytes -= old_bytes;
+        }
+        self.modes[mode].insert(source.to_vec(), node);
+        self.insertion_order.push_back((mode, source.to_vec(), bytes));
+        self.bytes += bytes;
+    }
+}
+
+thread_local! {
+    static EXPRESSION_CACHE: RefCell<ExpressionCache> = RefCell::default();
+}
+
+fn cached_expression(source: &[u8], mode: usize, parse: impl FnOnce() -> Result<Node>) -> Result<Arc<Node>> {
+    if let Some(node) = EXPRESSION_CACHE.with(|cache| cache.borrow().modes[mode].get(source).cloned()) {
+        return Ok(node);
+    }
+    // Parse errors are not retained, preserving precise caller error context.
+    let node = Arc::new(parse()?);
+    EXPRESSION_CACHE.with(|cache| cache.borrow_mut().insert(mode, source, Arc::clone(&node)));
+    Ok(node)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(crate = "serde")]
@@ -83,6 +129,19 @@ enum Node {
     NoWrite(Box<Node>, Option<Box<Node>>),
 }
 
+impl Node {
+    fn storage_bytes(&self) -> usize {
+        let children = match self {
+            Self::Variable(_, node, _) | Self::Unary(_, node, _) | Self::Postfix(_, node, _) => node.storage_bytes(),
+            Self::Named(name, node) => name.capacity() + node.as_ref().map_or(0, |node| node.storage_bytes()),
+            Self::Binary(_, left, right, _) => left.storage_bytes() + right.storage_bytes(),
+            Self::NoWrite(left, right) => left.storage_bytes() + right.as_ref().map_or(0, |node| node.storage_bytes()),
+            Self::Number(_) | Self::Current => 0,
+        };
+        size_of::<Self>() + children
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Expression(Node);
 
@@ -114,7 +173,7 @@ impl Expression {
 }
 
 pub fn eval_expression(source: &[u8], state: &mut ExpressionState) -> Result<i32> {
-    Expression::parse(source)?.evaluate(state)
+    evaluate_root(cached_expression(source, 0, || Expression::parse(source).map(|expression| expression.0))?.as_ref(), state)
 }
 
 pub fn eval_expression_parameter(source: &[u8], state: &mut ExpressionState) -> Result<i32> {
@@ -136,7 +195,8 @@ fn eval_parameter(
         return Ok(0);
     }
     let scalar = source.strip_suffix(b"%").unwrap_or(source);
-    evaluate_root(&parse_fallback_with_text(scalar, allow_incomplete_comma)?, state)
+    let mode = if allow_incomplete_comma { 2 } else { 1 };
+    evaluate_root(cached_expression(scalar, mode, || parse_fallback_with_text(scalar, allow_incomplete_comma))?.as_ref(), state)
 }
 
 pub fn eval_kcs_expression_parameter(source: &[u8], state: &mut ExpressionState) -> Result<i32> {
@@ -181,7 +241,7 @@ pub(crate) fn eval_expression_fallback_with_text(
     source: &[u8],
     state: &mut ExpressionState,
 ) -> Result<i32> {
-    evaluate_root(&parse_fallback_with_text(source, false)?, state)
+    evaluate_root(cached_expression(source, 1, || parse_fallback_with_text(source, false))?.as_ref(), state)
 }
 
 fn parse_fallback_with_text(source: &[u8], allow_incomplete_comma: bool) -> Result<Node> {
@@ -209,7 +269,7 @@ pub fn eval_expression_fallback(source: &[u8], state: &mut ExpressionState) -> R
     if source.len() > MAX_EXPRESSION_BYTES {
         return Err(expression_error(0, "expression is too long"));
     }
-    let node = FallbackParser::parse(source, false)?;
+    let node = cached_expression(source, 3, || FallbackParser::parse(source, false))?;
     evaluate_root(&node, state)
 }
 
@@ -844,6 +904,38 @@ impl FallbackParser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_syntax_repeats_side_effects_and_keeps_parser_modes_separate() {
+        let mut state = ExpressionState::new(4);
+        for expected in 1..=8 {
+            assert_eq!(eval_expression(b"++#0", &mut state).unwrap(), expected);
+        }
+        let mut reference = state.clone();
+        for _ in 0..8 {
+            let expected = evaluate_root(&parse_fallback_with_text(b"#1=#1+3", false).unwrap(), &mut reference).unwrap();
+            assert_eq!(eval_expression_parameter(b"#1=#1+3", &mut state).unwrap(), expected);
+        }
+        assert_eq!(state, reference);
+        assert_eq!(eval_kcs_expression_parameter(b"7+($0=6, )*2", &mut state).unwrap(), 7);
+        assert!(eval_expression_parameter(b"7+($0=6, )*2", &mut state).is_err());
+        assert_eq!(eval_kcs_expression_parameter(b"7+($0=6, )*2", &mut state).unwrap(), 7);
+    }
+
+    #[test]
+    fn expression_syntax_cache_has_bounded_entries_and_storage() {
+        let mut cache = ExpressionCache::default();
+        for value in 0..EXPRESSION_CACHE_ENTRIES * 4 {
+            cache.insert(0, value.to_string().as_bytes(), Arc::new(Node::Number(value as i32)));
+            assert!(cache.insertion_order.len() <= EXPRESSION_CACHE_ENTRIES);
+            assert!(cache.bytes <= EXPRESSION_CACHE_BYTES);
+        }
+        assert!(!cache.modes[0].contains_key(b"0".as_slice()));
+        assert_eq!(cache.modes.iter().map(HashMap::len).sum::<usize>(), EXPRESSION_CACHE_ENTRIES);
+        let before = cache.insertion_order.len();
+        cache.insert(1, &vec![b'1'; EXPRESSION_CACHE_BYTES], Arc::new(Node::Number(1)));
+        assert_eq!(cache.insertion_order.len(), before);
+    }
 
     #[test]
     fn expression_preserves_assignment_target_and_precedence() {

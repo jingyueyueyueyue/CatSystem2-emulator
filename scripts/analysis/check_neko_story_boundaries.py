@@ -6,6 +6,7 @@ import json
 import math
 from pathlib import Path
 import re
+from player_source_paths import player_source_dir
 
 
 STORY = re.compile(r"story frame=(\d+) state=(\w+) scene=([-\w]+) group=(-?\d+) record=(-?\d+)")
@@ -18,7 +19,7 @@ BRANCH_PATHS = {
     True: ("01_01end_1.cst", "h01.cst"),
     False: ("01_01end_2.cst", "01_01_2.cst", "01_02.cst"),
 }
-RESOURCE_PATH = Path(__file__).resolve().parents[2] / "simulator/crates/desktop/src/neko_chapter_resources.txt"
+RESOURCE_PATH = player_source_dir(Path(__file__).resolve().parents[2]) / "neko_chapter_resources.txt"
 RESOURCES = {}
 for line in RESOURCE_PATH.read_text(encoding="ascii").splitlines():
     if line and not line.startswith("#"):

@@ -26,12 +26,15 @@ from functools import lru_cache
 from pathlib import Path
 
 
+from player_source_paths import native_dispatch_source, player_source_dir, player_source_prefix
+
 ROOT = Path(__file__).resolve().parents[2]
-DESKTOP = "simulator/crates/desktop/src/lib.rs"
-DATA_SERVICES = "simulator/crates/desktop/src/data_services.rs"
-ORDINARY_SERVICES = "simulator/crates/desktop/src/ordinary_native.rs"
-LANGUAGE_SERVICES = "simulator/crates/desktop/src/language_native.rs"
-MESSAGE_SERVICES = "simulator/crates/desktop/src/message_native.rs"
+PLAYER = player_source_prefix(ROOT)
+DESKTOP = native_dispatch_source(ROOT).relative_to(ROOT).as_posix()
+DATA_SERVICES = f"{PLAYER}/data_services.rs"
+ORDINARY_SERVICES = f"{PLAYER}/ordinary_native.rs"
+LANGUAGE_SERVICES = f"{PLAYER}/language_native.rs"
+MESSAGE_SERVICES = f"{PLAYER}/message_native.rs"
 AUDIT = "reports/all_sample_content_audit.json"
 LEDGER = "reports/runtime_function_ledger_all.json"
 REF = "resources/reference/KatzeSystem2/docs/"
@@ -114,6 +117,15 @@ def rust_mask(text: str) -> str:
     return "".join(result)
 
 
+def service_marker_mask(text: str) -> str:
+    """Normalize explicit borrow prefixes only for marker membership checks.
+
+    Offset/line parsing always uses the untouched source and rust_mask. This
+    accepts the same operation before and after the service-borrow split.
+    """
+    return re.sub(r"\bself\.(?:observation|execution|storage|scene|media)\.", "self.", rust_mask(text))
+
+
 def matching(mask: str, start: int) -> int:
     pairs = {"(": ")", "[": "]", "{": "}"}
     stack = [pairs[mask[start]]]
@@ -176,6 +188,7 @@ class RustSource:
         self.path = path
         self.mask = rust_mask(text)
         self.functions: dict[str, tuple[int, int]] = {}
+        self.helper_sources: dict[str, RustSource] = {}
         self.batch_contracts: dict[int, dict] = {}
         self.call_function = call_function
         for found in re.finditer(r"\bfn\s+([a-zA-Z_]\w*)\s*\(", self.mask):
@@ -331,7 +344,7 @@ class RustSource:
                 opening = outer_start + step.end() - 1
                 closing = matching(self.mask, opening)
                 body = self.text[opening:closing + 1]
-                if not all(token in rust_mask(body) for token in (
+                if not all(token in service_marker_mask(body) for token in (
                     "ordinary_native_table.as_ref()", "table.task_clock_supports_single_step()",
                     "self.current_task_id",
                     "self.ensure_task_record", "record.clock.single_step = 1",
@@ -352,7 +365,7 @@ class RustSource:
             )
             if early:
                 body, line = self.function("shared_numeric_backup_native")
-                if not all(token in rust_mask(body) for token in (
+                if not all(token in service_marker_mask(body) for token in (
                     "shared_area", ".backups.get_mut", "if index == 609",
                     "self.shared_values", "to_le_bytes", "from_le_bytes",
                 )):
@@ -366,8 +379,14 @@ class RustSource:
 
     @lru_cache(maxsize=None)
     def function(self, name: str) -> tuple[str, int]:
+        owner = self.function_source(name)
+        if owner is not self:
+            return owner.function(name)
         start, end = self.functions[name]
         return self.text[start:end + 1], self.line(start)
+
+    def function_source(self, name: str) -> RustSource:
+        return self if name in self.functions else self.helper_sources[name]
 
     def match_arms(self, brace: int) -> list[Arm]:
         end = matching(self.mask, brace)
@@ -423,14 +442,14 @@ def external_dispatches(root: Path, source: RustSource, blobs: dict[str, bytes])
     support_pattern = r"(?:super::)?(\w+)::(\w+)::supports\s*\(\s*index\s*\)"
 
     def load_module(module_name: str, owner: str) -> RustSource:
-        module_path = f"simulator/crates/desktop/src/{module_name}.rs"
+        module_path = f"{PLAYER}/{module_name}.rs"
         if module_path not in blobs:
             raise ValueError(f"uninspected external native module: {module_path}")
         key = (module_name, owner)
         if key not in modules:
             text = blobs[module_path].decode("utf-8-sig")
             if module_name == "native_tasks" and owner == "NativeTaskStore":
-                child = "simulator/crates/desktop/src/task_commands.rs"
+                child = f"{PLAYER}/task_commands.rs"
                 if child not in blobs or not re.search(
                     r'#\s*\[\s*path\s*=\s*"task_commands\.rs"\s*\]\s*mod\s+task_commands\s*;', text
                 ):
@@ -512,7 +531,7 @@ def external_dispatches(root: Path, source: RustSource, blobs: dict[str, bytes])
                 # game creates/installs it, and it deliberately rejects the
                 # original opaque state-tree format. Keep its evidence without
                 # counting688/689 as implemented original runtime routes.
-                path = "simulator/crates/desktop/src/object_graph.rs"
+                path = f"{PLAYER}/object_graph.rs"
                 module = RustSource(blobs[path].decode("utf-8-sig"), path, require_dispatch=False)
                 support, support_line = module.function("supports")
                 native, native_line = module.function("portable_object_graph_native")
@@ -537,10 +556,10 @@ def external_dispatches(root: Path, source: RustSource, blobs: dict[str, bytes])
                 })
                 continue
             if module_name == "native_tasks" and owner == "HgWindowNative":
-                path = "simulator/crates/desktop/src/hg_window_native.rs"
+                path = f"{PLAYER}/hg_window_native.rs"
                 if path not in blobs or not re.search(
                     r'#\s*\[\s*path\s*=\s*"hg_window_native\.rs"\s*\]\s*mod\s+hg_window_native\s*;',
-                    blobs["simulator/crates/desktop/src/native_tasks.rs"].decode("utf-8-sig"),
+                    blobs[f"{PLAYER}/native_tasks.rs"].decode("utf-8-sig"),
                 ):
                     raise ValueError("HG-window native guard lacks its declared child source")
                 module = RustSource(blobs[path].decode("utf-8-sig"), path, require_dispatch=False)
@@ -592,7 +611,7 @@ def external_dispatches(root: Path, source: RustSource, blobs: dict[str, bytes])
                     r"return\s+self\.(call_message_native)\s*\(\s*index\s*,",
                     caller.mask[brace:end],
                 )
-                helper_source = "simulator/crates/desktop/src/message_platform.rs"
+                helper_source = f"{PLAYER}/message_platform.rs"
                 if helper and helper_source in blobs and re.search(
                     r"\bdata\s*\.\s*messages\s*\.\s*call\s*\(\s*index\s*,",
                     rust_mask(blobs[helper_source].decode("utf-8-sig")),
@@ -669,7 +688,7 @@ def external_dispatches(root: Path, source: RustSource, blobs: dict[str, bytes])
         if not re.search(r"return\s+self\." + re.escape(function) + r"\s*\(\s*index\s*,",
                          source.mask[opening:closing]):
             raise ValueError(f"{owner}: conditional guard lacks its concrete forwarding")
-        path = f"simulator/crates/desktop/src/{filename}.rs"
+        path = f"{PLAYER}/{filename}.rs"
         module = RustSource(blobs[path].decode("utf-8-sig"), path, require_dispatch=False)
         support_start, support_stop = module.functions["supports"]
         supported = set()
@@ -728,7 +747,7 @@ def external_dispatches(root: Path, source: RustSource, blobs: dict[str, bytes])
     # actual forwarding, command consumer and composition path; the parent's
     # direct matches! predicate covers only the older 520..532 family.
     render_parent = next((item for item in result
-                          if item["module"].path == "simulator/crates/desktop/src/render_tasks.rs"), None)
+                          if item["module"].path == f"{PLAYER}/render_tasks.rs"), None)
     if render_parent:
         parent = render_parent["module"]
         support, _ = parent.function("supports")
@@ -744,7 +763,7 @@ def external_dispatches(root: Path, source: RustSource, blobs: dict[str, bytes])
                 r'#\[path\s*=\s*"frame_effects\.rs"\]\s*mod\s+frame_effects\s*;', parent.text
             ):
                 raise ValueError("frame effect supports lost its declared child/actual forwarding")
-            path = "simulator/crates/desktop/src/frame_effects.rs"
+            path = f"{PLAYER}/frame_effects.rs"
             module = RustSource(blobs[path].decode("utf-8-sig"), path, require_dispatch=False)
             predicate, _ = module.function("supports")
             native, native_line = module.function("frame_effect_native")
@@ -825,7 +844,7 @@ def external_dispatches(root: Path, source: RustSource, blobs: dict[str, bytes])
         function = guard[2]
         found_module = None
         for path, raw in blobs.items():
-            if not path.startswith("simulator/crates/desktop/src/") or path == DESKTOP:
+            if not path.startswith(f"{PLAYER}/") or path == DESKTOP:
                 continue
             text = raw.decode("utf-8-sig")
             if re.search(r"\bfn\s+" + re.escape(function) + r"\s*\(", rust_mask(text)):
@@ -854,7 +873,7 @@ def external_dispatches(root: Path, source: RustSource, blobs: dict[str, bytes])
     # or an absent implementation in the forwarded module.
     message_parent = next((item for item in result if item["module"].path == MESSAGE_SERVICES), None)
     if message_parent and message_parent["evidence"]["forwarding"].startswith("self.call_message_native"):
-        path = "simulator/crates/desktop/src/message_platform.rs"
+        path = f"{PLAYER}/message_platform.rs"
         module = RustSource(blobs[path].decode("utf-8-sig"), path,
                             call_function="call_message_native")
         start, stop = module.functions["call_message_native"]
@@ -1019,7 +1038,7 @@ def external_dispatches(root: Path, source: RustSource, blobs: dict[str, bytes])
         )
         if not forwarding:
             continue
-        path = f"simulator/crates/desktop/src/{filename}.rs"
+        path = f"{PLAYER}/{filename}.rs"
         module = RustSource(blobs[path].decode("utf-8-sig"), path, require_dispatch=False)
         start, stop = module.functions[function]
         function_mask = module.mask[start:stop + 1]
@@ -1145,14 +1164,21 @@ def concrete_service_dispatches(source: RustSource, blobs: dict[str, bytes]) -> 
     def load(path: str) -> RustSource:
         return RustSource(blobs[path].decode("utf-8-sig"), path, require_dispatch=False)
 
+    host_modules = [source]
+    for filename in ("lib.rs", "player_core.rs", "player_session.rs", "player_scene.rs"):
+        path = f"{PLAYER}/{filename}"
+        if path in blobs and path != source.path:
+            host_modules.append(load(path))
+    host_mask = "\n".join(module.mask for module in host_modules)
+
     def require(module: RustSource, function: str, tokens: tuple[str, ...]) -> tuple[str, int]:
         body, line = module.function(function)
-        if not all(token in rust_mask(body) for token in tokens):
+        if not all(token in service_marker_mask(body) for token in tokens):
             raise ValueError(f"{module.path}::{function}: concrete service chain changed; review before counting")
         return body, line
 
-    tasks = load("simulator/crates/desktop/src/native_tasks.rs")
-    commands = load("simulator/crates/desktop/src/task_commands.rs")
+    tasks = load(f"{PLAYER}/native_tasks.rs")
+    commands = load(f"{PLAYER}/task_commands.rs")
     for filename, function, guard_pattern in [
         ("effekseer_native", "effekseer_native",
          r"\bif\s+effekseer_native::supports\s*\(\s*index\s*\)\s*&&\s*"
@@ -1168,8 +1194,8 @@ def concrete_service_dispatches(source: RustSource, blobs: dict[str, bytes]) -> 
         forwarding = source.mask[opening:closing]
         if not re.search(r"return\s+self\." + function + r"\s*\(\s*index\s*,\s*arguments\s*,\s*vm\s*\)", forwarding):
             raise ValueError(f"{function}: service guard lost its actual forwarding")
-        module = load(f"simulator/crates/desktop/src/{filename}.rs")
-        inspected = [module.path, tasks.path, commands.path, source.path]
+        module = load(f"{PLAYER}/{filename}.rs")
+        inspected = [module.path, tasks.path, commands.path, *(item.path for item in host_modules)]
         descriptors = {}
         if filename == "effekseer_native":
             runtime = load("simulator/crates/runtime/src/effekseer.rs")
@@ -1190,7 +1216,18 @@ def concrete_service_dispatches(source: RustSource, blobs: dict[str, bytes]) -> 
             resource, _ = require(module, "read_resource", ("read_category", "Effect::parse", "ImageReader::new", "image.decode", "Texture::new", "Resource::new"))
             if 'b"efk"' not in resource or 'b"efktex"' not in resource:
                 raise ValueError("Effekseer lost its effect/texture resource categories")
-            require(module, "draw_scene_task", ("self.sync", ".draw_task", "raster", "submitted_pixels"))
+            if "capture_scene_task" in module.functions:
+                require(module, "draw_scene_task", ("self.capture_scene_task", "draw.draw(canvas)", "self.acknowledge_pixels"))
+                require(module, "capture_scene_task", ("self.sync", ".draw_task", "EffekseerDraw"))
+                if "settle_pixels" in module.functions:
+                    require(module, "acknowledge_pixels", ("self.pending_pixels.append(count)", "self.settle_pixels()"))
+                    require(module, "settle_pixels", ("submitted_pixels.saturating_add", "self.pending_pixels.take_ready()"))
+                    require(module, "take_ready", ("receipt.ready()", "std::mem::take(&mut self.ready)"))
+                else:
+                    require(module, "acknowledge_pixels", ("submitted_pixels.saturating_add",))
+                require(module, "draw", ("raster(canvas, &self.quads)",))
+            else:
+                require(module, "draw_scene_task", ("self.sync", ".draw_task", "raster", "submitted_pixels"))
             require(module, "raster", ("q.resource", ".textures", "sample(texture", "canvas.pixels_mut", "blend(dest", "q.zwrite", "depth[pixel]"))
             require(runtime, "draw_task", ("self.advance_frame", "self.plays.values", "project", "quads.push"))
             parse_body, _ = require(format_source, "parse", ("r.paths", "textures"))
@@ -1201,7 +1238,7 @@ def concrete_service_dispatches(source: RustSource, blobs: dict[str, bytes]) -> 
             for token in ("self.effekseer_register_task_hook(id)", "self.effekseer_update_task_hook(id)", "self.data_services.effekseer.manager.release(id)"):
                 if token not in tasks.mask:
                     raise ValueError("Effekseer lost its actual task lifecycle hooks")
-            if not all(token in source.mask for token in (
+            if not all(token in host_mask for token in (
                 "install_buffer_receiver(61, effekseer_native::receive)", "self.data_services.effekseer.draw_scene_task")):
                 raise ValueError("Effekseer lost its owned receiver/final Canvas consumer")
             supported = {row[0] for row in rows}
@@ -1214,9 +1251,10 @@ def concrete_service_dispatches(source: RustSource, blobs: dict[str, bytes]) -> 
             )
         else:
             guard_source = source.mask[begin:opening]
-            if "feature_constant.is_none()" not in guard_source or not all(
-                token in prefix for token in ("ordinary_native_table.as_ref()", "table.feature_constant(index)")
-            ):
+            constant_lookup = all(token in prefix for token in
+                ("ordinary_native_table.as_ref()", "table.feature_constant(index)")) or all(
+                token in prefix for token in ("self.data_services.capability_resolver().feature_constant(index)", ".map(|spec| spec.value)"))
+            if "feature_constant.is_none()" not in guard_source or not constant_lookup:
                 raise ValueError("Tweet lost its registered-table constant precedence")
             body, line = require(module, function, ("args.len() != expected", "583 + index - 1018", "OwnedTaskBuffers::new", "self.route_task_command_buffers", "NativeReturn::Value(output)"))
             require(module, "has_registered_tweet_family", (
@@ -1229,9 +1267,9 @@ def concrete_service_dispatches(source: RustSource, blobs: dict[str, bytes]) -> 
                 "JoinHandle::is_finished", "worker.join", "outcome.diagnostics", "self.events.push",
             ))
             require(module, "release", ("self.can_release", "self.tasks.remove", "worker.join"))
-            worker = load("simulator/crates/desktop/src/tweet_worker.rs")
-            platform = load("simulator/crates/desktop/src/tweet_platform.rs")
-            host = load("simulator/crates/desktop/src/tweet_host.rs")
+            worker = load(f"{PLAYER}/tweet_worker.rs")
+            platform = load(f"{PLAYER}/tweet_platform.rs")
+            host = load(f"{PLAYER}/tweet_host.rs")
             require(worker, "signed", ("credentials.header", "platform::nonce", "backend.request"))
             worker_body, _ = require(worker, "run", ("backend.open_url", "backend.edit", "backend.edit_tweet", "signed", "write_tokens", "wire::api_reply", "status.store(1", "status.store(5"))
             if not all(token in worker_body for token in ("oauth/request_token", "oauth/access_token", "verify_credentials.json", "media/upload.json", "statuses/update.json")):
@@ -1300,7 +1338,7 @@ def concrete_service_dispatches(source: RustSource, blobs: dict[str, bytes]) -> 
                 raise ValueError("Tweet has no addressed command receiver")
             supported = set(range(1018, 1024))
             inspected.extend([worker.path, platform.path, host.path, android.path,
-                              *android_sources, "simulator/crates/desktop/src/tweet_protocol.rs",
+                              *android_sources, f"{PLAYER}/tweet_protocol.rs",
                               "simulator/crates/formats/src/tweet_credentials.rs"])
             limitation = "Exact Yukikoi profile only; shared worker with Windows UI/HTTPS and owned Android Java/JNI UI/HTTPS/Keystore consumers. Preview/media conversion, original credential edge cases and object-graph save equivalence remain incomplete. Completion status1 is not HTTP success."
         module.arms = [Arm(str(index), "", {index}, body, line, line, module.path) for index in supported]
@@ -1329,6 +1367,7 @@ def concrete_service_dispatches(source: RustSource, blobs: dict[str, bytes]) -> 
 def external_data_abi(module: RustSource, index: int, arm: Arm) -> dict:
     # Sizes below are the argument(args, n) reads in this independently authored
     # module, including the three sequential output arguments for 596/597.
+    read_u32_source = module.helper_sources.get("read_u32")
     sizes = {
         290: 4, 594: 4, 595: 4, 596: 20, 597: 20,
         633: 4, 634: 4, 635: 8, 636: 8, 637: 12, 638: 16,
@@ -1370,8 +1409,8 @@ def external_data_abi(module: RustSource, index: int, arm: Arm) -> dict:
             "accepted_argument_bytes": [exact] if exact is not None else None,
             "minimum_argument_bytes": max(accesses) if accesses else None,
             "length_validation": "minimum-per-DWORD-read-source-inspection",
-            "validation_helper": {"name": "read_u32", "source": DESKTOP,
-                                  "line": None},
+            "validation_helper": {"name": "read_u32", "source": read_u32_source.path if read_u32_source else None,
+                                  "line": read_u32_source.function("read_u32")[1] if read_u32_source else None},
             "byte_validation_note": (
                 "Maximum direct DWORD read in the arm; early returns may require "
                 "fewer arguments. Helper-only accesses require separate review."
@@ -1400,9 +1439,9 @@ def runtime_execution_evidence(source: RustSource, helper_sources: dict[str, Rus
     """Record actual execution links without equating them to validation."""
     result = {}
     motion, motion_line = source.function("motion_native")
-    advance = source.functions.get("advance_motion_controller")
+    advance = helper_sources.get("advance_motion_controller")
     if advance:
-        advance_body, advance_line = source.function("advance_motion_controller")
+        advance_body, advance_line = advance.function("advance_motion_controller")
     else:
         advance_body, advance_line = "", None
     motion_link = (
@@ -1413,6 +1452,7 @@ def runtime_execution_evidence(source: RustSource, helper_sources: dict[str, Rus
     result["motion"] = {
         "status": "source-runner-execution-path-present" if motion_link else "execution-link-needs-source-review",
         "source": DESKTOP, "motion_native_line": motion_line,
+        "advance_motion_controller_source": advance.path if advance else None,
         "advance_motion_controller_line": advance_line,
         "calls": ["advance_motion_controller", "task.runner.update", "task.runner.finish"] if motion_link else [],
         "verified_behavior": False,
@@ -1422,6 +1462,9 @@ def runtime_execution_evidence(source: RustSource, helper_sources: dict[str, Rus
     particle_receiver_source = helper_sources.get("receive_particle_command", particle_source)
     particle_receiver = (particle_receiver_source.function("receive_particle_command")[0]
                          if "receive_particle_command" in particle_receiver_source.functions else "")
+    particle_body_source = helper_sources.get("receive_particle_body")
+    particle_body_receiver = (particle_body_source.function("receive_particle_body")[0]
+        if particle_body_source and "self.receive_particle_body" in rust_mask(particle_receiver) else "")
     particle_loader_source = helper_sources.get("load_particle_record", particle_source)
     particle_loader = (particle_loader_source.function("load_particle_record")[0]
                        if "load_particle_record" in particle_loader_source.functions else "")
@@ -1439,7 +1482,7 @@ def runtime_execution_evidence(source: RustSource, helper_sources: dict[str, Rus
         if particle_body else None
     )
     update_pos = particle_body.end() + update.start() if particle_body and update else None
-    particle_load_path = particle + particle_receiver + particle_loader
+    particle_load_path = particle + particle_receiver + particle_body_receiver + particle_loader
     particle_link = (
         "ParticleProgram::parse(" in rust_mask(particle_load_path)
         and "ParticleVm::new(" in rust_mask(particle_load_path)
@@ -1450,11 +1493,13 @@ def runtime_execution_evidence(source: RustSource, helper_sources: dict[str, Rus
         task_body = task_owner.text if task_owner else ""
         particle_link = bool(particle_link
                              and "self.route_task_command_buffers" in rust_mask(particle)
-                             and "self.load_particle_record" in rust_mask(particle_receiver)
+                             and "self.load_particle_record" in rust_mask(particle_receiver + particle_body_receiver)
                              and "self.advance_particle_task" in rust_mask(task_body))
     result["particle"] = {
         "status": "source-KCS-VM-execution-path-present" if particle_link else "execution-link-needs-source-review",
         "source": particle_source.path, "load_particle_native_line": particle_line,
+        "receiver_source": particle_receiver_source.path,
+        "receiver_body_source": particle_body_source.path if particle_body_receiver else None,
         "runner_update_source": update_source.path,
         "runner_update_line": ((update_source.function("advance_particle_task")[1]
                                 + update_body[:update_pos].count("\n"))
@@ -1474,15 +1519,26 @@ def runtime_execution_evidence(source: RustSource, helper_sources: dict[str, Rus
         "control_movie_native_line": control_line,
         "verified_behavior": False,
     }
-    frame_body, frame_line = source.function("run_frames")
+    frame_source = helper_sources.get("run_frames", source)
+    frame_body, frame_line = frame_source.function("run_frames")
     task_source = helper_sources.get("update_ordinary_children")
+    root_source = helper_sources.get("dispatch_root_frame")
+    root_body, root_line = root_source.function("dispatch_root_frame") if root_source else ("", None)
+    resume_source = helper_sources.get("resume_external_task")
+    resume_body, resume_line = resume_source.function("resume_external_task") if resume_source else ("", None)
+    direct_root = "update_ordinary_children(" in frame_body and "vm.resume(" in frame_body
+    borrowed_root = all(("self.dispatch_root_frame(" in rust_mask(frame_body),
+        "host.update_ordinary_children(" in rust_mask(root_body),
+        "host.resume_external_task(" in rust_mask(root_body), "vm.resume(" in rust_mask(resume_body)))
     result["ordinary_tasks"] = {
         "status": (
             "source-subtree-update-and-root-resume-present"
-            if "update_ordinary_children(" in frame_body and "vm.resume(" in frame_body and task_source
+            if (direct_root or borrowed_root) and task_source
             else "execution-link-needs-source-review"
         ),
-        "frame_source": source.path, "frame_line": frame_line,
+        "frame_source": frame_source.path, "frame_line": frame_line,
+        "root_dispatch_source": root_source.path if root_source else None, "root_dispatch_line": root_line,
+        "root_vm_resume_source": resume_source.path if resume_source else None, "root_vm_resume_line": resume_line,
         "subtree_source": task_source.path if task_source else None,
         "verified_behavior": False,
     }
@@ -1665,11 +1721,12 @@ def helper_abi(source: RustSource, name: str, index: int) -> dict:
     validator = re.search(r"\brequire_(audio|particle)_args\s*\(", body)
     if validator and evidence["accepted_argument_bytes"]:
         validator_name = f"require_{validator[1]}_args"
-        validator_body, validator_line = source.function(validator_name)
+        validator_source = source.function_source(validator_name)
+        validator_body, validator_line = validator_source.function(validator_name)
         if re.search(r"arguments\.len\(\)\s*<\s*required", validator_body):
             evidence["length_validation"] = "minimum"
             evidence["validation_helper"] = {
-                "name": validator_name, "source": DESKTOP, "line": validator_line,
+                "name": validator_name, "source": validator_source.path, "line": validator_line,
             }
     if evidence["accepted_argument_bytes"] and re.search(
         r"\b(?:args|arguments)\.len\(\)\s*<\s*required", rust_mask(body)
@@ -2052,16 +2109,29 @@ def source_kind(arm: Arm | None) -> str:
 
 def reserved_constant_bindings(blobs: dict[str, bytes], source: RustSource) -> dict[int, list[dict]]:
     """Validate the reserved dispatch and historical sample constant proofs."""
-    path = "simulator/crates/desktop/src/reserved_native.rs"
+    path = f"{PLAYER}/reserved_native.rs"
     table_path = "simulator/crates/runtime/src/native_table.rs"
     report_path = "reports/reserved_native_contracts_20261117.json"
     mask = rust_mask(blobs[path].decode("utf-8-sig"))
     table_source = rust_mask(blobs[table_path].decode("utf-8-sig"))
+    # Construction moved out of the Native dispatcher into the player session.
+    # Follow the real helper and its PE parser rather than requiring the old
+    # monolithic call-site spelling in script_host.rs.
+    session_path = f"{PLAYER}/player_session.rs"
+    session_mask = rust_mask(blobs.get(session_path, b"").decode("utf-8-sig"))
+    table_module = RustSource(blobs[table_path].decode("utf-8-sig"), table_path,
+                              require_dispatch=False)
+    constructor = table_module.function("from_game_executable")[0] if "from_game_executable" in table_module.functions else ""
+    registered_table = ("OrdinaryNativeTable::from_pe(&bytes)" in source.mask
+        or ("OrdinaryNativeTable::from_game_executable(&player.scan)" in session_mask
+            and "player.data_services.ordinary_native_table = executable_table.or_else" in session_mask
+            and "Self::from_pe(&primary_bytes)" in rust_mask(constructor)))
     if (not all(token in mask for token in ("table.constant(index)", "constant.native_return()",
                                            "ok_or(ScriptError::UnimplementedNativeCall"))
-            or not all(token in table_source for token in ("x86_image_base(data)", "starts_with(VM_TABLE_SETTER)",
+            or not ("x86_image_base(data)" in table_source or "x86_image_layout(data)" in table_source)
+            or not all(token in table_source for token in ("starts_with(VM_TABLE_SETTER)",
                                                           "constant_stub(body)"))
-            or "OrdinaryNativeTable::from_pe(&bytes)" not in source.mask):
+            or not registered_table):
         raise ValueError("reserved native dispatcher lost its registered-table/body gate")
     indices = set().union(*(arm.values or set() for arm in source.arms
         if "reserved_native::call" in rust_mask(arm.body)
@@ -2099,10 +2169,10 @@ def reserved_constant_bindings(blobs: dict[str, bytes], source: RustSource) -> d
     return dict(bindings)
 
 
-def logging_host_source(data: bytes) -> RustSource:
+def logging_host_source(data: bytes, path: str = DESKTOP) -> RustSource:
     text = data.decode("utf-8-sig")
     name = "dispatch_kcs_native" if re.search(r"\bfn\s+dispatch_kcs_native\s*\(", text) else "call"
-    return RustSource(text, call_function=name)
+    return RustSource(text, path, call_function=name)
 
 
 def analyze(root: Path) -> dict:
@@ -2121,23 +2191,23 @@ def analyze(root: Path) -> dict:
             ORDINARY_SERVICES,
             LANGUAGE_SERVICES,
             MESSAGE_SERVICES,
-            "simulator/crates/desktop/src/message_platform.rs",
-            "simulator/crates/desktop/src/message_backend.rs",
-            "simulator/crates/desktop/src/legacy_text_native.rs",
-            "simulator/crates/desktop/src/language_platform.rs",
-            "simulator/crates/desktop/src/language_adapters.rs",
-            "simulator/crates/desktop/src/native_tasks.rs",
-            "simulator/crates/desktop/src/fes_tasks.rs",
-            "simulator/crates/desktop/src/fes_driver.rs",
-            "simulator/crates/desktop/src/fes_task_platform.rs",
-            "simulator/crates/desktop/src/fes_media.rs",
+            f"{PLAYER}/message_platform.rs",
+            f"{PLAYER}/message_backend.rs",
+            f"{PLAYER}/legacy_text_native.rs",
+            f"{PLAYER}/language_platform.rs",
+            f"{PLAYER}/language_adapters.rs",
+            f"{PLAYER}/native_tasks.rs",
+            f"{PLAYER}/fes_tasks.rs",
+            f"{PLAYER}/fes_driver.rs",
+            f"{PLAYER}/fes_task_platform.rs",
+            f"{PLAYER}/fes_media.rs",
             "simulator/crates/runtime/src/native_profile.rs",
-            "simulator/crates/desktop/src/movie_native.rs",
-            "simulator/crates/desktop/src/movie.rs",
-            "simulator/crates/desktop/src/media_input.rs",
-            "simulator/crates/desktop/src/media_process.rs",
-            "simulator/crates/desktop/src/motion_vm.rs",
-            "simulator/crates/desktop/src/particle_vm.rs",
+            f"{PLAYER}/movie_native.rs",
+            f"{PLAYER}/movie.rs",
+            f"{PLAYER}/media_input.rs",
+            f"{PLAYER}/media_process.rs",
+            f"{PLAYER}/motion_vm.rs",
+            f"{PLAYER}/particle_vm.rs",
         ) if (root / name).exists()
     ]
     # A moved helper, FES extension or CPU backend must invalidate the snapshot,
@@ -2163,12 +2233,16 @@ def analyze(root: Path) -> dict:
     source = logging_host_source(blobs[DESKTOP])
     helper_sources = {name: source for name in source.functions}
     for path in paths:
-        if path.startswith("simulator/crates/desktop/src/") and path != DESKTOP:
+        if path.startswith(f"{PLAYER}/") and path != DESKTOP:
             helper_source = RustSource(blobs[path].decode("utf-8-sig"), path,
                                        require_dispatch=False)
             for name in helper_source.functions:
                 helper_sources.setdefault(name, helper_source)
+    for helper_source in set(helper_sources.values()):
+        helper_source.helper_sources = helper_sources
     overlays = external_dispatches(root, source, blobs)
+    for overlay in overlays:
+        overlay["module"].helper_sources = helper_sources
     reserved_bindings = reserved_constant_bindings(blobs, source)
     execution_evidence = runtime_execution_evidence(source, helper_sources)
     audit = json.loads(blobs[AUDIT])
@@ -2298,7 +2372,7 @@ def analyze(root: Path) -> dict:
             if re.search(r"64\s*=>\s*\(first as i32\)\.wrapping_abs\(\) as f32", body):
                 kind = "source-semantic-conflict"
                 semantic_conflicts.append({
-                    "source": DESKTOP, "line": line, "helper": "native_scalar",
+                    "source": source.function_source("native_scalar").path, "line": line, "helper": "native_scalar",
                     "fact": "Converts integer absolute value to f32 then returns to_bits().",
                     "reference": REF + "kcs.md:387",
                     "expected": "Return wrapped integer absolute value bits, not f32 encoding.",
@@ -2309,7 +2383,7 @@ def analyze(root: Path) -> dict:
             if "text.parse::<f32>()" in body:
                 kind = "source-semantic-conflict"
                 semantic_conflicts.append({
-                    "source": DESKTOP, "line": line, "helper": "parse_kcs_float_prefix",
+                    "source": source.function_source("parse_kcs_float_prefix").path, "line": line, "helper": "parse_kcs_float_prefix",
                     "fact": "Rust parse::<f32>() consumes the complete trimmed string; a nonnumeric suffix causes zero.",
                     "reference": REF + "kcs.md:217",
                     "expected": "CRT-style numeric prefix conversion ignores suffix; preserve documented special values.",
@@ -2324,7 +2398,7 @@ def analyze(root: Path) -> dict:
             if flip:
                 kind = "source-semantic-conflict"
                 semantic_conflicts.append({
-                    "source": DESKTOP, "line": line + body.count("\n", 0, flip.start()),
+                    "source": source.function_source("image_resource_native").path, "line": line + body.count("\n", 0, flip.start()),
                     "helper": "image_resource_native",
                     "fact": "Zero direction selects horizontal flip and nonzero selects vertical.",
                     "reference": REF + "graphics.md:140",
@@ -2604,7 +2678,7 @@ def markdown(report: dict) -> str:
     for item in report["direct_wiring_candidates"]:
         abi = item["abi"]
         out.append(f"|{item['index']}|{item['status']}|{abi['accepted_argument_bytes']}|"
-                   f"`{item['helper']}`，`{DESKTOP}:{abi.get('validation_line', item['line'])}`|")
+                   f"`{item['helper']}`，`{abi.get('source', item['source'])}:{abi.get('validation_line', item['line'])}`|")
     out += [
         "", "上表反映当前接线状态；已有路由的编号无需重复接线。"
         "helper 或 runner 路径存在不表示完整行为已经验证。",

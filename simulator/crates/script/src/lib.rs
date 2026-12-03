@@ -1179,6 +1179,29 @@ impl Vm {
         self.external.clone()
     }
 
+    /// Exchange the backing bytes without copying them or replacing the shared
+    /// binding. Hosts can lend a locked allocation for a low-level `run` slice
+    /// and exchange it back afterwards, including when execution returns an
+    /// error. Every alias observes the exchanged bytes through the same lock.
+    pub fn swap_external_bytes(&mut self, bytes: &mut Vec<u8>) -> Result<()> {
+        if self.has_pending_execution() {
+            return Err(ScriptError::InvalidSceneControl {
+                offset: self.instruction_pointer,
+                message: "cannot replace external memory during budget continuation",
+            });
+        }
+        if bytes.len() > MAX_SCRIPT_BYTES {
+            return Err(ScriptError::InvalidHeader {
+                kind: "KCS",
+                message: "external storage exceeds size limit",
+            });
+        }
+        let mut external = self.external.bytes.write()
+            .map_err(|_| ScriptError::ExternalStoragePoisoned)?;
+        std::mem::swap(&mut *external, bytes);
+        Ok(())
+    }
+
     pub fn bind_external(&mut self, bytes: Vec<u8>) -> Result<()> {
         self.bind_shared_external(SharedExternalStorage::new(bytes)?)
     }
@@ -1439,25 +1462,40 @@ impl Vm {
     }
 
     pub fn run(&mut self, host: &mut impl Host, budget: usize) -> Result<Step> {
+        self.run_budgeted(host, budget).map(|(step, _)| step)
+    }
+
+    /// Run one low-level slice and return its consumed instruction budget.
+    /// A terminal HALT/end check consumes one slot, matching a host that calls
+    /// `run(_, 1)` repeatedly. A cooperative yield before dispatch consumes no
+    /// slot. Native events consume their call instruction and retain their
+    /// existing continuation/return semantics. If the host renews the budget,
+    /// the returned total includes those renewals and can exceed `budget`.
+    pub fn run_budgeted(&mut self, host: &mut impl Host, budget: usize) -> Result<(Step, usize)> {
         if self.has_pending_execution() {
             return Err(ScriptError::InvalidSceneControl {
                 offset: self.instruction_pointer,
                 message: "low-level run cannot interrupt ordinary-task continuation",
             });
         }
-        self.run_inner(host, budget)
+        self.run_inner_budgeted(host, budget)
     }
 
     fn run_inner(&mut self, host: &mut impl Host, budget: usize) -> Result<Step> {
+        self.run_inner_budgeted(host, budget).map(|(step, _)| step)
+    }
+
+    fn run_inner_budgeted(&mut self, host: &mut impl Host, budget: usize) -> Result<(Step, usize)> {
         // A native call can replace the program. Keep the current instruction
         // alive across that call and refresh the program before the next fetch.
         let mut active_program = self.program.clone();
         let mut instruction_cursor: Option<usize> = None;
         let mut instruction_step = 0;
+        let mut renewed_budget = 0usize;
         while instruction_step < budget {
             let program = active_program.as_ref().ok_or(ScriptError::NoProgram)?;
             if self.instruction_pointer == program.code.len() {
-                return Ok(Step::Halted);
+                return Ok((Step::Halted, renewed_budget.saturating_add(instruction_step + 1)));
             }
             let instruction = match instruction_cursor
                 .and_then(|index| program.instructions.get(index))
@@ -1476,18 +1514,18 @@ impl Vm {
                 }
             };
             if instruction.opcode == 0x3b {
-                return Ok(Step::Halted);
+                return Ok((Step::Halted, renewed_budget.saturating_add(instruction_step + 1)));
             }
             // Leave PC/stack/native arguments untouched at a cooperative yield.
             if (instruction_step % 64 == 0 || instruction.opcode == NATIVE_CALL_OPCODE)
                 && host.should_yield()
-            { return Ok(Step::Yield); }
+            { return Ok((Step::Yield, renewed_budget.saturating_add(instruction_step))); }
             let opcode = instruction.opcode;
             let next_offset = instruction.offset + 1 + instruction.operands.len() * 5;
             let next_index = instruction_cursor.map(|index| index + 1);
             self.instruction_pointer = next_offset;
             if let Some(event) = self.execute(instruction, host)? {
-                return Ok(Step::Event(event));
+                return Ok((Step::Event(event), renewed_budget.saturating_add(instruction_step + 1)));
             }
             if opcode == NATIVE_CALL_OPCODE
                 && !self.program.as_ref().is_some_and(|current| Arc::ptr_eq(program, current))
@@ -1501,10 +1539,11 @@ impl Vm {
             }
             instruction_step += 1;
             if instruction_step == budget && host.renew_instruction_budget(budget) {
+                renewed_budget = renewed_budget.saturating_add(budget);
                 instruction_step = 0;
             }
         }
-        Ok(Step::Yield)
+        Ok((Step::Yield, renewed_budget.saturating_add(instruction_step)))
     }
 
     fn execute(
@@ -2852,6 +2891,58 @@ mod tests {
     }
 
     #[test]
+    fn budgeted_dispatch_matches_single_instruction_slices_and_native_events() {
+        let mut code = vec![0x00; 7];
+        instruction(&mut code, 0x2b, &[immediate(12), immediate(0)]);
+        code.extend_from_slice(&[0x00, 0x00, 0x3b]);
+        for result in [NativeReturn::Continue, NativeReturn::Value(7), NativeReturn::Yield,
+            NativeReturn::YieldValue(7), NativeReturn::YieldVoid, NativeReturn::Retry]
+        {
+            for budget in [0, 1, 6, 7, 8, 9, 10, 11, 32] {
+                let mut reference = Vm::from_program(program(&code)).unwrap();
+                let mut actual = Vm::from_program(program(&code)).unwrap();
+                let mut reference_host = TestHost { result, calls: Vec::new() };
+                let mut actual_host = TestHost { result, calls: Vec::new() };
+                let mut expected_step = Step::Yield;
+                let mut expected_budget = 0;
+                while expected_budget < budget {
+                    expected_step = reference.run(&mut reference_host, 1).unwrap();
+                    expected_budget += 1;
+                    if expected_step != Step::Yield { break; }
+                }
+                let (step, consumed) = actual.run_budgeted(&mut actual_host, budget).unwrap();
+                assert_eq!((step, consumed), (expected_step, expected_budget), "{result:?}, budget={budget}");
+                assert_eq!(actual.instruction_pointer, reference.instruction_pointer);
+                assert_eq!(actual.stack_bits().collect::<Vec<_>>(), reference.stack_bits().collect::<Vec<_>>());
+                assert_eq!(actual.memory_snapshot(), reference.memory_snapshot());
+                assert_eq!(actual_host.calls, reference_host.calls);
+            }
+        }
+        let mut empty = Vm::from_program(program(&[])).unwrap();
+        assert_eq!(empty.run_budgeted(&mut NullHost, 4).unwrap(), (Step::Halted, 1));
+    }
+
+    #[test]
+    fn budgeted_dispatch_accounts_for_cooperative_yield_and_renewal() {
+        struct Gate { yields: bool, renewals: std::cell::Cell<usize> }
+        impl Host for Gate {
+            fn call(&mut self, _: u32, _: &[u8], _: &mut Vm) -> Result<NativeReturn> { unreachable!() }
+            fn should_yield(&self) -> bool { self.yields }
+            fn renew_instruction_budget(&self, _: usize) -> bool {
+                let remaining = self.renewals.get();
+                self.renewals.set(remaining.saturating_sub(1));
+                remaining > 0
+            }
+        }
+        let mut vm = Vm::from_program(program(&[0x00, 0x00, 0x00, 0x3b])).unwrap();
+        let mut host = Gate { yields: true, renewals: std::cell::Cell::new(1) };
+        assert_eq!(vm.run_budgeted(&mut host, 2).unwrap(), (Step::Yield, 0));
+        assert_eq!(vm.instruction_pointer, 0);
+        host.yields = false;
+        assert_eq!(vm.run_budgeted(&mut host, 2).unwrap(), (Step::Halted, 4));
+    }
+
+    #[test]
     fn code_call_and_return_restore_the_call_frame() {
         let mut code = Vec::new();
         instruction(&mut code, 0x25, &[immediate(7)]);
@@ -2968,6 +3059,24 @@ mod tests {
                 length: 2
             })
         );
+    }
+
+    #[test]
+    fn external_allocation_can_be_lent_without_copying_and_keeps_binding_identity() {
+        let mut vm = Vm::from_program(program(&[0x3b])).unwrap();
+        let binding = vm.external_binding();
+        let mut bytes = vec![0xa5, 0x5a, 0, 0];
+        let allocation = bytes.as_ptr();
+        vm.swap_external_bytes(&mut bytes).unwrap();
+        assert!(bytes.is_empty());
+        assert!(binding.same_storage(&vm.external_binding()));
+        assert_eq!(vm.read(0x8000_0000, 2).unwrap(), [0xa5, 0x5a]);
+        vm.write(0x8000_0002, &[0x11, 0x22]).unwrap();
+        assert_eq!(binding.snapshot().unwrap(), [0xa5, 0x5a, 0x11, 0x22]);
+        vm.swap_external_bytes(&mut bytes).unwrap();
+        assert_eq!(bytes.as_ptr(), allocation);
+        assert_eq!(bytes, [0xa5, 0x5a, 0x11, 0x22]);
+        assert!(binding.is_empty().unwrap());
     }
 
     #[test]

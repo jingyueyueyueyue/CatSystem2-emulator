@@ -1,0 +1,44 @@
+[package]
+name = "cs2-player-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["gpu-raster"]
+diagnostics = []
+gpu = ["gpu-raster"]
+gpu-raster = ["dep:ash", "dep:pollster", "dep:wgpu"]
+
+[dependencies]
+anyhow.workspace = true
+cs2-formats = { path = "../formats" }
+cs2-renderer = { path = "../renderer" }
+cs2-runtime = { path = "../runtime" }
+cs2-script = { path = "../script" }
+encoding_rs.workspace = true
+fontdue.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
+thiserror.workspace = true
+ttf-parser = { version = "=0.21.1", default-features = false }
+lewton = "=0.10.2"
+ogg = "=0.8.0"
+
+[dev-dependencies]
+naga = { version = "27", features = ["wgsl-in"] }
+flate2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+pollster = { version = "0.4", optional = true }
+wgpu = { version = "27", default-features = false, features = ["std", "dx12", "wgsl"], optional = true }
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_System_SystemInformation"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+ash = { version = "0.38", default-features = false, optional = true }
+pollster = { version = "0.4", optional = true }
+wgpu = { version = "27", default-features = false, features = ["std", "vulkan", "wgsl"], optional = true }

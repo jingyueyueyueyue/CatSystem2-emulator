@@ -6,10 +6,12 @@ not compiled or verified gameplay. Run from any current directory.
 import json
 import re
 from pathlib import Path
+from player_source_paths import player_source_dir
 
 ROOT = Path(__file__).resolve().parents[2]
 ARCHIVE = ROOT / 'archive/2026-11'
-SOURCE = ROOT / 'simulator/crates/desktop/src'
+SOURCE = player_source_dir(ROOT)
+SOURCE_PREFIX = SOURCE.relative_to(ROOT).as_posix() + '/'
 
 
 def main():
@@ -229,10 +231,10 @@ def main():
         if active:
             routes = {
                 'identity_gate':(
-                    'simulator/crates/desktop/src/particle_plugin_layout.rs::'+layouts[sha[:6]][2]
-                    if structural else 'simulator/crates/desktop/src/particle_plugin.rs::ParticlePlugin::load'
+                    SOURCE_PREFIX+'particle_plugin_layout.rs::'+layouts[sha[:6]][2]
+                    if structural else SOURCE_PREFIX+'particle_plugin.rs::ParticlePlugin::load'
                 ),
-                'model_source':'simulator/crates/desktop/src/'+consumer,
+                'model_source':SOURCE_PREFIX+consumer,
                 'initialize':'ParticlePlugin::start'+(' -> Family::start' if consumer=='particle_family.rs' else ''),
                 'update':'LoggingHost::advance_particle_task -> ParticlePlugin::update'+(' -> Family::update' if consumer=='particle_family.rs' else ''),
                 'snapshot':'ParticlePlugin::snapshot'+(' -> Family::snapshot' if consumer=='particle_family.rs' else ''),
@@ -241,14 +243,14 @@ def main():
                 'release':'LoggingHost::release_particle_program drops plugin, texture and snapshot; reload replaces the owned instance',
             }
             if '.Path.' in model:
-                routes['model_source']='simulator/crates/desktop/src/particle_family_path.rs::PathFamily'
+                routes['model_source']=SOURCE_PREFIX+'particle_family_path.rs::PathFamily'
                 routes['initialize']+=' -> PathFamily::start'
                 routes['update']+=' -> PathFamily::update'
                 routes['snapshot']+=' -> PathFamily::snapshot'
             if model.endswith('.TEXT_WORDS'):
                 routes['initialize']+=' -> PathFamily::load_text_config -> ResourceIndex::read_mode -> real plist word configuration'
             if '.Sprite.' in model:
-                routes['model_source']='simulator/crates/desktop/src/particle_family_sprite.rs::SpriteFamily'
+                routes['model_source']=SOURCE_PREFIX+'particle_family_sprite.rs::SpriteFamily'
                 routes['initialize']+=' -> SpriteFamily::start'
                 routes['update']+=' -> SpriteFamily::update'
                 routes['snapshot']+=' -> SpriteFamily::snapshot'

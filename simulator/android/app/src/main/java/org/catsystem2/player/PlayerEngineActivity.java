@@ -3,6 +3,7 @@ package org.catsystem2.player;
 import static org.catsystem2.player.PlayerActivity.*;
 
 import android.Manifest;
+import android.annotation.TargetApi;
 import android.app.Activity;
 import android.app.ActivityManager;
 import android.app.ApplicationExitInfo;
@@ -30,12 +31,15 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.os.Build;
 import android.os.ParcelFileDescriptor;
+import android.os.PerformanceHintManager;
+import android.os.Process;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
+import android.view.Choreographer;
 import android.view.Gravity;
 import android.view.InputDevice;
 import android.view.KeyEvent;
@@ -91,6 +95,8 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
     private static final int EXPORT_DIAGNOSTICS = 2;
     private static final long DIAGNOSTIC_INTERVAL_MS = 5000;
     private static final long DIAGNOSTIC_LOG_LIMIT = 4 * 1024 * 1024;
+    private static final long FRAME_PERIOD_NS = 1_000_000_000L / 60;
+    private static final long FRAME_PHASE_TOLERANCE_NS = 2_000_000L;
     private static final int FRAME_CHANGED = 1;
     private static final int FRAME_UNCHANGED = 4;
     private static final int FRAME_MOVIE = 5;
@@ -171,16 +177,43 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
     private boolean running;
     private boolean frameScheduled;
     private long nextFrame;
+    private FrameWorkHint frameWorkHint;
+    private long tickWorkNs;
     private boolean presenting;
     private long latestFrame;
     private long postedFrame;
     private long movieFrame;
-    private long nextPresent;
     private RenderSurface presentedSurface;
     private int frameWidth, frameHeight;
     private final int[] pointerOutput = new int[2];
     // Only the one outstanding presentation may write this receipt.
     private final long[] presentationReceipt = new long[7];
+    // Accessed only by the presentation looper.
+    private long nextPresentVsyncNs;
+    private long queuedPresentGeneration;
+    private long queuedPresentSession;
+    private RenderSurface queuedPresentSurface;
+    private boolean presentationWorkActive;
+    private Integer originalPresenterPriority;
+    private FrameWorkHint presentationWorkHint;
+
+    @TargetApi(31)
+    private static final class FrameWorkHint {
+        private final PerformanceHintManager.Session hint;
+
+        private FrameWorkHint(PerformanceHintManager.Session hint) { this.hint = hint; }
+
+        static FrameWorkHint open(Context context) {
+            PerformanceHintManager manager = context.getSystemService(PerformanceHintManager.class);
+            if (manager == null) return null;
+            PerformanceHintManager.Session hint =
+                manager.createHintSession(new int[] { Process.myTid() }, FRAME_PERIOD_NS);
+            return hint == null ? null : new FrameWorkHint(hint);
+        }
+
+        void report(long durationNs) { hint.reportActualWorkDuration(durationNs); }
+        void close() { hint.close(); }
+    }
 
     private static final class RenderSurface {
         final Surface surface;
@@ -795,9 +828,10 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
 
     private void closeSession() {
         running = false;
+        endFrameWorkHint();
         worker.removeCallbacks(frame);
         frameScheduled = false;
-        latestFrame = postedFrame = movieFrame = nextPresent = 0;
+        latestFrame = postedFrame = movieFrame = 0;
         presentedSurface = null;
         long closing = session;
         session = 0;
@@ -893,6 +927,7 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
                             return;
                         }
                         running = true;
+                        startFrameWorkHint();
                         nextFrame = SystemClock.uptimeMillis();
                         scheduleFrame();
                     });
@@ -908,26 +943,143 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
         worker.postAtTime(frame, Math.max(SystemClock.uptimeMillis(), nextFrame));
     }
 
+    private void startFrameWorkHint() {
+        if (Build.VERSION.SDK_INT < 31 || paused || frameWorkHint != null) return;
+        try {
+            frameWorkHint = FrameWorkHint.open(this);
+        } catch (RuntimeException error) {
+            android.util.Log.w("CS2Player", "Cannot start game frame performance hints", error);
+        }
+    }
+
+    private void endFrameWorkHint() {
+        tickWorkNs = 0;
+        if (frameWorkHint == null) return;
+        try {
+            frameWorkHint.close();
+        } catch (RuntimeException error) {
+            android.util.Log.w("CS2Player", "Cannot close game frame performance hints", error);
+        } finally {
+            frameWorkHint = null;
+        }
+    }
+
+    private void reportFrameWork(long durationNs) {
+        try {
+            frameWorkHint.report(Math.max(1, durationNs));
+        } catch (RuntimeException error) {
+            android.util.Log.w("CS2Player", "Game frame performance hints became unavailable", error);
+            endFrameWorkHint();
+        }
+    }
+
     private void requestPresentation(RenderSurface target) {
         if (presenting || session == 0 || !running || paused || target == null || latestFrame == 0
             || !isCurrent(sessionGeneration) || (postedFrame == latestFrame && presentedSurface == target)) return;
         long generation = sessionGeneration;
         long handle = session;
-        presenting = presenter.postAtTime(() -> {
-            int result;
-            synchronized (surfaceLock) {
-                if (renderSurface != target || paused || !isCurrent(generation)
-                    || !detachSurfaceLocked() || !target.surface.isValid()) {
-                    result = -2;
-                } else {
-                    result = nativePresent(handle, target.surface, presentationReceipt);
-                    if (result != 0 && !target.surface.isValid()) result = -2;
-                }
+        presenting = presenter.post(() -> {
+            if (renderSurface == target && !paused && isCurrent(generation)) startPresentationWork();
+            queuedPresentGeneration = generation;
+            queuedPresentSession = handle;
+            queuedPresentSurface = target;
+            Choreographer.getInstance().postFrameCallback(presentVsync);
+        });
+    }
+
+    private void startPresentationWork() {
+        if (presentationWorkActive) return;
+        presentationWorkActive = true;
+        try {
+            int priority = Process.getThreadPriority(Process.myTid());
+            if (priority > Process.THREAD_PRIORITY_DISPLAY) {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY);
+                originalPresenterPriority = priority;
             }
-            final int status = result;
-            final String failure = status != 0 && status != -2 ? nativeErrorText() : null;
-            worker.post(() -> finishPresentation(generation, handle, target, status, failure));
-        }, Math.max(SystemClock.uptimeMillis(), nextPresent));
+        } catch (RuntimeException error) {
+            android.util.Log.w("CS2Player", "Cannot set display thread priority", error);
+        }
+        if (Build.VERSION.SDK_INT >= 31) {
+            try {
+                presentationWorkHint = FrameWorkHint.open(this);
+            } catch (RuntimeException error) {
+                android.util.Log.w("CS2Player", "Cannot start presentation performance hints", error);
+            }
+        }
+    }
+
+    private void closePresentationHint() {
+        FrameWorkHint hint = presentationWorkHint;
+        presentationWorkHint = null;
+        if (hint == null) return;
+        try {
+            hint.close();
+        } catch (RuntimeException error) {
+            android.util.Log.w("CS2Player", "Cannot close presentation performance hints", error);
+        }
+    }
+
+    private void endPresentationWork() {
+        closePresentationHint();
+        presentationWorkActive = false;
+        if (originalPresenterPriority == null) return;
+        try {
+            Process.setThreadPriority(originalPresenterPriority);
+        } catch (RuntimeException error) {
+            android.util.Log.w("CS2Player", "Cannot restore presentation thread priority", error);
+        } finally {
+            originalPresenterPriority = null;
+        }
+    }
+
+    private final Choreographer.FrameCallback presentVsync = this::onPresentVsync;
+
+    private void onPresentVsync(long vsyncNs) {
+        long generation = queuedPresentGeneration;
+        long handle = queuedPresentSession;
+        RenderSurface target = queuedPresentSurface;
+        if (renderSurface != target || paused || !isCurrent(generation)) {
+            queuedPresentSurface = null;
+            worker.post(() -> finishPresentation(generation, handle, target, -2, null));
+            return;
+        }
+        // Track the 60 Hz phase at faster refresh rates. Skip missed slots
+        // when there was no frame to present or the display was inactive.
+        if (vsyncNs + FRAME_PHASE_TOLERANCE_NS < nextPresentVsyncNs) {
+            Choreographer.getInstance().postFrameCallback(presentVsync);
+            return;
+        }
+        if (vsyncNs - nextPresentVsyncNs > FRAME_PERIOD_NS) nextPresentVsyncNs = vsyncNs;
+        nextPresentVsyncNs += FRAME_PERIOD_NS;
+        queuedPresentSurface = null;
+        presentFrame(generation, handle, target);
+    }
+
+    private void presentFrame(long generation, long handle, RenderSurface target) {
+        int result;
+        long workNs = 0;
+        synchronized (surfaceLock) {
+            if (renderSurface != target || paused || !isCurrent(generation)
+                || !detachSurfaceLocked() || !target.surface.isValid()) {
+                result = -2;
+            } else {
+                long workStarted = presentationWorkHint == null ? 0 : System.nanoTime();
+                result = nativePresent(handle, target.surface, presentationReceipt);
+                if (workStarted != 0) workNs = Math.max(1, System.nanoTime() - workStarted);
+                if (result != 0 && !target.surface.isValid()) result = -2;
+            }
+        }
+        final int status = result;
+        final String failure = status != 0 && status != -2 ? nativeErrorText() : null;
+        worker.post(() -> finishPresentation(generation, handle, target, status, failure));
+        if (status == 0 && workNs != 0) {
+            try {
+                presentationWorkHint.report(workNs);
+            } catch (RuntimeException error) {
+                android.util.Log.w("CS2Player", "Presentation performance hints became unavailable", error);
+                closePresentationHint();
+            }
+        }
     }
 
     private void finishPresentation(long generation, long handle, RenderSurface target, int result,
@@ -938,7 +1090,6 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
             return;
         }
         if (result == -2) {
-            nextPresent = SystemClock.uptimeMillis() + 16;
             requestPresentation(renderSurface);
             return;
         }
@@ -946,7 +1097,6 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
             stopWithError("游戏运行中断", new IOException("画面提交失败 (" + result + ")：" + failure));
             return;
         }
-        nextPresent = 0;
         postedFrame = presentationReceipt[0];
         nativeRecordPresent(handle, presentationReceipt);
         onGameFrameSubmitted();
@@ -975,6 +1125,7 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
             RenderSurface target = renderSurface;
             final long generation = sessionGeneration;
             if (!running || paused || target == null || !isCurrent(generation) || session == 0) return;
+            long workStarted = frameWorkHint == null ? 0 : System.nanoTime();
             try {
                 requestPresentation(target);
                 if (movieFrame != 0) return;
@@ -1050,7 +1201,7 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
                     if (data.remaining() < 16) throw new IOException("Text entry is truncated");
                     final long request = data.getLong();
                     final int limit = messageWord(data);
-                    final boolean allowCancel = messageWord(data) != 0;
+                    final boolean allowCancel = HostWire.bool(data);
                     final String title = messageString(data), initial = messageString(data);
                     if (data.hasRemaining() || limit < 1 || limit > 1023) throw new IOException("Invalid text entry");
                     ui.post(() -> showTextEntry(entrySession, request, title, initial, limit, allowCancel));
@@ -1155,16 +1306,24 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
                 }
                 if (state == FRAME_CHANGED || state == FRAME_UNCHANGED || state == FRAME_MOVIE) {
                     // The portable fixed-step clock retains bounded tick debt.
-                    // A late draw must not reset game time on every iteration.
-                    int delay = nativeTickDelay(session, false);
+                    // Handler deadlines are on Android's monotonic uptime clock.
+                    long delay = nativeTickDelayNs(session, false);
                     if (delay < 0) throw new IOException(nativeErrorText());
-                    nextFrame = SystemClock.uptimeMillis() + delay;
+                    nextFrame = delay == 0 ? SystemClock.uptimeMillis()
+                        : (System.nanoTime() + delay + 999_999L) / 1_000_000L;
                 } else {
                     // Budget continuations yield to queued messages at the
                     // same tick. Pending dependencies keep their poll delay.
                     int delay = nativeRetryDelay(session);
                     if (delay < 0) throw new IOException(nativeErrorText());
                     nextFrame = SystemClock.uptimeMillis() + delay;
+                }
+                if (workStarted != 0) {
+                    tickWorkNs += System.nanoTime() - workStarted;
+                    if (state == FRAME_CHANGED || state == FRAME_UNCHANGED || state == FRAME_MOVIE) {
+                        reportFrameWork(tickWorkNs);
+                        tickWorkNs = 0;
+                    }
                 }
                 if (movieFrame == 0) scheduleFrame();
             } catch (Exception error) { stopWithError("游戏运行中断", error); }
@@ -1277,9 +1436,9 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
             if (++total[0] > 4096) throw new IOException("Menu item count exceeds limit");
             GameMenuItem item = new GameMenuItem();
             item.command = messageWord(data);
-            item.enabled = messageWord(data) != 0;
-            item.checked = messageWord(data) != 0;
-            item.separator = messageWord(data) != 0;
+            item.enabled = HostWire.bool(data);
+            item.checked = HostWire.bool(data);
+            item.separator = HostWire.bool(data);
             item.label = messageString(data);
             item.children = readGameMenu(data, depth + 1, total);
             items.add(item);
@@ -1669,7 +1828,7 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
         for (int index = 0; index < count; index++) {
             SettingsPage page = new SettingsPage();
             page.resource = messageWord(data); page.title = messageString(data); page.reset = messageString(data);
-            if (messageWord(data) != 0) {
+            if (HostWire.bool(data)) {
                 InputSettingsPanel input = new InputSettingsPanel();
                 input.keyLabel = messageString(data); input.deviceLabel = messageString(data);
                 int keys = messageCount(data, 80); input.keys = new int[keys]; input.keyNames = new String[keys];
@@ -1690,15 +1849,15 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
                 for (int slot = 0; slot < 4; slot++) input.bindingLabels[slot] = messageString(data);
                 input.repeatLabel = messageString(data); page.input = input;
             }
-            if (messageWord(data) != 0) {
+            if (HostWire.bool(data)) {
                 FontSettingsPanel font = new FontSettingsPanel(); font.sample = messageString(data); font.defaultFace = messageString(data);
                 int faces = messageCount(data, 4096);
                 if (faces == 0) throw new IOException("Font page has no actual font faces");
                 font.faces = new String[faces]; font.monospace = new boolean[faces];
-                for (int face = 0; face < faces; face++) { font.faces[face] = messageString(data); font.monospace[face] = messageWord(data) != 0; }
+                for (int face = 0; face < faces; face++) { font.faces[face] = messageString(data); font.monospace[face] = HostWire.bool(data); }
                 page.font = font;
             }
-            if (messageWord(data) != 0) {
+            if (HostWire.bool(data)) {
                 SoundSettingsPanel sound = new SoundSettingsPanel(); sound.allOn = messageString(data); sound.allOff = messageString(data);
                 sound.firstRole = messageWord(data); sound.resetRoles = new int[messageCount(data, 48)];
                 for (int row = 0; row < sound.resetRoles.length; row++) sound.resetRoles[row] = messageWord(data);
@@ -1711,9 +1870,9 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
                 SettingsField field = new SettingsField();
                 field.command = messageWord(data); field.label = messageString(data);
                 field.value = messageWord(data); field.defaultValue = messageWord(data);
-                field.hidden = messageWord(data) != 0; field.disabled = messageWord(data) != 0;
-                field.enabledBy = messageWord(data); field.enabledValue = messageWord(data) != 0;
-                field.resetChangesValue = messageWord(data) != 0; field.kind = messageWord(data);
+                field.hidden = HostWire.bool(data); field.disabled = HostWire.bool(data);
+                field.enabledBy = messageWord(data); field.enabledValue = HostWire.bool(data);
+                field.resetChangesValue = HostWire.bool(data); field.kind = messageWord(data);
                 if (field.kind == 1) {
                     field.options = new String[messageCount(data, 32)];
                     for (int option = 0; option < field.options.length; option++) field.options[option] = messageString(data);
@@ -1873,7 +2032,7 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
                 showSettings(handle, request, data);
             } else if (command == 4) {
                 messageWord(data); // Original menu resource identity68/69.
-                boolean visible = messageWord(data) != 0;
+                boolean visible = HostWire.bool(data);
                 ArrayList<GameMenuItem> items = readGameMenu(data, 0, new int[]{0});
                 if (data.hasRemaining()) throw new IOException("Menu payload has trailing bytes");
                 if (gameMenuButton == null) {
@@ -2275,59 +2434,24 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
         }
     }
 
-    private static int messageWord(ByteBuffer buffer) throws IOException {
-        if (buffer.remaining() < 4) throw new IOException("消息列表数据被截断");
-        return buffer.getInt();
-    }
-    private static int messageCount(ByteBuffer buffer, int limit) throws IOException {
-        int count = messageWord(buffer);
-        if (count < 0 || count > limit) throw new IOException("消息列表数据超出范围");
-        return count;
-    }
-    private static String messageString(ByteBuffer buffer) throws IOException {
-        int length = messageCount(buffer, 64 * 1024 * 1024);
-        if (length > buffer.remaining()) throw new IOException("消息列表文字被截断");
-        byte[] text = new byte[length];
-        buffer.get(text);
-        return new String(text, StandardCharsets.UTF_8);
+    private static int messageWord(ByteBuffer buffer) throws IOException { return HostWire.word(buffer); }
+    private static int messageCount(ByteBuffer buffer, int limit) throws IOException { return HostWire.count(buffer, limit); }
+    private static String messageString(ByteBuffer buffer) throws IOException { return HostWire.text(buffer); }
+    private static ArrayList<MessageListData> decodeInspectors(byte[] bytes, boolean scenes) throws IOException {
+        ArrayList<HostWire.View> decoded = HostWire.inspectors(bytes, scenes);
+        ArrayList<MessageListData> views = new ArrayList<>(decoded.size());
+        for (HostWire.View view : decoded) {
+            ArrayList<MessageRow> rows = new ArrayList<>(view.rows.size());
+            for (HostWire.Row row : view.rows) rows.add(new MessageRow(row.input, row.name, row.text));
+            views.add(new MessageListData(view.task, view.kind, view.visible, rows));
+        }
+        return views;
     }
     private static ArrayList<MessageListData> decodeMessageLists(byte[] bytes) throws IOException {
-        if (bytes.length > 64 * 1024 * 1024) throw new IOException("消息列表过大");
-        ByteBuffer buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
-        int count = messageCount(buffer, 4096);
-        ArrayList<MessageListData> views = new ArrayList<>(count);
-        for (int index = 0; index < count; index++) {
-            int task = messageWord(buffer);
-            boolean visible = messageWord(buffer) != 0;
-            int rows = messageCount(buffer, 1000000);
-            ArrayList<MessageRow> items = new ArrayList<>(rows);
-            for (int row = 0; row < rows; row++) {
-                items.add(new MessageRow(messageWord(buffer), messageString(buffer), messageString(buffer)));
-            }
-            views.add(new MessageListData(task, visible, items));
-        }
-        if (buffer.hasRemaining()) throw new IOException("消息列表包含多余数据");
-        return views;
+        return decodeInspectors(bytes, false);
     }
-
     private static ArrayList<MessageListData> decodeSceneTools(byte[] bytes) throws IOException {
-        if (bytes.length > 64 * 1024 * 1024) throw new IOException("场景窗口数据过大");
-        ByteBuffer buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
-        int count = messageCount(buffer, 4096);
-        ArrayList<MessageListData> views = new ArrayList<>(count);
-        for (int index = 0; index < count; index++) {
-            int task = messageWord(buffer), kind = messageWord(buffer);
-            if (kind != 32 && kind != 33) throw new IOException("场景窗口类型无效");
-            boolean visible = messageWord(buffer) != 0;
-            int rows = messageCount(buffer, 3000000);
-            ArrayList<MessageRow> items = new ArrayList<>(rows);
-            for (int row = 0; row < rows; row++) {
-                items.add(new MessageRow(messageWord(buffer), messageString(buffer), messageString(buffer)));
-            }
-            views.add(new MessageListData(task, kind, visible, items));
-        }
-        if (buffer.hasRemaining()) throw new IOException("场景窗口包含多余数据");
-        return views;
+        return decodeInspectors(bytes, true);
     }
 
     private void clearMessageInspectors() {
@@ -2988,10 +3112,11 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
                 return;
             }
             nextFrame = SystemClock.uptimeMillis();
-            if (session != 0 && nativeTickDelay(session, true) < 0) {
+            if (session != 0 && nativeTickDelayNs(session, true) < 0) {
                 stopWithError("恢复游戏时钟失败", new IOException(nativeErrorText()));
                 return;
             }
+            if (running) startFrameWorkHint();
             scheduleFrame();
         });
     }
@@ -3006,6 +3131,7 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
             audioFocusGranted = false;
         }
         if (worker != null) worker.post(() -> {
+            endFrameWorkHint();
             worker.removeCallbacks(frame);
             frameScheduled = false;
             presentedSurface = null;
@@ -3065,6 +3191,7 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
             surfaceNeedsDetach = true;
         }
         presenter.post(() -> {
+            endPresentationWork();
             synchronized (surfaceLock) {
                 detachSurfaceLocked();
             }
@@ -3077,6 +3204,8 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
     }
 
     private void resetPresentationSurface() {
+        endPresentationWork();
+        nextPresentVsyncNs = 0;
         synchronized (surfaceLock) {
             surfaceNeedsDetach = true;
             detachSurfaceLocked();

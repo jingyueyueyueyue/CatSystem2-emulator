@@ -7,7 +7,10 @@ use crate::{
     },
     inflate_exact, read_range, read_u32, trim_ascii,
 };
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 #[path = "fes_snapshot.rs"]
 mod fes_snapshot;
@@ -18,6 +21,37 @@ pub use fes_lookahead::{FesStaticCommand, FesStaticLookahead};
 const MAX_FES_CALL_DEPTH: usize = 128;
 const MAX_FES_BLOCKS: usize = 1_000_000;
 const MAX_FES_LINES: usize = 1_000_000;
+const FES_LINE_CACHE_ENTRIES: usize = 256;
+const FES_LINE_CACHE_BYTES: usize = 256 * 1024;
+
+#[derive(Default)]
+struct FesLineCache {
+    lines: HashSet<Arc<[u8]>>,
+    order: VecDeque<Arc<[u8]>>,
+    bytes: usize,
+}
+
+impl FesLineCache {
+    fn share(&mut self, bytes: &[u8]) -> Arc<[u8]> {
+        if let Some(line) = self.lines.get(bytes) { return Arc::clone(line); }
+        let line: Arc<[u8]> = Arc::from(bytes);
+        let cost = bytes.len() + 4 * size_of::<Arc<[u8]>>();
+        if cost > FES_LINE_CACHE_BYTES { return line; }
+        while self.order.len() >= FES_LINE_CACHE_ENTRIES || self.bytes + cost > FES_LINE_CACHE_BYTES {
+            let Some(old) = self.order.pop_front() else { break; };
+            self.bytes -= old.len() + 4 * size_of::<Arc<[u8]>>();
+            self.lines.remove(old.as_ref());
+        }
+        self.bytes += cost;
+        self.lines.insert(Arc::clone(&line));
+        self.order.push_back(Arc::clone(&line));
+        line
+    }
+}
+
+thread_local! {
+    static FES_LINES: RefCell<FesLineCache> = RefCell::default();
+}
 const MAX_CST_CALL_DEPTH: usize = 128;
 const MAX_CST_CHOICES: usize = 4096;
 
@@ -1081,7 +1115,12 @@ fn parse_macro(line: &[u8]) -> std::result::Result<(Vec<u8>, Vec<u8>), usize> {
 }
 
 fn expand_fes_macros(input: &[u8], macros: &BTreeMap<Vec<u8>, Vec<u8>>) -> Result<Vec<u8>> {
-    let mut output = Vec::with_capacity(input.len());
+    expand_fes_macros_cow(input, macros).map(Cow::into_owned)
+}
+
+fn expand_fes_macros_cow<'a>(input: &'a [u8], macros: &BTreeMap<Vec<u8>, Vec<u8>>) -> Result<Cow<'a, [u8]>> {
+    if macros.is_empty() && input.len() <= super::MAX_SCRIPT_BYTES { return Ok(Cow::Borrowed(input)); }
+    let mut output: Option<Vec<u8>> = None;
     let mut cursor = 0;
     while cursor < input.len() {
         let start = cursor;
@@ -1142,16 +1181,20 @@ fn expand_fes_macros(input: &[u8], macros: &BTreeMap<Vec<u8>, Vec<u8>>) -> Resul
                 None
             };
         let bytes = replacement.map_or(&input[start..cursor], Vec::as_slice);
-        if output
-            .len()
+        if output.as_ref().map_or(start, Vec::len)
             .checked_add(bytes.len())
             .is_none_or(|length| length > super::MAX_SCRIPT_BYTES)
         {
             return Err(scene_error(start, "FES macro expansion exceeds size limit"));
         }
-        output.extend_from_slice(bytes);
+        if replacement.is_some() && output.is_none() {
+            let mut expanded = Vec::with_capacity(input.len());
+            expanded.extend_from_slice(&input[..start]);
+            output = Some(expanded);
+        }
+        if let Some(output) = &mut output { output.extend_from_slice(bytes); }
     }
-    Ok(output)
+    Ok(output.map_or(Cow::Borrowed(input), Cow::Owned))
 }
 
 fn strip_fes_comments(input: &[u8]) -> Result<Vec<u8>> {
@@ -1353,16 +1396,28 @@ fn fes_parameters(input: &[u8]) -> Result<Vec<Vec<u8>>> {
     Ok(words)
 }
 
-fn expand_fes_command_strings(input: &[u8], strings: &BTreeMap<u32, Vec<u8>>) -> Vec<u8> {
+fn expand_fes_command_strings<'a>(input: &'a [u8], strings: &BTreeMap<u32, Vec<u8>>) -> Cow<'a, [u8]> {
     let command = split_fes_condition(input).ok().flatten().map_or(input, |(_, tail)| tail);
     let name = command.split(u8::is_ascii_whitespace).next();
     // Parse the placeholder before expanding prose, which can contain spaces
     // and punctuation that would otherwise be parsed as FES syntax.
     if name == Some(b"saveapend_str") || fes_appended_string(input) {
-        input.to_vec()
+        Cow::Borrowed(input)
     } else {
-        expand_strings(input, strings)
+        expand_strings_cow(input, strings)
     }
+}
+
+fn expand_strings_cow<'a>(input: &'a [u8], strings: &BTreeMap<u32, Vec<u8>>) -> Cow<'a, [u8]> {
+    if input.windows(4).any(|part| part == b"$str") {
+        Cow::Owned(expand_strings(input, strings))
+    } else {
+        Cow::Borrowed(input)
+    }
+}
+
+fn expand_owned_strings(input: Vec<u8>, strings: &BTreeMap<u32, Vec<u8>>) -> Vec<u8> {
+    if input.windows(4).any(|part| part == b"$str") { expand_strings(&input, strings) } else { input }
 }
 
 fn fes_appended_string(input: &[u8]) -> bool {
@@ -1916,7 +1971,7 @@ impl FesInterpreter {
             let Some(block) = self.program.blocks.get(self.block) else {
                 return Err(scene_error(0, "FES current block is invalid"));
             };
-            let Some(line) = block.lines.get(self.pc).cloned() else {
+            let Some(line) = block.lines.get(self.pc) else {
                 if let Some(frame) = self.calls.pop() {
                     self.block = frame.block;
                     self.pc = frame.pc;
@@ -1937,17 +1992,21 @@ impl FesInterpreter {
             {
                 return Err(error.clone());
             }
-            let expanded_strings = expand_fes_command_strings(&line.bytes, &state.strings);
-            let macro_expanded = expand_fes_macros(&expanded_strings, &self.program.macros)?;
-            let mut bytes = macro_expanded.as_slice();
+            let line_offset = line.offset;
+            // A bounded immutable source handle releases the borrow of the
+            // mutable public program before expression/native state changes.
+            let source = FES_LINES.with(|cache| cache.borrow_mut().share(&line.bytes));
+            let expanded_strings = expand_fes_command_strings(&source, &state.strings);
+            let macro_expanded = expand_fes_macros_cow(&expanded_strings, &self.program.macros)?;
+            let mut bytes = macro_expanded.as_ref();
             if let Some((condition, tail)) = split_fes_condition(bytes)? {
-                let condition = expand_strings(condition, &state.strings);
+                let condition = expand_strings_cow(condition, &state.strings);
                 let yes = self.eval(&condition, state)? != 0;
                 if tail.is_empty() {
                     if !yes {
                         self.pc = self.program.blocks[self.block].false_jump[line_index]
                             .ok_or_else(|| {
-                                scene_error(line.offset, "FES if structure is incomplete")
+                                scene_error(line_offset, "FES if structure is incomplete")
                             })?;
                     }
                     continue;
@@ -1959,7 +2018,7 @@ impl FesInterpreter {
             }
             if bytes == b"else" {
                 self.pc = self.program.blocks[self.block].end_jump[line_index]
-                    .ok_or_else(|| scene_error(line.offset, "FES else structure is incomplete"))?;
+                    .ok_or_else(|| scene_error(line_offset, "FES else structure is incomplete"))?;
                 continue;
             }
             if bytes == b"endif" {
@@ -1968,18 +2027,18 @@ impl FesInterpreter {
             if (bytes.first() == Some(&b'$') || bytes.first() == Some(&b'\\'))
                 && !bytes.starts_with(b"$str")
             {
-                self.eval_fallback(&expand_strings(bytes, &state.strings), state)?;
+                self.eval_fallback(&expand_strings_cow(bytes, &state.strings), state)?;
                 continue;
             }
             let arguments = fes_parameters(bytes)?.into_iter()
-                .map(|word| expand_strings(&word, &state.strings)).collect::<Vec<_>>();
+                .map(|word| expand_owned_strings(word, &state.strings)).collect::<Vec<_>>();
             let Some(command) = arguments.first().map(Vec::as_slice) else {
                 continue;
             };
             match command {
                 b"next" | b"call" => {
                     if arguments.len() < 2 {
-                        return Err(scene_error(line.offset, "FES transfer requires one target"));
+                        return Err(scene_error(line_offset, "FES transfer requires one target"));
                     }
                     let target = &arguments[1];
                     let target_block = self
@@ -1996,7 +2055,7 @@ impl FesInterpreter {
                         });
                     if command == b"call" {
                         if self.calls.len() >= MAX_FES_CALL_DEPTH {
-                            return Err(scene_error(line.offset, "FES call stack is too deep"));
+                            return Err(scene_error(line_offset, "FES call stack is too deep"));
                         }
                         self.calls.push(FesCallFrame {
                             block: self.block,
@@ -2013,7 +2072,7 @@ impl FesInterpreter {
                             self.pc = self.program.blocks[self.block].lines.len();
                             continue;
                         }
-                        return Err(scene_error(line.offset, "FES target block does not exist"));
+                        return Err(scene_error(line_offset, "FES target block does not exist"));
                     };
                     if command == b"next" {
                         self.calls.clear();
@@ -2111,7 +2170,7 @@ impl FesInterpreter {
                         .transpose()?
                         .unwrap_or(first);
                     if last == i32::MAX {
-                        return Err(scene_error(line.offset, "clearstrvar range overflows"));
+                        return Err(scene_error(line_offset, "clearstrvar range overflows"));
                     }
                     if first <= last {
                         state.strings.retain(|key, _| {
@@ -2123,7 +2182,7 @@ impl FesInterpreter {
                 }
                 _ => {
                     let event = FesEvent::Command(FesLine {
-                        offset: line.offset,
+                        offset: line_offset,
                         bytes: expand_strings(bytes, &state.strings),
                     });
                     self.command_parameters = Some(arguments);
@@ -3310,6 +3369,54 @@ mod tests {
     use crate::{CstRecord, CstlLocalization, CstlMessage, CstlTable, expression::ExpressionState};
 
     #[test]
+    fn fes_shared_lines_keep_dynamic_strings_macros_and_public_program_edits_live() {
+        let program = FesProgram::from_text(b"#MACRO\nVALUE \"alpha\"\n#START\nVALUE $str1\n").unwrap();
+        let mut interpreter = FesInterpreter::new(program).unwrap();
+        let mut state = ExpressionState::default();
+        for (string, expected) in [(b"one".as_slice(), b"alpha one".as_slice()), (b"two", b"alpha two")] {
+            state.strings.insert(1, string.to_vec());
+            assert!(interpreter.enter_block(b"START"));
+            interpreter.run(&mut state, 8).unwrap();
+            let Some(FesEvent::Command(line)) = interpreter.pending() else { panic!("expected command"); };
+            assert_eq!(line.bytes, expected);
+        }
+        let block = interpreter.position().0;
+        interpreter.program.blocks[block].lines[0].bytes = b"VALUE $str2".to_vec();
+        interpreter.program.macros.insert(b"VALUE".to_vec(), b"beta".to_vec());
+        state.strings.insert(2, b"three".to_vec());
+        assert!(interpreter.enter_block(b"START"));
+        interpreter.run(&mut state, 8).unwrap();
+        let Some(FesEvent::Command(line)) = interpreter.pending() else { panic!("expected command"); };
+        assert_eq!(line.bytes, b"beta three");
+        let offset = interpreter.program.blocks[block].lines[0].offset;
+        let error = crate::ScriptError::InvalidSceneControl { offset, message: "edited diagnostic" };
+        interpreter.program.diagnostics.push(error.clone());
+        assert!(interpreter.enter_block(b"START"));
+        assert_eq!(interpreter.run(&mut state, 8), Err(error));
+    }
+
+    #[test]
+    fn fes_source_sharing_is_bounded_and_unchanged_expansions_borrow() {
+        let mut cache = super::FesLineCache::default();
+        let original = cache.share(b"same source");
+        assert!(std::sync::Arc::ptr_eq(&original, &cache.share(b"same source")));
+        for index in 0..super::FES_LINE_CACHE_ENTRIES * 3 {
+            cache.share(format!("source {index}").as_bytes());
+            assert!(cache.order.len() <= super::FES_LINE_CACHE_ENTRIES);
+            assert!(cache.bytes <= super::FES_LINE_CACHE_BYTES);
+        }
+        let count = cache.order.len();
+        cache.share(&vec![b'x'; super::FES_LINE_CACHE_BYTES]);
+        assert_eq!(cache.order.len(), count);
+        let mut macros = std::collections::BTreeMap::new();
+        macros.insert(b"UNUSED".to_vec(), b"replacement".to_vec());
+        let source = b"button show 1 2";
+        assert!(matches!(super::expand_fes_macros_cow(source, &macros).unwrap(), std::borrow::Cow::Borrowed(_)));
+        assert!(matches!(super::expand_fes_command_strings(source, &std::collections::BTreeMap::new()), std::borrow::Cow::Borrowed(_)));
+        assert_eq!(super::expand_fes_macros_cow(b"\"UNUSED\" UNUSED", &macros).unwrap().as_ref(), b"\"UNUSED\" replacement");
+    }
+
+    #[test]
     fn fes_recovers_premature_endif_only_for_an_orphaned_else() {
         let extra_end = b"#START\nif ($1==0)\n$2=31\nendif\nelse\n$2=42\nendif\nexit $2\n";
         let nested = b"#START\nif ($1==0)\nif (1)\n$2=31\nendif\nelse\n$2=42\nendif\nexit $2\n";
@@ -3511,8 +3618,16 @@ mod tests {
                 b"VALUE \"expanded\""
             ]
         );
-        assert_eq!(program.block(b"START").unwrap().lines[0].bytes, b"expanded");
+        // Source lines remain raw: runtime strings expand before macros.
+        assert_eq!(program.block(b"START").unwrap().lines[0].bytes, b"VALUE");
         assert_eq!(program.expand_macros(b"VALUE").unwrap(), b"expanded");
+        let mut interpreter = FesInterpreter::new(program).unwrap();
+        let mut state = ExpressionState::default();
+        interpreter.run(&mut state, 8).unwrap();
+        match interpreter.pending() {
+            Some(FesEvent::Command(line)) => assert_eq!(line.bytes, b"expanded"),
+            other => panic!("unexpected FES event: {other:?}"),
+        }
     }
 
     #[test]
@@ -3774,7 +3889,9 @@ mod tests {
 
     #[test]
     fn cst_text_parser_preserves_controls_and_multibyte_bytes() {
-        let tokens = parse_cst_text(b"A\\n[base/ruby]\\cFF00;\\@\\x81\x40").unwrap();
+        // Generic control names consume letters; numeric positions require an
+        // explicit 0x prefix for hexadecimal. The final CP932 pair is raw text.
+        let tokens = parse_cst_text(b"A\\n[base/ruby]\\c00FF;\\@\\x0x81;\x81\x40").unwrap();
         assert_eq!(
             tokens,
             vec![
@@ -3786,14 +3903,14 @@ mod tests {
                 },
                 CstTextToken::Control {
                     name: b"c".to_vec(),
-                    value: b"FF00".to_vec(),
+                    value: b"00FF".to_vec(),
                 },
                 CstTextToken::Continue,
                 CstTextToken::Position {
                     axis: b'x',
                     value: 0x81,
                 },
-                CstTextToken::Text(b"@".to_vec()),
+                CstTextToken::Text(b"\x81\x40".to_vec()),
             ]
         );
     }

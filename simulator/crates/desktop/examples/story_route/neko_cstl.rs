@@ -43,7 +43,7 @@ struct ChapterResource {
 }
 
 fn chapter_resource(name: &str) -> Option<ChapterResource> {
-    include_str!("../../src/neko_chapter_resources.txt").lines().find_map(|line| {
+    include_str!("../../../player/src/neko_chapter_resources.txt").lines().find_map(|line| {
         let mut fields = line.split_ascii_whitespace();
         let archive = fields.next()?;
         if fields.next()?.strip_suffix(".cst")? != name {

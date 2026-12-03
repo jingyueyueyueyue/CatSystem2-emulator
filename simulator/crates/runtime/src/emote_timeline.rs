@@ -695,6 +695,39 @@ mod layer_index_tests {
     }
 
     #[test]
+    fn driver_root_overrides_match_materialized_content_and_keep_mesh_borrowed() -> Result<()> {
+        let base = object([
+            ("coord", PsbValue::Integers(vec![2, 3, 4])),
+            ("angle", PsbValue::Integer(15)),
+            ("zx", PsbValue::Number(1.25)),
+            ("mesh", object([("bp", PsbValue::Integers(vec![1; 32]))])),
+        ]);
+        let transform = super::super::CpuDriverTransform::new([10.0, -3.0], 1.5, 0.75)?;
+        for interpolated in [false, true] {
+            let mut actual = FrameContent::borrowed(&base);
+            let mut expected = FrameContent::borrowed(&base);
+            if interpolated {
+                actual.evaluated.coord = Some([1.25, 2.5, 3.75]);
+                expected.evaluated.coord = actual.evaluated.coord;
+                actual.insert("zx", PsbValue::Number(2.25));
+                expected.insert("zx", PsbValue::Number(2.25));
+            }
+            transform.apply(expected.to_mut())?;
+            actual.apply_driver(transform)?;
+            assert!(std::ptr::eq(actual.borrowed_base().unwrap(), &base));
+            assert!(std::ptr::eq(actual.mesh().unwrap().0, base.get("mesh").unwrap()));
+            assert_eq!(actual.into_value(), expected.into_value());
+        }
+        for coord in [PsbValue::String("invalid".into()), PsbValue::Integers(vec![1, 2])] {
+            let invalid_base = object([("coord", coord)]);
+            let mut actual = FrameContent::borrowed(&invalid_base);
+            let mut expected = invalid_base.clone();
+            assert_eq!(actual.apply_driver(transform), transform.apply(&mut expected));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn layer_metadata_preserves_null_defaults_and_invalid_fields() {
         let layer = object([
             ("type", PsbValue::Null),
@@ -853,6 +886,14 @@ impl<'a> FrameContent<'a> {
         self.base.get(key).and_then(PsbValue::text)
     }
 
+    /// Keep the PSB tree and mesh borrowed when the driver overrides root properties.
+    pub(super) fn apply_driver(&mut self, transform: super::CpuDriverTransform) -> Result<()> {
+        let (coord, scalars) = transform.evaluate(self.evaluated.coord, |key| self.get(key))?;
+        self.evaluated.coord = Some(coord);
+        for (key, value) in scalars { self.insert(key, PsbValue::Number(f64::from(value))); }
+        Ok(())
+    }
+
     pub(super) fn to_mut(&mut self) -> &mut PsbValue {
         let base = self.base.to_mut();
         let evaluated = std::mem::take(&mut self.evaluated);
@@ -877,6 +918,12 @@ impl<'a> FrameContent<'a> {
     }
 
     fn insert(&mut self, key: &'static str, value: PsbValue) {
+        if let Some(slot) = self.evaluated.scalars.iter_mut()
+            .flatten().find(|(name, _)| *name == key)
+        {
+            slot.1 = value;
+            return;
+        }
         *self.evaluated.scalars.iter_mut().find(|slot| slot.is_none()).expect("interpolated scalar slot") = Some((key, value));
     }
 }

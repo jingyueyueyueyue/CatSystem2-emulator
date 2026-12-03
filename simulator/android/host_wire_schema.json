@@ -1,0 +1,94 @@
+{
+  "version": 1,
+  "byte_order": "little",
+  "max_payload_bytes": 67108864,
+  "max_views": 4096,
+  "max_message_rows": 1000000,
+  "max_scene_rows": 3000000,
+  "encoding": "UTF-8-strict",
+  "row": [
+    "input:u32",
+    "name:bytes32",
+    "text:bytes32"
+  ],
+  "message_view": [
+    "task:u32",
+    "visible:bool32",
+    "rows:row[]32"
+  ],
+  "scene_view": [
+    "task:u32",
+    "kind:enum32(32,33)",
+    "visible:bool32",
+    "rows:row[]32"
+  ],
+  "message_lists": [
+    "views:message_view[]32"
+  ],
+  "scene_tools": [
+    "views:scene_view[]32"
+  ],
+  "text_entry": [
+    "request:u64",
+    "maximum:u32",
+    "allow_cancel:bool32",
+    "title:bytes32",
+    "initial:bytes32"
+  ],
+  "cursor_image": [
+    "width:u32",
+    "height:u32-if-width-nonzero",
+    "hot_x:u32-if-width-nonzero",
+    "hot_y:u32-if-width-nonzero",
+    "rgba:remaining"
+  ],
+  "settings_apply": [
+    "pages:settings_page[]32"
+  ],
+  "settings_page": [
+    "resource:u32",
+    "word_count:u32",
+    "reset:bool32",
+    "words:u32[word_count]"
+  ],
+  "window_ui": [
+    "kind:u32",
+    "request:u64",
+    "body:kind-dependent-v1"
+  ],
+  "system_open": [
+    "request:u64",
+    "target:bytes32",
+    "parameters:bytes32",
+    "directory:bytes32",
+    "game_root:bytes32"
+  ],
+  "dialog": [
+    "request:u64",
+    "title:bytes32",
+    "message:bytes32"
+  ],
+  "tweet": [
+    "version:u32(1)",
+    "request:u64",
+    "task:u32",
+    "operation:u32",
+    "body:versioned-tweet-protocol"
+  ],
+  "general_caption": [
+    "text:remaining-utf8"
+  ],
+  "settings_font_preview": [
+    "width:u32",
+    "height:u32",
+    "rgba:remaining"
+  ],
+  "source_bindings": {
+    "simulator/crates/android/src/lib.rs": "5b27262a6d945b97d941a3309e2f4dd734a5270937c45bd793dd8d5e06407e71",
+    "simulator/crates/player/src/settings_menu_native.rs": "fff7ac3fb90a857c04db76c5c4976e0102a979fd1b00f4d1e5c47a6141be2bba",
+    "simulator/crates/player/src/tweet_host.rs": "5e35280843465ed9aee1f28b12ae2ed191dab966b6168940980705297defdbc0",
+    "simulator/android/app/src/main/java/org/catsystem2/player/PlayerEngineActivity.java": "9b19f6da03bed3b56ad31763ad05800e30218b2e5c02497843480e81ff30e113",
+    "simulator/android/app/src/main/java/org/catsystem2/player/AndroidTweetHost.java": "0870b3d6f47de35c331c5c391104635cf1d94fbc6b453446a7947be4a1cc615d",
+    "simulator/android/app/src/main/kotlin/org/catsystem2/player/PlayerActivity.kt": "fce276066b71e39bd6b7889ce6d423841a4a681348f023ff167a30d3b4ad58ea"
+  }
+}

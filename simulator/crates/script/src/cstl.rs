@@ -225,8 +225,10 @@ mod tests {
         );
         assert_eq!(
             localization.option_bytes(2, 0, b"fallback"),
-            "选择一".as_bytes()
+            b"fallback"
         );
+        let chinese = CstlLocalization::new(table(), Some("zh"), None);
+        assert_eq!(chinese.option_bytes(2, 0, b"fallback"), "选择一".as_bytes());
         assert_eq!(localization.option_bytes(2, 2, b"fallback"), b"fallback");
         assert_eq!(localization.name_bytes(1, b"fallback"), b"");
         assert_eq!(localization.content_bytes(0, 2, b"fallback"), b"");

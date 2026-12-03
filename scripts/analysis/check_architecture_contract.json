@@ -1,0 +1,921 @@
+{
+  "schema": "cs2-architecture-registry/v1",
+  "purpose": "Static ownership and evidence registration only; this does not establish semantic equivalence.",
+  "logging_host_fields": {
+    "observation": "ObservationBorrow<'a>",
+    "execution": "ExecutionBorrow<'a>",
+    "storage": "StorageBorrow<'a>",
+    "scene": "SceneBorrow<'a>",
+    "media": "MediaBorrow<'a>",
+    "resources": "&'a ResourceIndex",
+    "data_services": "&'a mut data_services::DataServices"
+  },
+  "engine_identity_table": "simulator/crates/runtime/src/engine_identity_quirks.rs",
+  "evidence_tables": [
+    "simulator/crates/runtime/src/engine_identity_quirks.rs",
+    "simulator/crates/runtime/src/engine_quirks.rs",
+    "simulator/crates/runtime/src/engine_declared_quirks.rs",
+    "simulator/crates/runtime/src/resource_patch_profiles.rs",
+    "simulator/crates/runtime/src/game_patch_manifest.rs"
+  ],
+  "resource_evidence": [],
+  "unwrap_panic_exemptions": [
+    {
+      "path": "simulator/crates/player/src/gpu_emote_mesh.rs",
+      "statement_sha256": "5aefb35ef9da74cb4eb2f80258175fb2716f1917c42bc5802d1d94434369d270",
+      "statement": "shelves.last_mut().unwrap()\n        }",
+      "occurrences": 1,
+      "reason": "This branch pushes a CoverageShelf to the same vector immediately before taking its mutable tail. Updating the separate used extent cannot remove that shelf."
+    },
+    {
+      "path": "simulator/crates/player/src/gpu_emote_mesh.rs",
+      "statement_sha256": "fcf57bfda71b270cf39ec93525d5526dcfe7948acc34f641d4a0f6ac94259cc5",
+      "statement": "view: self.coverage_view.as_ref().unwrap(), depth_slice: None, resolve_target: None,\n                        ops: wgpu::Operations {",
+      "occurrences": 1,
+      "reason": "The ordered recording branch runs only when packed commands are absent. The pose constructor sets coverage_view to Some from the ensured legacy coverage texture in that same branch."
+    },
+    {
+      "path": "simulator/crates/player/src/gpu_emote_mesh.rs",
+      "statement_sha256": "d6290cd2697d9cd05db43b3221481ccd33688f89786ac6e48f214af05839c9b6",
+      "statement": "pass.set_bind_group(0, self.composite_binding.as_ref().unwrap(), &[run.command_offset]);",
+      "occurrences": 1,
+      "reason": "The ordered recording branch runs only when packed commands are absent. The pose constructor creates the composite bind group and stores Some in that same branch."
+    },
+    {
+      "path": "simulator/crates/player/src/gpu_emote_mesh.rs",
+      "statement_sha256": "1e43eb1c9b91e11a0cea58547c5894db4ac2fcbca77b104d8bd5d3266b3de792",
+      "statement": "self.pending.lock().unwrap().batch.is_some()\n    }",
+      "occurrences": 1,
+      "reason": "The private mesh submission mutex can be poisoned only after a panic while holding its queue state. Seal and flush already stop on poison. Continuing the batch after such an unwind could consume or release upload slots whose submission and fence state is unknown."
+    },
+    {
+      "path": "simulator/crates/player/src/gpu_emote_mesh.rs",
+      "statement_sha256": "92349ecb4e0ce1577eda963ba823dcdc7d224ff41fc84218b67946b0d84318db",
+      "statement": "=> batch,\n                            GpuSubmitWork::Atlas(_) => unreachable!(),\n                        }",
+      "occurrences": 1,
+      "reason": "try_send returns ownership of the exact request on Full or Disconnected. The request here was constructed locally as GpuSubmitWork::Mesh, so the Atlas variant cannot be returned."
+    },
+    {
+      "path": "simulator/crates/player/src/gpu_emote_mesh.rs",
+      "statement_sha256": "5b4d5d023843b5d266b258a34620f8aeb064ac1b69592eb3d316dc0c3a7cd96b",
+      "statement": "let mut pending = self.pending.lock().unwrap();",
+      "occurrences": 1,
+      "reason": "The private mesh submission mutex can be poisoned only after a panic while holding its queue state. Seal and flush already stop on poison. Admission cannot reuse upload slots when an unwind may have interrupted submission or fence registration."
+    },
+    {
+      "path": "simulator/crates/player/src/gpu_emote_mesh.rs",
+      "statement_sha256": "082b4752f96291f0cbaa3cf71768ebec0eb6e27ce8bb636318fb747ba136817a",
+      "statement": "let entry = self.index_cache.remove(index).unwrap();",
+      "occurrences": 1,
+      "reason": "The removal index comes from position on the same exclusively borrowed index deque, with no intervening mutation."
+    },
+    {
+      "path": "simulator/crates/player/src/gpu_emote_mesh.rs",
+      "statement_sha256": "b44af283122fad79de264e64fd39d43f334a6e01ce082d88c371acb93ca3b434",
+      "statement": ").max().unwrap().next_power_of_two();",
+      "occurrences": 1,
+      "reason": "The planner returns no plan for empty inputs. Its single-page path returns exactly one page, and its multi-page path only returns Some after placing all of the nonempty input in at least one page."
+    },
+    {
+      "path": "simulator/crates/player/src/gpu_emote_mesh.rs",
+      "statement_sha256": "31f20a711109d01848d84b7bb3a9ef5708967d01c6f7da10cdd2b32a73409b76",
+      "statement": "words.push(page.atlases.iter().position(|&slot| slot == atlas_indices[draw_index]).unwrap() as u32);",
+      "occurrences": 1,
+      "reason": "The planner inserts the atlas of every run it assigns to a page. Reused plans require matching atlas indices and the rebuilt plan uses the current binding_indices, so the page contains this run's atlas."
+    },
+    {
+      "path": "simulator/crates/player/src/gpu_emote_mesh.rs",
+      "statement_sha256": "c7171f204539bde789bca00ce39b80a9b69b3cf1478ab22fcaabbc053c6cdcb9",
+      "statement": "words.resize(offsets.last().copied().unwrap() as usize / 4 + binding_words, 0);",
+      "occurrences": 1,
+      "reason": "Every successful packed plan contains at least one page. The loop appends one aligned offset per page before the final resize."
+    },
+    {
+      "path": "simulator/crates/player/src/gpu_emote_mesh.rs",
+      "statement_sha256": "14bfc70eb2fc9a6322f5817d70c77488e4f318a14cdb08c90a71aaa292c742f8",
+      "statement": "let entry = self.coverage.remove(best).unwrap();",
+      "occurrences": 1,
+      "reason": "The best index is selected by enumerating the same exclusively borrowed coverage deque, with no intervening mutation."
+    },
+    {
+      "path": "simulator/crates/player/src/gpu_emote_mesh.rs",
+      "statement_sha256": "bf2dc3c0b7a3aecfe9be1b3e9506a5630fd72e17466eaa992b582c46b31a0fd8",
+      "statement": "let (texture, view) = self.coverage.pop_front().unwrap();",
+      "occurrences": 1,
+      "reason": "packed_capacity clamps both axes to at most 2048, so the new area never exceeds the 2048 by 2048 page budget. Retained area is the sum of the deque's entries. Either eviction predicate therefore requires a nonempty deque."
+    },
+    {
+      "path": "simulator/crates/player/src/gpu_emote_mesh.rs",
+      "statement_sha256": "ada7e0df0aea8d77272a65acb924fc7b6286c8db5b30b781b31a44256dbb4435",
+      "statement": "let coverage = &self.coverage.back().unwrap().1;",
+      "occurrences": 1,
+      "reason": "The sole caller invokes ensure_coverage before requesting the binding. That function moves an existing match to the tail or allocates and pushes a new one, and no removal occurs between those calls."
+    },
+    {
+      "path": "simulator/crates/player/src/gpu_emote_mesh.rs",
+      "statement_sha256": "1d2a2fc6fdb442eb692a953c09a9f7ad941942c5d2b753689f28679586a41146",
+      "statement": "let entry = self.composite_bindings.remove(position).unwrap();",
+      "occurrences": 1,
+      "reason": "The removal position comes from the same exclusively borrowed composite binding deque, with no intervening mutation."
+    },
+    {
+      "path": "simulator/crates/player/src/gpu_emote_mesh.rs",
+      "statement_sha256": "0457495e9d9019d3856556e2fede391abc589148bb3c7770e752d5fc3c71ace2",
+      "statement": "let entry = self.atlas_bindings.remove(position).unwrap();",
+      "occurrences": 1,
+      "reason": "The removal position comes from the same exclusively borrowed atlas binding deque, with no intervening mutation."
+    },
+    {
+      "path": "simulator/crates/player/src/gpu_emote_mesh.rs",
+      "statement_sha256": "a4bf41c09bac086ca84d1a81e1149da0fb20284e5a7aefe7b2c3f77fad8b9041",
+      "statement": "second_region_x = mesh.coverage.as_ref().unwrap().0.width() - mesh.coverage_region_width;",
+      "occurrences": 1,
+      "reason": "ensure_coverage returns the existing compatible legacy coverage texture or creates and stores a new one before the width access. The stored region width is at most that texture's width."
+    },
+    {
+      "path": "simulator/crates/player/src/gpu_emote_mesh.rs",
+      "statement_sha256": "d20e2a25961c67ff34fdcb81d7d3db902ac3ec4ca7415eba5e95efdcf9b9625e",
+      "statement": "let packed = mesh.packed.as_mut().unwrap();",
+      "occurrences": 1,
+      "reason": "Planning produces no packed work when mesh.packed is None. Nothing clears the packed renderer between planning and this accepted plan's encode branch."
+    },
+    {
+      "path": "simulator/crates/player/src/gpu_emote_mesh.rs",
+      "statement_sha256": "2d05c368a043151f9977e7a96aa6ec7a8c12fa36928fc3d38aa9193495b5654e",
+      "statement": "let (texture, coverage) = packed.coverage.back().unwrap();",
+      "occurrences": 1,
+      "reason": "ensure_coverage always moves an existing compatible attachment to the tail or pushes a newly allocated attachment. The tail access follows immediately."
+    },
+    {
+      "path": "simulator/crates/player/src/gpu_emote_mesh.rs",
+      "statement_sha256": "38183a69044f63ff3607ae89b1f882c259be8b3520a996439a201f21bc5864a1",
+      "statement": "let (texture, coverage) = mesh.coverage.as_ref().unwrap();",
+      "occurrences": 1,
+      "reason": "The same local packed None selector ensured legacy coverage above. Preparing the separate upload slot and stencil never drops mesh.coverage before constructing the ordered composition binding."
+    },
+    {
+      "path": "simulator/crates/player/src/gpu_raster.rs",
+      "statement_sha256": "2e0b6ea490af87b6e0ab0ce2b8a966f698fdeb3a7ca31e6bb54de776daf55101",
+      "statement": "let compute = pass.as_mut().unwrap();",
+      "occurrences": 1,
+      "reason": "The loop creates and stores a compute pass immediately above whenever the option is empty. The pass is only taken after the current dispatch completes."
+    },
+    {
+      "path": "simulator/crates/player/src/gpu_raster_present.rs",
+      "statement_sha256": "ec4e8a6a17f407ebdb14819b017ce7a6e749049142b23a5c012021f60308458a",
+      "statement": "cache.remove(index).unwrap()\n    }",
+      "occurrences": 1,
+      "reason": "The removal index is the matching position from the same exclusively borrowed presentation binding deque, with no intervening mutation."
+    },
+    {
+      "path": "simulator/crates/player/src/gpu_raster_present.rs",
+      "statement_sha256": "ce8bea0b1c604a623531fa18b50d50b705fb3ca7e1296324300d7b620e793961",
+      "statement": "&cache.back().unwrap().1\n}",
+      "occurrences": 1,
+      "reason": "Both cache paths produce an entry and the preceding push_back inserts it. The returned reference uses that deque before any subsequent mutation."
+    },
+    {
+      "path": "simulator/crates/desktop/src/window_renderer.rs",
+      "statement_sha256": "521483facdc99f23db8c75872b637bee97b4d1eabc774695dc1917d24ca9e344",
+      "statement": "let gpu = self.fallback.as_mut().unwrap();",
+      "occurrences": 1,
+      "reason": "Fallback is constructed successfully in the immediately preceding is_none branch; WindowGpu::new errors return with ?, and no operation clears this field before access."
+    },
+    {
+      "path": "simulator/crates/player/src/backlog_native.rs",
+      "statement_sha256": "8297065c6d869d49f10df75dd83182f3277cf47b6444221b267df97e6eeeb132",
+      "statement": "self.storage.backlogs.get_mut(&handle).unwrap().append_with_tips(\n                    &source, input, &name, &text,\n                    read_u32(args, 20)?, read_u32(args, 24)?,\n                    if index == 698 {",
+      "occurrences": 1,
+      "reason": "The native validates this nonzero backlog handle before dispatch (or import validates/clears it before reading CST data); formatting/resource decoding does not remove backlog entries and the mutable host is exclusively borrowed."
+    },
+    {
+      "path": "simulator/crates/player/src/backlog_native.rs",
+      "statement_sha256": "791c1b2116d5f2c9ba2d541b0cc1f79dcb5e563133bc9e18cb88b70774232633",
+      "statement": "785 => self.storage.backlogs.get_mut(&handle).unwrap().set_limit(read_u32(args, 4)?),\n            876 => self.storage.backlogs.get_mut(&handle).unwrap().clear(),\n            _ => return Err(cs2_script::ScriptError::UnimplementedNativeCall {",
+      "occurrences": 2,
+      "reason": "The native validates this nonzero backlog handle before dispatch (or import validates/clears it before reading CST data); formatting/resource decoding does not remove backlog entries and the mutable host is exclusively borrowed."
+    },
+    {
+      "path": "simulator/crates/player/src/backlog_native.rs",
+      "statement_sha256": "2629a61226f4937fbc52a863b236888b10564439361210c3d81e18c8e56e1dc0",
+      "statement": "let backlog = self.storage.backlogs.get_mut(&handle).unwrap();",
+      "occurrences": 1,
+      "reason": "The native validates this nonzero backlog handle before dispatch (or import validates/clears it before reading CST data); formatting/resource decoding does not remove backlog entries and the mutable host is exclusively borrowed."
+    },
+    {
+      "path": "simulator/crates/player/src/canvas_native.rs",
+      "statement_sha256": "d4cc14d54141f11deefab47177df154b5f8ff6d06fa11e7e93f49b7e9d05587b",
+      "statement": "let canvas = self.scene.canvas.as_mut().unwrap();",
+      "occurrences": 1,
+      "reason": "canvas_native returns before dispatch when scene.canvas is None. These tile/read/preparation branches do not replace the canvas; GPU transfer failures remain propagated by try_pixels/zero_tile."
+    },
+    {
+      "path": "simulator/crates/player/src/canvas_native.rs",
+      "statement_sha256": "ac0a763e05430836af6b3e3618ee9b1257aa92ad18cc083914849c2e17013b41",
+      "statement": "self.scene.canvas.as_ref().unwrap().try_pixels()?;",
+      "occurrences": 1,
+      "reason": "canvas_native returns before dispatch when scene.canvas is None. These tile/read/preparation branches do not replace the canvas; GPU transfer failures remain propagated by try_pixels/zero_tile."
+    },
+    {
+      "path": "simulator/crates/player/src/canvas_native.rs",
+      "statement_sha256": "49429af8b87a24f16a63631399dd8c3bac6dcbdbbf215dba200ada60ad82279e",
+      "statement": "zero_tile(\n                                            self.scene.canvas.as_mut().unwrap(),\n                                            (column as u32).wrapping_mul(state.tile[0]),\n                                            (row as u32).wrapping_mul(state.tile[1]),\n                                            state.tile,\n                                        )?;",
+      "occurrences": 1,
+      "reason": "canvas_native returns before dispatch when scene.canvas is None. These tile/read/preparation branches do not replace the canvas; GPU transfer failures remain propagated by try_pixels/zero_tile."
+    },
+    {
+      "path": "simulator/crates/player/src/cst_context_native.rs",
+      "statement_sha256": "a8d12dfb5b102e8a441bbfe65496a495e988e7ed6644c3eabacd80f6af9f8127",
+      "statement": "let destination = self.storage.cst_contexts.get_mut(&destination).unwrap();",
+      "occurrences": 1,
+      "reason": "This CST native validates the handle using get/contains_key before the selected mutation; history/localization preparation and resource reads do not delete contexts. trim_cst_snapshots is private and reached through that validated native gate."
+    },
+    {
+      "path": "simulator/crates/player/src/cst_context_native.rs",
+      "statement_sha256": "58f2b3de8c5998679dc547a21c941b811d740156d53a90ddba38efe3995085ba",
+      "statement": "self.storage.cst_contexts.get_mut(&handle).unwrap().history = history;",
+      "occurrences": 1,
+      "reason": "This CST native validates the handle using get/contains_key before the selected mutation; history/localization preparation and resource reads do not delete contexts. trim_cst_snapshots is private and reached through that validated native gate."
+    },
+    {
+      "path": "simulator/crates/player/src/cst_context_native.rs",
+      "statement_sha256": "0b7a521e2c39c0a3de5ade9dfeeb8611b98ed37dd6ca47396b0dffd3fba9e4c0",
+      "statement": "if let Some(last) = self.storage.cst_contexts.get_mut(&handle).unwrap().history.last_mut() {",
+      "occurrences": 1,
+      "reason": "This CST native validates the handle using get/contains_key before the selected mutation; history/localization preparation and resource reads do not delete contexts. trim_cst_snapshots is private and reached through that validated native gate."
+    },
+    {
+      "path": "simulator/crates/player/src/cst_context_native.rs",
+      "statement_sha256": "933cc7e12fbb977b0569e4c44d7487f10e9d368b82c72cbad9b6c783c887a6b8",
+      "statement": "self.storage.cst_contexts.get_mut(&handle).unwrap().localization = Some(table);",
+      "occurrences": 1,
+      "reason": "This CST native validates the handle using get/contains_key before the selected mutation; history/localization preparation and resource reads do not delete contexts. trim_cst_snapshots is private and reached through that validated native gate."
+    },
+    {
+      "path": "simulator/crates/player/src/cst_context_native.rs",
+      "statement_sha256": "87f6d19cb8b0beb7bad0cbccb0a8d8e9627ec692961b68fad0210d9ec3367a2a",
+      "statement": "let context = self.storage.cst_contexts.get_mut(&handle).unwrap();",
+      "occurrences": 3,
+      "reason": "This CST native validates the handle using get/contains_key before the selected mutation; history/localization preparation and resource reads do not delete contexts. trim_cst_snapshots is private and reached through that validated native gate."
+    },
+    {
+      "path": "simulator/crates/player/src/emote_native.rs",
+      "statement_sha256": "8710d57aeb7654fed76da249e5610496189dbb82568b065cb5f1b203f6c73f30",
+      "statement": "if tasks.iter().all(|&task| self.pose_jobs.as_ref().unwrap().scene_ready(task)) {",
+      "occurrences": 1,
+      "reason": "prepare_scene_poses creates pose_jobs before dispatch and calls the private interactive installer only afterwards; processing a pose never takes/removes the scheduler. A Ready sampled pose can only be inserted while sampled_scene_tick and pose_jobs are Some."
+    },
+    {
+      "path": "simulator/crates/player/src/emote_native.rs",
+      "statement_sha256": "1bd06b4bdc4cecbca5965217e22640957a9633a6f057ea3bac467b8cdb39a628",
+      "statement": "ordered.sort_by_key(|&task| self.pose_jobs.as_ref().unwrap().has_displayed(task));",
+      "occurrences": 1,
+      "reason": "prepare_scene_poses creates pose_jobs before dispatch and calls the private interactive installer only afterwards; processing a pose never takes/removes the scheduler. A Ready sampled pose can only be inserted while sampled_scene_tick and pose_jobs are Some."
+    },
+    {
+      "path": "simulator/crates/player/src/emote_native.rs",
+      "statement_sha256": "72df8f6cf03f7d7a2d11abac2388dbfc25adee4e3608cd2878ad26f51d35c68f",
+      "statement": "let allow_background = ordered.first()\n            .is_some_and(|&task| self.pose_jobs.as_ref().unwrap().has_displayed(task));",
+      "occurrences": 1,
+      "reason": "The only caller, preflight_scene_pose_jobs, returns early when there is no scheduler. Its work and the preceding sort leave pose_jobs installed on the exclusively borrowed host."
+    },
+    {
+      "path": "simulator/crates/player/src/emote_native.rs",
+      "statement_sha256": "69ef15ca06b530ee888602fea5a8ab5574e05f4642053b06bb59ef5e57ed79da",
+      "statement": "let Some(pose) = self.pose_jobs.as_mut().unwrap().take_interactive_ready(task) else {",
+      "occurrences": 1,
+      "reason": "prepare_scene_poses creates pose_jobs before dispatch and calls the private interactive installer only afterwards; processing a pose never takes/removes the scheduler. A Ready sampled pose can only be inserted while sampled_scene_tick and pose_jobs are Some."
+    },
+    {
+      "path": "simulator/crates/player/src/emote_native.rs",
+      "statement_sha256": "cee17a99d969a5dbcf46b60372bea6d4c136bfea08fc25ba9d808ab2e72d0bc5",
+      "statement": "self.pose_jobs.as_mut().unwrap().restore_ready(task, pose);",
+      "occurrences": 1,
+      "reason": "prepare_scene_poses creates pose_jobs before dispatch and calls the private interactive installer only afterwards; processing a pose never takes/removes the scheduler. A Ready sampled pose can only be inserted while sampled_scene_tick and pose_jobs are Some."
+    },
+    {
+      "path": "simulator/crates/player/src/emote_native.rs",
+      "statement_sha256": "53d14ee4b26281982e110984b4c5745bc780fc76c4622134093acbe11b225296",
+      "statement": "self.pose_jobs.as_mut().unwrap().record_render(task, tick, pose, &frame, Some(source));",
+      "occurrences": 1,
+      "reason": "prepare_scene_poses creates pose_jobs before dispatch and calls the private interactive installer only afterwards; processing a pose never takes/removes the scheduler. A Ready sampled pose can only be inserted while sampled_scene_tick and pose_jobs are Some."
+    },
+    {
+      "path": "simulator/crates/player/src/emote_native.rs",
+      "statement_sha256": "d479ebe8a1fb1404b3869c83635ecd43a1aceef03160e0b22a47411cf40a533e",
+      "statement": "self.pose_jobs.as_mut().expect(\"pose scheduler during composition\")\n                        .record_render(task, sampled_tick.expect(\"sampled scene tick\"), pose, &frame, None);",
+      "occurrences": 1,
+      "reason": "prepare_scene_poses creates pose_jobs before dispatch and calls the private interactive installer only afterwards; processing a pose never takes/removes the scheduler. A Ready sampled pose can only be inserted while sampled_scene_tick and pose_jobs are Some."
+    },
+    {
+      "path": "simulator/crates/player/src/fes_image_cache.rs",
+      "statement_sha256": "1cbd7ff495d50eae93b9da7cf9ba6dce8a784ef2c1d2c4e8eeee79e1e4126711",
+      "statement": "let mut source = self.sources.remove(index).expect(\"existing HG cache source\");",
+      "occurrences": 1,
+      "reason": "The removal index comes from position on the same exclusively borrowed VecDeque immediately before removal, with no intervening structural mutation; matching decoded frames are then moved to the recent end."
+    },
+    {
+      "path": "simulator/crates/player/src/fes_image_cache.rs",
+      "statement_sha256": "46f2a637d5b7db12d92af2d3df51c862e2d02d6bb9184ec419a22923467326f6",
+      "statement": "let cached = source.frames.remove(index).unwrap();",
+      "occurrences": 1,
+      "reason": "The removal index comes from position on the same exclusively borrowed VecDeque immediately before removal, with no intervening structural mutation; matching decoded frames are then moved to the recent end."
+    },
+    {
+      "path": "simulator/crates/player/src/fes_image_source.rs",
+      "statement_sha256": "60b6ab09a0685046e14aab56a9215773f2ef98933277083d1331c3aff581d49a",
+      "statement": "host.scene.image_resources.get_mut(&handle).unwrap().references = remaining;",
+      "occurrences": 1,
+      "reason": "A previous DIFIMAGE handle is validated when remaining reference count is computed; this else branch is only entered for a retained nonzero reference. Source reassignment does not release that handle before this store."
+    },
+    {
+      "path": "simulator/crates/player/src/fes_log_remake.rs",
+      "statement_sha256": "54183388b3e090da31919caa73cc750c778c60def3602e08560b37daf8c07e28",
+      "statement": "host.storage.backlogs.get_mut(&handle).unwrap().replace_remade_rows(rows, names.into_iter().collect())?;",
+      "occurrences": 1,
+      "reason": "The backlog handle is validated at remake entry and rows are prepared without mutating/removing backlog storage; only the final validated replacement mutates that backlog."
+    },
+    {
+      "path": "simulator/crates/player/src/fes_tasks.rs",
+      "statement_sha256": "9a04debfce8ca648b60ef836152a5ebc439a11636b0cc2f85ddcc705c4f69049",
+      "statement": "self.scene.scene_nodes.get_mut(&id).unwrap().initialized = true;",
+      "occurrences": 1,
+      "reason": "The direct-FES initialization inserts this exact scene node immediately above. The FES data receiver separately returns None unless the reachable target node exists with kind 34; no node removal occurs before accessing parameters."
+    },
+    {
+      "path": "simulator/crates/player/src/fes_tasks.rs",
+      "statement_sha256": "dbe62122c43c728584239021c821be00f753836db53a18b904d70d795976d8e5",
+      "statement": "let parameters = &mut self.scene.scene_nodes.get_mut(&target).unwrap().fes_parameters;",
+      "occurrences": 1,
+      "reason": "The direct-FES initialization inserts this exact scene node immediately above. The FES data receiver separately returns None unless the reachable target node exists with kind 34; no node removal occurs before accessing parameters."
+    },
+    {
+      "path": "simulator/crates/player/src/frame_effects.rs",
+      "statement_sha256": "64b45db353e9d19efdadd593df7938a226f1dfc3d102fe28184b97928e6b4197",
+      "statement": "let image = resample::resize_surface(&levels.last().unwrap().image, size, None,\n            task.scale_profile.context(\"frame effect scaling needs an identified PE descriptor\")?)?;",
+      "occurrences": 1,
+      "reason": "The level chain is seeded with the source image before this loop and only appended to. The last image therefore exists; resize/size/profile failures propagate as Result."
+    },
+    {
+      "path": "simulator/crates/player/src/gpu_effekseer.rs",
+      "statement_sha256": "1f70f9389f2dcb92cd23bb38b1e3efe6582086c8bd3c24a3625bdbac168d7d70",
+      "statement": "let entry = self.textures.remove(at).unwrap();",
+      "occurrences": 1,
+      "reason": "Effect pipeline initialization succeeds before draw dispatch. Texture cache removal uses its just-found position; paired group/bounds vectors are initialized together; mapped receipt storage is exactly 8 bytes after a successful map. Nonzero uploads carry validated nonempty triangle/tile/index payloads."
+    },
+    {
+      "path": "simulator/crates/player/src/gpu_effekseer.rs",
+      "statement_sha256": "849117fbd930e965660a05765a128ff401bfd272ec1228ba29f2db3c729f8c48",
+      "statement": "let group = groups.last_mut().unwrap();",
+      "occurrences": 1,
+      "reason": "Effect pipeline initialization succeeds before draw dispatch. Texture cache removal uses its just-found position; paired group/bounds vectors are initialized together; mapped receipt storage is exactly 8 bytes after a successful map. Nonzero uploads carry validated nonempty triangle/tile/index payloads."
+    },
+    {
+      "path": "simulator/crates/player/src/gpu_effekseer.rs",
+      "statement_sha256": "4fb73b9f2fd4e783bd6d6eae7f57265b20c696b2d8f737dec8760e224bb2f2a3",
+      "statement": "let group_bounds = bounds.last_mut().unwrap();",
+      "occurrences": 1,
+      "reason": "Effect pipeline initialization succeeds before draw dispatch. Texture cache removal uses its just-found position; paired group/bounds vectors are initialized together; mapped receipt storage is exactly 8 bytes after a successful map. Nonzero uploads carry validated nonempty triangle/tile/index payloads."
+    },
+    {
+      "path": "simulator/crates/player/src/gpu_effekseer.rs",
+      "statement_sha256": "cf82f19d95a8d8ce739a5c58d481c4497b3a07e777ecf93741fa4ebc1de45080",
+      "statement": "let effect = self.effekseer.as_mut().unwrap();",
+      "occurrences": 1,
+      "reason": "Effect pipeline initialization succeeds before draw dispatch. Texture cache removal uses its just-found position; paired group/bounds vectors are initialized together; mapped receipt storage is exactly 8 bytes after a successful map. Nonzero uploads carry validated nonempty triangle/tile/index payloads."
+    },
+    {
+      "path": "simulator/crates/player/src/gpu_effekseer.rs",
+      "statement_sha256": "74d795416d6d8646659019fba10ab564de12b8c3a90293a7bd4aebc58b554be0",
+      "statement": "let pool = self.effekseer.as_ref().unwrap().readbacks.clone();",
+      "occurrences": 1,
+      "reason": "Effect pipeline initialization succeeds before draw dispatch. Texture cache removal uses its just-found position; paired group/bounds vectors are initialized together; mapped receipt storage is exactly 8 bytes after a successful map. Nonzero uploads carry validated nonempty triangle/tile/index payloads."
+    },
+    {
+      "path": "simulator/crates/player/src/gpu_effekseer.rs",
+      "statement_sha256": "57c2b3c82df34f892b9a3b7b1f3c0fb0cee562934421010e3ba989890e176906",
+      "statement": "let value = u64::from_le_bytes(bytes[..8].try_into().unwrap());",
+      "occurrences": 1,
+      "reason": "Effect pipeline initialization succeeds before draw dispatch. Texture cache removal uses its just-found position; paired group/bounds vectors are initialized together; mapped receipt storage is exactly 8 bytes after a successful map. Nonzero uploads carry validated nonempty triangle/tile/index payloads."
+    },
+    {
+      "path": "simulator/crates/player/src/gpu_effekseer.rs",
+      "statement_sha256": "298cddc4c2c9fb8479448277aaa0afd2c662a9823b9674a9873e735fd089e264",
+      "statement": "belt.write_buffer(encoder, target, 0, std::num::NonZeroU64::new(bytes.len() as u64).unwrap(), device)\n        .copy_from_slice(bytes);",
+      "occurrences": 1,
+      "reason": "Effect pipeline initialization succeeds before draw dispatch. Texture cache removal uses its just-found position; paired group/bounds vectors are initialized together; mapped receipt storage is exactly 8 bytes after a successful map. Nonzero uploads carry validated nonempty triangle/tile/index payloads."
+    },
+    {
+      "path": "simulator/crates/player/src/gpu_emote.rs",
+      "statement_sha256": "511b63cfdb6e159b2da012800da7e17c74a57fbb3fa83d942cffb3b75a6aa9ad",
+      "statement": "let packed = previous_frame.unwrap().packed_buffer()?;",
+      "occurrences": 1,
+      "reason": "previous_native is derived from previous_frame, so its Some branch proves previous_frame exists. Packed-buffer materialization itself remains fallible and propagates errors."
+    },
+    {
+      "path": "simulator/crates/player/src/gpu_emote_mesh.rs",
+      "statement_sha256": "ca8cdb6e9a5671847f797ac1ff2bc70156e9c567bf4f0b38fe7513c64c96f37e",
+      "statement": "let uploads = self.submitting.take().unwrap().uploads;",
+      "occurrences": 2,
+      "reason": "The outer if let borrows self.submitting as Some; receipt polling does not mutate this owner. Only a successful receipt then takes the same pending submission and its retained upload lease."
+    },
+    {
+      "path": "simulator/crates/player/src/gpu_model_mesh.rs",
+      "statement_sha256": "5b0db832bbd29b8726b040e84759313eab722c99a03c81e1d1335e301e41883c",
+      "statement": "let mesh=self.model_mesh.as_mut().unwrap().as_mut().map_err(|error|anyhow::anyhow!(\"{error}\"))?;",
+      "occurrences": 1,
+      "reason": "model_mesh is populated with Some at first draw and Err is rejected before use. The outer Option is initialized; pipeline/resource errors remain propagated by map_err and ?."
+    },
+    {
+      "path": "simulator/crates/player/src/gpu_native_raster.rs",
+      "statement_sha256": "71f92673e52a7df2388fa6ee8ec044b52c977d0241365a9d2c2c79d93e3288c5",
+      "statement": "uploads.write_buffer(encoder, target, 0, std::num::NonZeroU64::new(bytes.len() as u64).unwrap(),\n            &self.device).copy_from_slice(bytes);",
+      "occurrences": 1,
+      "reason": "upload returns immediately for empty bytes before constructing NonZeroU64. Source-cache removal uses an index obtained from position on that same VecDeque with no intervening mutation."
+    },
+    {
+      "path": "simulator/crates/player/src/gpu_native_raster.rs",
+      "statement_sha256": "4ebf2be7faf07969e1ccb0447976b50fe3f28b0991c477cd55b8c8831ef6b5ac",
+      "statement": "let source = self.sources.remove(index).unwrap();",
+      "occurrences": 1,
+      "reason": "upload returns immediately for empty bytes before constructing NonZeroU64. Source-cache removal uses an index obtained from position on that same VecDeque with no intervening mutation."
+    },
+    {
+      "path": "simulator/crates/player/src/gpu_raster.rs",
+      "statement_sha256": "0a7e15cd9d1e6b813f720e9e21019238f6650005bbddfff846ce2aedc9d0005f",
+      "statement": "self.source_bytes -= self.sources.pop_front().unwrap().bytes;",
+      "occurrences": 1,
+      "reason": "remember_texture rejects entries larger than its byte budget; byte accounting matches retained entries, so its eviction loop implies a nonempty deque. previous_native is derived from previous_device and proves it exists; materialization errors use ?."
+    },
+    {
+      "path": "simulator/crates/player/src/gpu_raster.rs",
+      "statement_sha256": "469a7abad99d30ccf3468b4244078273ab619714d174d1eb44dd343a4bd865b5",
+      "statement": "let packed = previous_device.unwrap().packed_buffer()?;",
+      "occurrences": 1,
+      "reason": "remember_texture rejects entries larger than its byte budget; byte accounting matches retained entries, so its eviction loop implies a nonempty deque. previous_native is derived from previous_device and proves it exists; materialization errors use ?."
+    },
+    {
+      "path": "simulator/crates/player/src/gpu_windows_present.rs",
+      "statement_sha256": "a8e8875d365c1bafbdcce57f82cb0e7965b29bcd4308be125a56526649962b2d",
+      "statement": "let (texture, _, _) = self.texture.as_ref().unwrap();",
+      "occurrences": 1,
+      "reason": "When a native scene binding is unavailable, the preceding branch creates/updates self.texture for this size or returns an allocation error. Access occurs only in that fallback branch; native binding short-circuits the fallback closure."
+    },
+    {
+      "path": "simulator/crates/player/src/gpu_windows_present.rs",
+      "statement_sha256": "6582e4bb8d5a2190af3c4844cf468ba1f5a6a9c7ebf10db99e85d54b40720089",
+      "statement": "let binding = native_binding.as_ref().unwrap_or_else(|| &self.texture.as_ref().unwrap().1);",
+      "occurrences": 1,
+      "reason": "When a native scene binding is unavailable, the preceding branch creates/updates self.texture for this size or returns an allocation error. Access occurs only in that fallback branch; native binding short-circuits the fallback closure."
+    },
+    {
+      "path": "simulator/crates/player/src/image_record_fill.rs",
+      "statement_sha256": "8fdc40a80b572f78e28a680e23a4c29f42e89d83fc3220c8a078fb38c1d0c3ff",
+      "statement": "self.scene.image_resources.get_mut(&handle).unwrap().image = frame.clone();",
+      "occurrences": 1,
+      "reason": "The image handle is validated with get before cloning current pixels. Pure fill_current does not access the host or delete resource handles; the final store therefore accesses the same entry."
+    },
+    {
+      "path": "simulator/crates/player/src/image_resample.rs",
+      "statement_sha256": "7ba3832231209e08262801de3ad418eb90cd6fad58d4dbd6a8ea0d591cf80b44",
+      "statement": "self.scene.image_resources.get_mut(&target_id).unwrap().image = frame.clone();",
+      "occurrences": 1,
+      "reason": "The target resource is validated before cloning its frame. Rectangle copy is pure and cannot mutate the host resource table; the same exclusively borrowed handle survives until the final store."
+    },
+    {
+      "path": "simulator/crates/player/src/image_resource_transform.rs",
+      "statement_sha256": "422ed550cbed3e36f2631a4d59f689dd0b7a8609e32b0d32a6c98ac4e66d9a56",
+      "statement": "let resource = self.scene.image_resources.get_mut(&handle).unwrap();",
+      "occurrences": 1,
+      "reason": "The image resource is validated before composing retained layers. Pixel/geometry preparation cannot remove the host handle; only this final commit mutates the resource."
+    },
+    {
+      "path": "simulator/crates/player/src/javascript_native.rs",
+      "statement_sha256": "39c8a81e0e4d66ce5de19cbe2f8f54ee8f67e0e43e9632dde4f6c2c0d867746e",
+      "statement": "let node = self.host.scene.scene_nodes.get_mut(&task).unwrap();",
+      "occurrences": 1,
+      "reason": "The plane factory creates this task/node before property construction; observe_existing updates plane state for the same node and does not delete scene nodes. Native argument conversion failures return before mutation."
+    },
+    {
+      "path": "simulator/crates/player/src/javascript_native.rs",
+      "statement_sha256": "219be056553d63ff9e9c887068afa8de62f6be7eb38e749bbbf96a3f469b59bc",
+      "statement": "self.host.scene.scene_nodes.get_mut(&task).unwrap().position = position;",
+      "occurrences": 1,
+      "reason": "The plane factory creates this task/node before property construction; observe_existing updates plane state for the same node and does not delete scene nodes. Native argument conversion failures return before mutation."
+    },
+    {
+      "path": "simulator/crates/player/src/list_native.rs",
+      "statement_sha256": "daf8becefbcf7e510d122109af0d5bdec2cb3a42a1cc72ea1e3044af4ee5622f",
+      "statement": "host.scene.image_resources.get_mut(&handle).unwrap().updated = false;",
+      "occurrences": 1,
+      "reason": "Resource-backed list sources acquire their new resource reference before releasing an old entry. The retained nonzero source handle cannot be removed by releasing the replaced list entry."
+    },
+    {
+      "path": "simulator/crates/player/src/message_backend.rs",
+      "statement_sha256": "8cdb4573883818e1efcfc20aefd420d3a4d2ee7f80ee86f3e93c6bd598a5444e",
+      "statement": "self.submitted.copy_from_canvas(&self.visible).expect(\"message surface dimensions match\");",
+      "occurrences": 1,
+      "reason": "MessageSurface constructs submitted and visible at identical dimensions and applies changes through the same bounded surface geometry. Both are CPU-owned message canvases, so copy_from_canvas cannot fail through device readback."
+    },
+    {
+      "path": "simulator/crates/player/src/movie_plane_commands.rs",
+      "statement_sha256": "a5b1c829757fdb5f2743fbd6c72b9e0a9a7d15a3989f02abfdbfac3283db25c0",
+      "statement": "let node = self.scene.scene_nodes.get_mut(&target).unwrap();",
+      "occurrences": 2,
+      "reason": "The movie command validates the reachable scene node before dispatch. release_movie_plane_target releases playback/media references without deleting the scene node; property application retains that same node."
+    },
+    {
+      "path": "simulator/crates/player/src/movie_plane_native.rs",
+      "statement_sha256": "6c29c0989d897376ef8ed848eb9dcc2d9ca5c6a6fd68dd8196df22041659b563",
+      "statement": "self.scene.scene_nodes.get_mut(&target).unwrap().visible = properties.display != 0;",
+      "occurrences": 1,
+      "reason": "Movie native entry validates target/node kind before property/load branches. Releasing/reloading the media handle does not remove the scene node; media errors propagate before the final scene mutation."
+    },
+    {
+      "path": "simulator/crates/player/src/movie_plane_native.rs",
+      "statement_sha256": "ee029f498d55ec81770b104dcdf3f9c501dd31e5c1414d1f1015d0bc42be7296",
+      "statement": "self.scene.scene_nodes.get_mut(&target).unwrap().initialized = false;",
+      "occurrences": 1,
+      "reason": "Movie native entry validates target/node kind before property/load branches. Releasing/reloading the media handle does not remove the scene node; media errors propagate before the final scene mutation."
+    },
+    {
+      "path": "simulator/crates/player/src/movie_plane_native.rs",
+      "statement_sha256": "a5b1c829757fdb5f2743fbd6c72b9e0a9a7d15a3989f02abfdbfac3283db25c0",
+      "statement": "let node = self.scene.scene_nodes.get_mut(&target).unwrap();",
+      "occurrences": 1,
+      "reason": "Movie native entry validates target/node kind before property/load branches. Releasing/reloading the media handle does not remove the scene node; media errors propagate before the final scene mutation."
+    },
+    {
+      "path": "simulator/crates/player/src/native_tasks.rs",
+      "statement_sha256": "422ed550cbed3e36f2631a4d59f689dd0b7a8609e32b0d32a6c98ac4e66d9a56",
+      "statement": "let resource = self.scene.image_resources.get_mut(&handle).unwrap();",
+      "occurrences": 1,
+      "reason": "release_task_image_resources collects keys from the same exclusively borrowed resource map. Each key occurs once and removal of another resource cannot remove this key before its turn."
+    },
+    {
+      "path": "simulator/crates/player/src/ordinary_native.rs",
+      "statement_sha256": "87f6d19cb8b0beb7bad0cbccb0a8d8e9627ec692961b68fad0210d9ec3367a2a",
+      "statement": "let context = self.storage.cst_contexts.get_mut(&handle).unwrap();",
+      "occurrences": 1,
+      "reason": "The motion/CST rename native validates context handle before formatting names. Formatting and normalization are pure with respect to the context map, so this later mutable lookup remains present."
+    },
+    {
+      "path": "simulator/crates/player/src/plane_native.rs",
+      "statement_sha256": "408d9ca98d2bd1065a38bd28a210d6520914d89c3b61fe2b5b5f6f80e7043291",
+      "statement": "self.scene.scene_nodes.get_mut(&id).unwrap().initialized = false;",
+      "occurrences": 2,
+      "reason": "Plane command dispatch validates its target scene node before entering creation/grid helpers. These helpers clear plane mesh/state but do not delete scene_nodes entries before resetting or filling the node."
+    },
+    {
+      "path": "simulator/crates/player/src/plane_native.rs",
+      "statement_sha256": "2dc9129422268000f48009481d8a1c3ee40507338c08bf567e44d75b57d3bd91",
+      "statement": "let node = self.scene.scene_nodes.get_mut(&id).unwrap();",
+      "occurrences": 1,
+      "reason": "Plane command dispatch validates its target scene node before entering creation/grid helpers. These helpers clear plane mesh/state but do not delete scene_nodes entries before resetting or filling the node."
+    },
+    {
+      "path": "simulator/crates/player/src/render_surface_pass.rs",
+      "statement_sha256": "7246c1ed7da3ff44ca5e197d0a1136455f1736ebe6c0a9afd4554ae35f05dc3a",
+      "statement": "Ok(self.0.frame.get().unwrap())\n    }",
+      "occurrences": 1,
+      "reason": "try_frame either observes a completed OnceLock value or successfully creates and sets it. OnceLock is never cleared, and a competing successful set only supplies an already completed frame."
+    },
+    {
+      "path": "simulator/crates/player/src/resource_direct_native.rs",
+      "statement_sha256": "83224b18358f96392abf7c97ee54f3593e12cdab7f43b648dc6144f547d165bc",
+      "statement": "let controller = self.storage.motion_controllers.get_mut(&handle).unwrap();",
+      "occurrences": 1,
+      "reason": "Native514 validates its motion-controller handle before resource-name resolution. Category lookups cannot mutate the controller table, which is exclusively borrowed by this host."
+    },
+    {
+      "path": "simulator/crates/player/src/scene_render_jobs.rs",
+      "statement_sha256": "fbd0890c3f2ee6f4d954e180dcaf7fb8e8c61c08573e98e5b7f9fe3fb4531b44",
+      "statement": "let layer = text.next().unwrap();",
+      "occurrences": 1,
+      "reason": "Text next follows a successful peek on the same iterator. Worker pending.take follows the condition-variable predicate while holding the same mailbox lock and checks stopped first. Feedback OnceLock is set successfully before returning and is never cleared."
+    },
+    {
+      "path": "simulator/crates/player/src/scene_render_jobs.rs",
+      "statement_sha256": "838dc3b7af605841ae29332bb8dd42b4fad7b5e001b4d155fab366b63d83350c",
+      "statement": "Ok(self.resolved.get().unwrap())\n    }",
+      "occurrences": 1,
+      "reason": "Text next follows a successful peek on the same iterator. Worker pending.take follows the condition-variable predicate while holding the same mailbox lock and checks stopped first. Feedback OnceLock is set successfully before returning and is never cleared."
+    },
+    {
+      "path": "simulator/crates/player/src/scene_render_jobs.rs",
+      "statement_sha256": "aace420c17825061e3034995acb6d00a65aaf839f8c7159766be7036a9c0c5d2",
+      "statement": "let request = state.pending.take().unwrap();",
+      "occurrences": 1,
+      "reason": "Text next follows a successful peek on the same iterator. Worker pending.take follows the condition-variable predicate while holding the same mailbox lock and checks stopped first. Feedback OnceLock is set successfully before returning and is never cleared."
+    },
+    {
+      "path": "simulator/crates/player/src/script_host.rs",
+      "statement_sha256": "85c2bac85856c0b109d4a9275caf23abd9a3f4a57022ebff33a6523b84738737",
+      "statement": "vm.write(word(0).unwrap(), &self.execution.pointer_position[0].to_le_bytes())?;",
+      "occurrences": 1,
+      "reason": "This native dispatch validates argument size or obtains the typed resource/controller/snapshot before the later lookup. Intervening pure pixel/serialization/resource preparation does not remove that typed handle; VM write failures remain Results."
+    },
+    {
+      "path": "simulator/crates/player/src/script_host.rs",
+      "statement_sha256": "8afee2ec9ed65cab487133e94bb9f8056f0a912fbc586c29f2de8f5fa1777856",
+      "statement": "vm.write(word(4).unwrap(), &self.execution.pointer_position[1].to_le_bytes())?;",
+      "occurrences": 1,
+      "reason": "This native dispatch validates argument size or obtains the typed resource/controller/snapshot before the later lookup. Intervening pure pixel/serialization/resource preparation does not remove that typed handle; VM write failures remain Results."
+    },
+    {
+      "path": "simulator/crates/player/src/script_host.rs",
+      "statement_sha256": "30d7c176b90b4c08813affcc798bbee54cf4e7d23446c08cb81ddc4c2a196da7",
+      "statement": "self.storage.css_handles.remove(&word(0).unwrap())\n                    .ok_or_else(|| audio_script_error(\"CSS handle is invalid or already released\"))?;",
+      "occurrences": 1,
+      "reason": "This native dispatch validates argument size or obtains the typed resource/controller/snapshot before the later lookup. Intervening pure pixel/serialization/resource preparation does not remove that typed handle; VM write failures remain Results."
+    },
+    {
+      "path": "simulator/crates/player/src/script_host.rs",
+      "statement_sha256": "422ed550cbed3e36f2631a4d59f689dd0b7a8609e32b0d32a6c98ac4e66d9a56",
+      "statement": "let resource = self.scene.image_resources.get_mut(&handle).unwrap();",
+      "occurrences": 3,
+      "reason": "This native dispatch validates argument size or obtains the typed resource/controller/snapshot before the later lookup. Intervening pure pixel/serialization/resource preparation does not remove that typed handle; VM write failures remain Results."
+    },
+    {
+      "path": "simulator/crates/player/src/script_host.rs",
+      "statement_sha256": "81040ff00305488300179fae729733abdf82ba8791b71b72cfab3755826a9541",
+      "statement": "self.scene.image_resources.get_mut(&handle).unwrap().auxiliary = read_u32(arguments, 4)?;",
+      "occurrences": 1,
+      "reason": "This native dispatch validates argument size or obtains the typed resource/controller/snapshot before the later lookup. Intervening pure pixel/serialization/resource preparation does not remove that typed handle; VM write failures remain Results."
+    },
+    {
+      "path": "simulator/crates/player/src/script_host.rs",
+      "statement_sha256": "dda1601c07624fde29dcdd44f59aef7e7ace14031e0c2bb59737a4e27ed82abc",
+      "statement": "let controller =\n                            self.storage.motion_controllers.get_mut(&controller_handle).unwrap();",
+      "occurrences": 1,
+      "reason": "This native dispatch validates argument size or obtains the typed resource/controller/snapshot before the later lookup. Intervening pure pixel/serialization/resource preparation does not remove that typed handle; VM write failures remain Results."
+    },
+    {
+      "path": "simulator/crates/player/src/script_host.rs",
+      "statement_sha256": "33a938a950ecf154266fa1e9c4e591ed377cc8c5061b3f12a52d945fc531ee33",
+      "statement": "let snapshot = self.storage.motion_snapshots.get_mut(&handle).unwrap();",
+      "occurrences": 1,
+      "reason": "This native dispatch validates argument size or obtains the typed resource/controller/snapshot before the later lookup. Intervening pure pixel/serialization/resource preparation does not remove that typed handle; VM write failures remain Results."
+    },
+    {
+      "path": "simulator/crates/player/src/settings_menu_native.rs",
+      "statement_sha256": "6671ded60df83ecd220d9fb3f65d177e34837d617ae04749dcce3790ac5fe70c",
+      "statement": "let old = u32::from_le_bytes(host.storage.system_config_blocks[3][..4].try_into().unwrap());",
+      "occurrences": 1,
+      "reason": "system_config_blocks has a fixed array layout with block 3 at least four bytes. The exact four-byte slice conversion cannot fail; bounds are defined by the typed configuration layout."
+    },
+    {
+      "path": "simulator/crates/player/src/sound_async.rs",
+      "statement_sha256": "e43f0d9db33a66a7654b6c04ca6718429aff6c54a1eaa01a88691d1566c58f00",
+      "statement": "let mut state = self.media.sound_channels.remove(&channel).expect(\"pending channel exists\");",
+      "occurrences": 1,
+      "reason": "poll_audio_channel_start is called only for keys collected from channels with a pending operation. Exclusive host ownership prevents concurrent removal. Resume playback is gated by should_resume_playback, which requires an existing audio handle."
+    },
+    {
+      "path": "simulator/crates/player/src/sound_async.rs",
+      "statement_sha256": "a489d430b5c559748354467bb2c90ea9e8f01ca95102d6d766af93e8f725d3b0",
+      "statement": "return match self.media.audio_host.begin_pause(state.handle.unwrap(), false)? {",
+      "occurrences": 1,
+      "reason": "poll_audio_channel_start is called only for keys collected from channels with a pending operation. Exclusive host ownership prevents concurrent removal. Resume playback is gated by should_resume_playback, which requires an existing audio handle."
+    },
+    {
+      "path": "simulator/crates/player/src/sound_control.rs",
+      "statement_sha256": "d30efbd17ac2d7465c14f430e16c937073daf4ca835a0064e6dd5e60e3bc13e7",
+      "statement": "let state = self.media.sound_channels.get_mut(&channel).unwrap();",
+      "occurrences": 1,
+      "reason": "Channel keys are collected from the same sound map. Cancelling pending operations resets state but does not remove channel entries; audio device control has no access to the host map."
+    },
+    {
+      "path": "simulator/crates/player/src/sound_native.rs",
+      "statement_sha256": "2c1daee6c75a7b09c3ab653a953270f0cabe7efeb01aab57c3c7bc57210eb8ac",
+      "statement": "let state = self.media.sound_channels.get_mut(&saved.channel).expect(\"loaded grouped channel\");",
+      "occurrences": 1,
+      "reason": "Successful load_sound_candidates installs the grouped channel before returning a nonzero Value. Other branches insert/validate the channel reservation before pending state changes; decoding runs on owned bytes and cannot remove host channels."
+    },
+    {
+      "path": "simulator/crates/player/src/sound_native.rs",
+      "statement_sha256": "d30efbd17ac2d7465c14f430e16c937073daf4ca835a0064e6dd5e60e3bc13e7",
+      "statement": "let state = self.media.sound_channels.get_mut(&channel).unwrap();",
+      "occurrences": 1,
+      "reason": "Successful load_sound_candidates installs the grouped channel before returning a nonzero Value. Other branches insert/validate the channel reservation before pending state changes; decoding runs on owned bytes and cannot remove host channels."
+    },
+    {
+      "path": "simulator/crates/player/src/sound_native.rs",
+      "statement_sha256": "91227c55fa0f2c2961999260be373e7ac3c56aba603b152b9e0763b398930f38",
+      "statement": "self.media.sound_channels.get_mut(&channel).unwrap().pending_start = None;",
+      "occurrences": 3,
+      "reason": "Successful load_sound_candidates installs the grouped channel before returning a nonzero Value. Other branches insert/validate the channel reservation before pending state changes; decoding runs on owned bytes and cannot remove host channels."
+    },
+    {
+      "path": "simulator/crates/player/src/sound_task.rs",
+      "statement_sha256": "77fe64e1ef0478967ef82b652715588bd47123e2c4d8b7a66df3c5aee2df8771",
+      "statement": "let state = self.media.sound_channels.get_mut(&physical).unwrap();",
+      "occurrences": 1,
+      "reason": "Sound transition setup inserts or validates physical channels before use; active transition is checked before get_mut. Update key snapshots are drawn from the same exclusive sound map, and operations reset state without deleting these channel entries."
+    },
+    {
+      "path": "simulator/crates/player/src/sound_task.rs",
+      "statement_sha256": "d30efbd17ac2d7465c14f430e16c937073daf4ca835a0064e6dd5e60e3bc13e7",
+      "statement": "let state = self.media.sound_channels.get_mut(&channel).unwrap();",
+      "occurrences": 3,
+      "reason": "Sound transition setup inserts or validates physical channels before use; active transition is checked before get_mut. Update key snapshots are drawn from the same exclusive sound map, and operations reset state without deleting these channel entries."
+    },
+    {
+      "path": "simulator/crates/player/src/task_commands.rs",
+      "statement_sha256": "e73c5beec1de1ee2442c2fcb30da47d0fc9b390296e36082ed937109778451b9",
+      "statement": "let record = self.data_services.tasks.records.get_mut(&self.execution.current_task_id).unwrap();",
+      "occurrences": 1,
+      "reason": "ensure_task_record succeeds immediately before looking up current_task_id and creates the record when absent. No operation intervenes that could remove it."
+    },
+    {
+      "path": "simulator/crates/renderer/src/lib.rs",
+      "statement_sha256": "87735e9f685ce0e7dccc57a2c883d98dd1e03acfe64fd2c613a0380e260ef657",
+      "statement": "let next = NEXT_REVISION.fetch_update(Ordering::Relaxed, Ordering::Relaxed,\n            |value| value.checked_add(1)).expect(\"canvas content identity exhausted\");",
+      "occurrences": 1,
+      "reason": "Content identities must never wrap or alias an older frame; exhausting the process-global u64 identity space is intentionally fatal rather than silently reusing an identity."
+    },
+    {
+      "path": "simulator/crates/renderer/src/lib.rs",
+      "statement_sha256": "b328bc758083204071f04a7da5ee8ebc5c827641e51deb90ea0d71d878624f9a",
+      "statement": "self.try_make_cpu().expect(\"device pixel readback failed; use try_pixels_mut for recoverable device frames\")\n    }",
+      "occurrences": 1,
+      "reason": "Legacy infallible Canvas API compatibility boundary: this method may panic on an actual device readback failure. It is not an impossible invariant. Recoverable device/main-host paths must use the corresponding try_* API, whose error leaves device storage and completed frames intact; public host rgba/report/snapshot paths propagate Result."
+    },
+    {
+      "path": "simulator/crates/renderer/src/lib.rs",
+      "statement_sha256": "f95d9f7e20f6e1261c94924a1bc6b6759073978e2b6f785ba38684a72ea29d20",
+      "statement": "output.extend_from_slice(pixels.pixels.get().expect(\"completed canvas readback\"));",
+      "occurrences": 1,
+      "reason": "try_make_cpu first completes any device readback with ?, then replaces non-CPU storage with Cpu before returning. overwrite likewise installs Cpu storage in every conversion arm. Match arms marked unreachable are excluded by the preceding variant test; completed readback OnceLock is populated before get."
+    },
+    {
+      "path": "simulator/crates/renderer/src/lib.rs",
+      "statement_sha256": "b910a4531658695bc1903c41a0295e386a5d6ab588af0e3a3a8b7633f531c711",
+      "statement": ",\n                CanvasStorage::Cpu(_) => unreachable!(),\n            }",
+      "occurrences": 2,
+      "reason": "try_make_cpu first completes any device readback with ?, then replaces non-CPU storage with Cpu before returning. overwrite likewise installs Cpu storage in every conversion arm. Match arms marked unreachable are excluded by the preceding variant test; completed readback OnceLock is populated before get."
+    },
+    {
+      "path": "simulator/crates/renderer/src/lib.rs",
+      "statement_sha256": "d9b7a20399013544603afe84dfba3cca25f5a2d8622770e34af2949a5cbb0c16",
+      "statement": "unreachable!() }",
+      "occurrences": 2,
+      "reason": "try_make_cpu first completes any device readback with ?, then replaces non-CPU storage with Cpu before returning. overwrite likewise installs Cpu storage in every conversion arm. Match arms marked unreachable are excluded by the preceding variant test; completed readback OnceLock is populated before get."
+    },
+    {
+      "path": "simulator/crates/renderer/src/lib.rs",
+      "statement_sha256": "964b4c7c0981c72012dc05c981ce537df5dcf18531f0ccf949509577d1fae28a",
+      "statement": "self.try_into_vec().expect(\"device pixel readback failed; use try_into_frame for recoverable device frames\")\n    }",
+      "occurrences": 1,
+      "reason": "Legacy infallible Canvas API compatibility boundary: this method may panic on an actual device readback failure. It is not an impossible invariant. Recoverable device/main-host paths must use the corresponding try_* API, whose error leaves device storage and completed frames intact; public host rgba/report/snapshot paths propagate Result."
+    },
+    {
+      "path": "simulator/crates/renderer/src/lib.rs",
+      "statement_sha256": "01e01256fc00f1491231e0ce0d6b74be88f3052c41030c79672954a177b5fd77",
+      "statement": "self.try_into_frame().expect(\"device pixel readback failed; use try_into_frame for recoverable device frames\")\n    }",
+      "occurrences": 1,
+      "reason": "Legacy infallible Canvas API compatibility boundary: this method may panic on an actual device readback failure. It is not an impossible invariant. Recoverable device/main-host paths must use the corresponding try_* API, whose error leaves device storage and completed frames intact; public host rgba/report/snapshot paths propagate Result."
+    },
+    {
+      "path": "simulator/crates/renderer/src/lib.rs",
+      "statement_sha256": "e21747b8d7e86f4d09ce788f131ee22da475b6b81411dbd674ee37d3923c022b",
+      "statement": "self.try_snapshot().expect(\"device pixel readback failed; use try_snapshot for recoverable device frames\")\n    }",
+      "occurrences": 1,
+      "reason": "Legacy infallible Canvas API compatibility boundary: this method may panic on an actual device readback failure. It is not an impossible invariant. Recoverable device/main-host paths must use the corresponding try_* API, whose error leaves device storage and completed frames intact; public host rgba/report/snapshot paths propagate Result."
+    },
+    {
+      "path": "simulator/crates/renderer/src/lib.rs",
+      "statement_sha256": "ec6127117075f36022594dec26af074ce15dc3bc62cfd319c94dc89216f4adb0",
+      "statement": "self.try_hash().expect(\"device pixel readback failed; use try_hash for recoverable device frames\")\n    }",
+      "occurrences": 1,
+      "reason": "Legacy infallible Canvas API compatibility boundary: this method may panic on an actual device readback failure. It is not an impossible invariant. Recoverable device/main-host paths must use the corresponding try_* API, whose error leaves device storage and completed frames intact; public host rgba/report/snapshot paths propagate Result."
+    },
+    {
+      "path": "simulator/crates/renderer/src/text_cache.rs",
+      "statement_sha256": "28acfa5161290f1669df675490384c93c832b4ccd7c2e35f37249674b83d6cfc",
+      "statement": "self.entries.get_mut(&previous).unwrap().next = next;",
+      "occurrences": 1,
+      "reason": "The private LRU keeps every previous/next/oldest/newest slot backed by a retained cache entry. get/touch first validates its entry, insertion links live entries, and eviction runs only when a bounded nonempty cache must shrink. No caller can mutate these private indices; cache eviction/lease tests cover link and slot reuse."
+    },
+    {
+      "path": "simulator/crates/renderer/src/text_cache.rs",
+      "statement_sha256": "87ef5e614edaf2f56aa8663c694ecac87a0216c0737c88834b8df234d4fa319b",
+      "statement": "self.entries.get_mut(&next).unwrap().previous = previous;",
+      "occurrences": 1,
+      "reason": "The private LRU keeps every previous/next/oldest/newest slot backed by a retained cache entry. get/touch first validates its entry, insertion links live entries, and eviction runs only when a bounded nonempty cache must shrink. No caller can mutate these private indices; cache eviction/lease tests cover link and slot reuse."
+    },
+    {
+      "path": "simulator/crates/renderer/src/text_cache.rs",
+      "statement_sha256": "042cae375de98ab161d5add9b2993556449637f9e33c306df9e612dbb67c4a5f",
+      "statement": "self.entries.get_mut(&newest).unwrap().next = Some(key);",
+      "occurrences": 2,
+      "reason": "The private LRU keeps every previous/next/oldest/newest slot backed by a retained cache entry. get/touch first validates its entry, insertion links live entries, and eviction runs only when a bounded nonempty cache must shrink. No caller can mutate these private indices; cache eviction/lease tests cover link and slot reuse."
+    },
+    {
+      "path": "simulator/crates/renderer/src/text_cache.rs",
+      "statement_sha256": "92061b141c86c68b21398db2e493f4450e9186487d31d1045c6fc2fe4a7221e3",
+      "statement": "let entry = self.entries.get_mut(&key).unwrap();",
+      "occurrences": 1,
+      "reason": "The private LRU keeps every previous/next/oldest/newest slot backed by a retained cache entry. get/touch first validates its entry, insertion links live entries, and eviction runs only when a bounded nonempty cache must shrink. No caller can mutate these private indices; cache eviction/lease tests cover link and slot reuse."
+    },
+    {
+      "path": "simulator/crates/renderer/src/text_cache.rs",
+      "statement_sha256": "09ac7c83875056ff3d2981b48e4ce73cc515567b08784de83ca67f81dae1a286",
+      "statement": "Some(&self.entries.get(&key).unwrap().glyph)\n    }",
+      "occurrences": 1,
+      "reason": "The private LRU keeps every previous/next/oldest/newest slot backed by a retained cache entry. get/touch first validates its entry, insertion links live entries, and eviction runs only when a bounded nonempty cache must shrink. No caller can mutate these private indices; cache eviction/lease tests cover link and slot reuse."
+    },
+    {
+      "path": "simulator/crates/renderer/src/text_cache.rs",
+      "statement_sha256": "4b90a30ce634f4605383b7e8b9c1c77697180023fbdb3bfde784090fdc008efe",
+      "statement": "let removed = self.entries.remove(&self.oldest.unwrap()).unwrap();",
+      "occurrences": 2,
+      "reason": "The private LRU keeps every previous/next/oldest/newest slot backed by a retained cache entry. get/touch first validates its entry, insertion links live entries, and eviction runs only when a bounded nonempty cache must shrink. No caller can mutate these private indices; cache eviction/lease tests cover link and slot reuse."
+    },
+    {
+      "path": "simulator/crates/renderer/src/text_cache.rs",
+      "statement_sha256": "3ba26a4fa8c02bb17be7cc5fa0d682fecd097c819d3cf0d0a91ad386b6fdbb0e",
+      "statement": "self.entries.get_mut(&oldest).unwrap().previous = None;",
+      "occurrences": 1,
+      "reason": "The private LRU keeps every previous/next/oldest/newest slot backed by a retained cache entry. get/touch first validates its entry, insertion links live entries, and eviction runs only when a bounded nonempty cache must shrink. No caller can mutate these private indices; cache eviction/lease tests cover link and slot reuse."
+    },
+    {
+      "path": "simulator/crates/renderer/src/text_cache.rs",
+      "statement_sha256": "f374c32286ecf8248faed828e57491b5a08b89bc305adb802578a1f772f23172",
+      "statement": "let entry = self.entries[slot].as_ref().unwrap();",
+      "occurrences": 1,
+      "reason": "The private LRU keeps every previous/next/oldest/newest slot backed by a retained cache entry. get/touch first validates its entry, insertion links live entries, and eviction runs only when a bounded nonempty cache must shrink. No caller can mutate these private indices; cache eviction/lease tests cover link and slot reuse."
+    },
+    {
+      "path": "simulator/crates/renderer/src/text_cache.rs",
+      "statement_sha256": "3e28c72e506b5e62e03b090f60f1e6318a325f149e0995a74326e833bedc754f",
+      "statement": "self.entries[previous].as_mut().unwrap().next = next;",
+      "occurrences": 1,
+      "reason": "The private LRU keeps every previous/next/oldest/newest slot backed by a retained cache entry. get/touch first validates its entry, insertion links live entries, and eviction runs only when a bounded nonempty cache must shrink. No caller can mutate these private indices; cache eviction/lease tests cover link and slot reuse."
+    },
+    {
+      "path": "simulator/crates/renderer/src/text_cache.rs",
+      "statement_sha256": "87670e4c16f027a8e38a59fd4360610a1aaefec0960eac251ab3a20489a5a14d",
+      "statement": "self.entries[next].as_mut().unwrap().previous = previous;",
+      "occurrences": 1,
+      "reason": "The private LRU keeps every previous/next/oldest/newest slot backed by a retained cache entry. get/touch first validates its entry, insertion links live entries, and eviction runs only when a bounded nonempty cache must shrink. No caller can mutate these private indices; cache eviction/lease tests cover link and slot reuse."
+    },
+    {
+      "path": "simulator/crates/renderer/src/text_cache.rs",
+      "statement_sha256": "7d60bd9680d29f7c7ec22ba2102877d97dd17aac69195b55d6384eb8445c005f",
+      "statement": "self.entries[newest].as_mut().unwrap().next = Some(slot);",
+      "occurrences": 2,
+      "reason": "The private LRU keeps every previous/next/oldest/newest slot backed by a retained cache entry. get/touch first validates its entry, insertion links live entries, and eviction runs only when a bounded nonempty cache must shrink. No caller can mutate these private indices; cache eviction/lease tests cover link and slot reuse."
+    },
+    {
+      "path": "simulator/crates/renderer/src/text_cache.rs",
+      "statement_sha256": "c277e5d15b6168692098e2cfe2e5c9b44f2f6e7f6ae78c2839af96ce62f96252",
+      "statement": "let entry = self.entries[slot].as_mut().unwrap();",
+      "occurrences": 1,
+      "reason": "The private LRU keeps every previous/next/oldest/newest slot backed by a retained cache entry. get/touch first validates its entry, insertion links live entries, and eviction runs only when a bounded nonempty cache must shrink. No caller can mutate these private indices; cache eviction/lease tests cover link and slot reuse."
+    },
+    {
+      "path": "simulator/crates/renderer/src/text_cache.rs",
+      "statement_sha256": "9f777e1b211ea057fc0c88092c8a9a6254e079fcdd362bf0757b0b71d9d74b0e",
+      "statement": "let slot = self.oldest.unwrap();",
+      "occurrences": 1,
+      "reason": "The private LRU keeps every previous/next/oldest/newest slot backed by a retained cache entry. get/touch first validates its entry, insertion links live entries, and eviction runs only when a bounded nonempty cache must shrink. No caller can mutate these private indices; cache eviction/lease tests cover link and slot reuse."
+    },
+    {
+      "path": "simulator/crates/renderer/src/text_cache.rs",
+      "statement_sha256": "517fb809777f4b7972c526b42f1ff8cc8ef6b71b88988c6a4fefbba303759451",
+      "statement": "let entry = self.entries[slot].take().unwrap();",
+      "occurrences": 1,
+      "reason": "The private LRU keeps every previous/next/oldest/newest slot backed by a retained cache entry. get/touch first validates its entry, insertion links live entries, and eviction runs only when a bounded nonempty cache must shrink. No caller can mutate these private indices; cache eviction/lease tests cover link and slot reuse."
+    },
+    {
+      "path": "simulator/crates/renderer/src/text_cache.rs",
+      "statement_sha256": "d0168a1547c893d761cbf6a2e2fecd6101624afa15e3ef7c328c46ac79d35f98",
+      "statement": "self.entries[next].as_mut().unwrap().previous = None;",
+      "occurrences": 1,
+      "reason": "The private LRU keeps every previous/next/oldest/newest slot backed by a retained cache entry. get/touch first validates its entry, insertion links live entries, and eviction runs only when a bounded nonempty cache must shrink. No caller can mutate these private indices; cache eviction/lease tests cover link and slot reuse."
+    },
+    {
+      "path": "simulator/crates/renderer/src/text_cache.rs",
+      "statement_sha256": "98334ac118ba7fb19f0ee04d5f86d4763a116951210afbe117a27b1ee5fdfaf0",
+      "statement": "let slots = self.by_value.get_mut(&entry.key).unwrap();",
+      "occurrences": 1,
+      "reason": "The private LRU keeps every previous/next/oldest/newest slot backed by a retained cache entry. get/touch first validates its entry, insertion links live entries, and eviction runs only when a bounded nonempty cache must shrink. No caller can mutate these private indices; cache eviction/lease tests cover link and slot reuse."
+    },
+    {
+      "path": "simulator/crates/renderer/src/text_cache.rs",
+      "statement_sha256": "707199ebc5744c737d66a09321cb65ec64b49a59052870f2267ce5663c619c60",
+      "statement": "let slots = self.by_identity.get_mut(&entry.identity).unwrap();",
+      "occurrences": 1,
+      "reason": "The private LRU keeps every previous/next/oldest/newest slot backed by a retained cache entry. get/touch first validates its entry, insertion links live entries, and eviction runs only when a bounded nonempty cache must shrink. No caller can mutate these private indices; cache eviction/lease tests cover link and slot reuse."
+    },
+    {
+      "path": "simulator/crates/runtime/src/emote_timeline.rs",
+      "statement_sha256": "b5c123703ed1753a9ebf00c7e383bfed0f75352026cce2ecd0bc73d8f05d5712",
+      "statement": "self.insert(key, properties.get(key).expect(\"driver root property\").clone());",
+      "occurrences": 1,
+      "reason": "CpuDriverTransform::apply validates and writes angle, zx and zy into the small root-property object on success. Reading those exact three keys immediately afterwards cannot fail."
+    }
+  ],
+  "unwrap_panic_policy": "Only exact reviewed statement hashes, paths and bounded occurrence counts are exempt. Existing unchanged production exits are historical baseline; cfg(test)/diagnostics-only file modules are excluded. Structured errors/bail are outside this panic boundary."
+}

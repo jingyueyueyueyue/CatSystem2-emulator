@@ -234,12 +234,16 @@ class PlayerActivity : PlayerEngineActivity() {
 
     // @JvmStatic keeps these methods on the launcher class named by bridge.c.
     companion object {
-        init { System.loadLibrary("cs2_android_bridge") }
+        init {
+            System.loadLibrary("cs2_android_bridge")
+            check(nativeWireSignature() == HostWire.SIGNATURE) { "Java/native host wire schema mismatch" }
+        }
+        @JvmStatic external fun nativeWireSignature(): Long
 
         @JvmStatic external fun nativeOpen(game: ByteArray, saves: ByteArray, language: Int, availableMemory: Long): Long
         @JvmStatic external fun nativeClose(handle: Long): Int
         @JvmStatic external fun nativeStep(handle: Long, budget: Int): Int
-        @JvmStatic external fun nativeTickDelay(handle: Long, reset: Boolean): Int
+        @JvmStatic external fun nativeTickDelayNs(handle: Long, reset: Boolean): Long
         @JvmStatic external fun nativeRetryDelay(handle: Long): Int
         @JvmStatic external fun nativeSize(handle: Long, axis: Int): Int
         @JvmStatic external fun nativePointer(handle: Long, output: IntArray): Int

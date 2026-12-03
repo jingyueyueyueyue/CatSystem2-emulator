@@ -21,6 +21,22 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def architecture_contract(output: Path | None = None) -> None:
+    command = [sys.executable, "-B", "-X", "utf8",
+               str(ROOT / "scripts/analysis/check_architecture_contract.py")]
+    if output is not None:
+        command.extend(("--output", str(output)))
+    process = subprocess.run(command, cwd=ROOT, capture_output=True, text=True,
+                             encoding="utf-8", errors="replace", timeout=120)
+    if process.returncode:
+        raise RuntimeError(f"Static architecture contract failed:\n{process.stdout}\n{process.stderr}")
+    report = json.loads(process.stdout)
+    print(json.dumps({"architecture_contract": report["status"],
+        "new_unwrap_panic_review_candidates": report["new_unwrap_panic_review_candidate_count"],
+        "scope": "static boundaries only; not semantic equivalence",
+        "report": str(output) if output is not None else None}, ensure_ascii=True))
+
+
 def executable(name: str, alternatives: list[Path]) -> Path | None:
     configured = shutil.which(name)
     if configured:
@@ -60,6 +76,7 @@ def toolchain() -> tuple[dict, dict]:
 
 
 def snapshot(refresh_content: bool = False) -> None:
+    architecture_contract(ROOT / "reports/architecture_contract.json")
     # Dependencies remain sequential: workload_status consumes fresh coverage.
     workload_path = ROOT / "reports/workload_status_20261116.json"
     previous = json.loads(workload_path.read_text(encoding="utf-8")) if workload_path.is_file() else None
@@ -149,8 +166,11 @@ def hashlib_file(path: Path) -> str:
 
 
 def build(environment: dict, tools: dict, release: bool, integration: bool = False,
-          *, story_replay: bool = False, profile: str | None = None, freeze_source: bool = False) -> None:
-    from android_workspace import BuildAttempt, build_cache_directory, new_build_directory, source_snapshot
+          *, story_replay: bool = False, profile: str | None = None, freeze_source: bool = False,
+          no_build_cache: bool = False) -> None:
+    from android_workspace import (
+        BuildAttempt, build_cache_directory, cargo_target_directory, new_build_directory, source_snapshot,
+    )
     archive_root = ROOT / "archive"
     if story_replay and os.environ.get("CS2_BUILD_CACHE_ROOT"):
         archive_root = build_cache_directory("workspace_pipeline", integration).parent / "archive"
@@ -170,10 +190,15 @@ def build(environment: dict, tools: dict, release: bool, integration: bool = Fal
             raise RuntimeError(f"Build inputs changed while staging the snapshot: {source_root}")
     attempt = BuildAttempt(
         archive, integration, source_root=source_root,
-        build_scripts=[Path(__file__), ROOT / "scripts/build/android_workspace.py"],
+        build_scripts=[Path(__file__), ROOT / "scripts/build/android_workspace.py",
+                       ROOT / "scripts/analysis/check_architecture_contract.py",
+                       ROOT / "scripts/analysis/check_architecture_contract.json"],
     )
     try:
-        build_workspace(environment, tools, release, attempt, story_replay=story_replay, profile=profile)
+        cache = build_cache_directory("workspace_pipeline", integration)
+        with cargo_target_directory(cache, attempt, no_build_cache) as target:
+            build_workspace(environment, tools, release, attempt, story_replay=story_replay,
+                            profile=profile, target=target, no_build_cache=no_build_cache)
     except Exception as error:
         attempt.fail(error)
         raise
@@ -207,8 +232,11 @@ def story_replay_resource(cache: Path, environment: dict, tools: dict, attempt, 
 
 
 def build_workspace(environment: dict, tools: dict, release: bool, attempt,
-                    *, story_replay: bool = False, profile: str | None = None) -> None:
+                    *, story_replay: bool = False, profile: str | None = None,
+                    target: Path | None = None, no_build_cache: bool = False) -> None:
     from android_workspace import archive_file, build_cache_directory
+    if no_build_cache and target is None:
+        raise ValueError("Disposable builds require the managed per-attempt Cargo target")
     if not tools.get("rustc", {}).get("meets_1_87"):
         raise RuntimeError("Rust 1.87 or later is required")
     if not all(tools.get(name, {}).get("available") for name in ("cargo", "rustc", "gcc")):
@@ -216,9 +244,15 @@ def build_workspace(environment: dict, tools: dict, release: bool, attempt,
     archive = attempt.output
     simulator = attempt.source_root / "simulator"
     environment = attempt.environment(environment)
+    attempt.run("architecture_contract", [sys.executable, "-B", "-X", "utf8",
+        str(ROOT / "scripts/analysis/check_architecture_contract.py"),
+        "--root", str(attempt.source_root), "--output", str(archive / "architecture_contract.json")],
+        env=environment, cwd=attempt.source_root, timeout=120)
     cache = build_cache_directory("workspace_pipeline", attempt.integration)
-    target = cache / "target"
+    target = target if target is not None else cache / "target"
     environment["CARGO_TARGET_DIR"] = str(target)
+    if no_build_cache:
+        environment["CARGO_INCREMENTAL"] = "0"
     triple = "x86_64-pc-windows-gnu"
     if story_replay:
         command = [tools["cargo"]["path"], "rustc", "--locked", "-p", "cs2-desktop",
@@ -232,7 +266,8 @@ def build_workspace(environment: dict, tools: dict, release: bool, attempt,
     elif release:
         command.append("--release")
     if story_replay:
-        resource = story_replay_resource(cache, environment, tools, attempt, simulator)
+        resource = story_replay_resource(target if no_build_cache else cache,
+                                         environment, tools, attempt, simulator)
         environment["CS2_REPLAY_SOURCE_SHA256"] = attempt.source["sha256"]
         command.extend(("--", f"-Clink-arg={resource}"))
     log_path = archive / "build.log"
@@ -240,7 +275,7 @@ def build_workspace(environment: dict, tools: dict, release: bool, attempt,
     profile_directory = profile or ("release" if release else "debug")
     binary = archive / artifact.name
     archive_file(target / triple / profile_directory / artifact, binary,
-                 immutable_cache=cache / "artifact-blobs")
+                 immutable_cache=None if no_build_cache else cache / "artifact-blobs")
     if story_replay:
         attempt.run("replay_identity", [str(binary), "--source-sha256"],
                     env=environment, cwd=simulator, timeout=30)
@@ -255,7 +290,7 @@ def build_workspace(environment: dict, tools: dict, release: bool, attempt,
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=["snapshot", "toolchain", "build"])
+    parser.add_argument("phase", choices=["check", "snapshot", "toolchain", "build"])
     profiles = parser.add_mutually_exclusive_group()
     profiles.add_argument("--release", action="store_true")
     profiles.add_argument("--profile", choices=["playthrough", "perf"],
@@ -266,6 +301,8 @@ def main() -> None:
                         help="Build only the Windows GNU story_replay example (requires build --integration).")
     parser.add_argument("--freeze-source", action="store_true",
                         help="Copy verified build inputs to the cache before compiling story_replay.")
+    parser.add_argument("--no-build-cache", action="store_true",
+                        help="Use a disposable Cargo target, disable incremental compilation, and remove it after archiving outputs.")
     parser.add_argument("--refresh-content", action="store_true",
                         help="Rescan KCS provenance/startup only for new or changed game resources.")
     args = parser.parse_args()
@@ -277,6 +314,11 @@ def main() -> None:
         parser.error("--freeze-source requires build --integration --story-replay")
     if args.integration and args.phase != "build":
         parser.error("--integration applies only to build")
+    if args.no_build_cache and args.phase != "build":
+        parser.error("--no-build-cache applies only to build")
+    if args.phase == "check":
+        architecture_contract(ROOT / "reports/architecture_contract.json")
+        return
     if args.phase == "snapshot":
         snapshot(args.refresh_content)
         return
@@ -287,7 +329,7 @@ def main() -> None:
         print(json.dumps(tools, indent=2))
         return
     build(environment, tools, args.release, args.integration, story_replay=args.story_replay,
-          profile=args.profile, freeze_source=args.freeze_source)
+          profile=args.profile, freeze_source=args.freeze_source, no_build_cache=args.no_build_cache)
 
 
 if __name__ == "__main__":

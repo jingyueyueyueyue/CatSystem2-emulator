@@ -1,17 +1,20 @@
 use std::fs;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 struct TempDir(std::path::PathBuf);
 
 impl TempDir {
     fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system clock should be after the epoch")
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("cs2-cli-{suffix}"));
-        fs::create_dir_all(&path).expect("temporary directory should be created");
+        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("cs2-cli-{}-{suffix}-{sequence}", std::process::id()));
+        fs::create_dir(&path).expect("unique temporary directory should be created");
         Self(path)
     }
 }
@@ -71,6 +74,15 @@ fn push_immediate(value: u32, output: &mut Vec<u8>) {
     output.extend_from_slice(&value.to_le_bytes());
 }
 
+fn write_waiting_kcs(path:&std::path::Path) {
+    // Native65 yields the invocation without a payload. Jump back after the
+    // next resume so bounded multi-frame workflows have a live main loop.
+    let mut code=vec![0x2b,0x23];code.extend_from_slice(&65u32.to_le_bytes());
+    code.push(0x23);code.extend_from_slice(&0u32.to_le_bytes());
+    code.extend_from_slice(&[0x29,0x23]);code.extend_from_slice(&0u32.to_le_bytes());
+    write_kcs(path,&code);
+}
+
 fn unimplemented_native_program(index: u32) -> Vec<u8> {
     let mut code = Vec::new();
     push_immediate(index, &mut code);
@@ -80,6 +92,12 @@ fn unimplemented_native_program(index: u32) -> Vec<u8> {
     code.extend_from_slice(&[0x23, 0, 0, 0, 0, 0x3b]);
     code
 }
+
+// Stay outside reviewed ordinary native tables. Native 99 has an audio
+// receiver and native 123 has a legacy StringPlane receiver, so a zero-width
+// call to either tests malformed arguments rather than an unimplemented call.
+const UNKNOWN_RUN_NATIVE: u32 = u32::MAX - 1;
+const UNKNOWN_SMOKE_NATIVE: u32 = u32::MAX;
 
 #[test]
 fn help_and_scan_are_executable_workflows() {
@@ -111,7 +129,7 @@ fn direct_run_and_smoke_work_without_an_original_executable() {
     let third = TempDir::new();
     for temp in [&first, &second, &third] {
         fs::write(temp.0.join("sample.txt"), b"fixture").expect("fixture should be written");
-        write_kcs(&temp.0.join("main.kcs"), &[0x3b]);
+        write_waiting_kcs(&temp.0.join("main.kcs"));
     }
 
     let direct = Command::new(env!("CARGO_BIN_EXE_cs2-player"))
@@ -120,7 +138,7 @@ fn direct_run_and_smoke_work_without_an_original_executable() {
             "--frames",
             "2",
             "--budget",
-            "8",
+            "1024",
         ])
         .output()
         .expect("direct headless run should start");
@@ -139,7 +157,7 @@ fn direct_run_and_smoke_work_without_an_original_executable() {
             "--frames",
             "2",
             "--budget",
-            "8",
+            "1024",
         ])
         .output()
         .expect("three-sample smoke workflow should start");
@@ -158,7 +176,7 @@ fn run_rejects_vm_errors_but_accepts_normal_vm_halt() {
     write_kcs(&healthy.0.join("healthy.kcs"), &[0x3b]);
     write_kcs(
         &broken.0.join("broken.kcs"),
-        &unimplemented_native_program(99),
+        &unimplemented_native_program(UNKNOWN_RUN_NATIVE),
     );
 
     let halted = Command::new(env!("CARGO_BIN_EXE_cs2-player"))
@@ -170,7 +188,7 @@ fn run_rejects_vm_errors_but_accepts_normal_vm_halt() {
             "--frames",
             "1",
             "--budget",
-            "8",
+            "1024",
         ])
         .output()
         .expect("normal halt run should start");
@@ -191,7 +209,7 @@ fn run_rejects_vm_errors_but_accepts_normal_vm_halt() {
             "--frames",
             "1",
             "--budget",
-            "8",
+            "1024",
         ])
         .output()
         .expect("VM error run should start");
@@ -201,7 +219,7 @@ fn run_rejects_vm_errors_but_accepts_normal_vm_halt() {
     assert!(stderr.contains("vm-error"));
     assert!(stderr.contains("pc="));
     assert!(stderr.contains("opcode="));
-    assert!(stderr.contains("KCS native call 99 is not implemented"));
+    assert!(stderr.contains(&format!("KCS native call {UNKNOWN_RUN_NATIVE} is not implemented")));
 }
 
 #[test]
@@ -212,7 +230,7 @@ fn smoke_accepts_one_or_more_paths_and_reports_each_failure() {
     write_kcs(&first.0.join("start.kcs"), &[0x3b]);
     write_kcs(
         &second.0.join("start.kcs"),
-        &unimplemented_native_program(123),
+        &unimplemented_native_program(UNKNOWN_SMOKE_NATIVE),
     );
     write_kcs(&third.0.join("start.kcs"), &[0x3b]);
 
@@ -223,7 +241,7 @@ fn smoke_accepts_one_or_more_paths_and_reports_each_failure() {
             "--frames",
             "1",
             "--budget",
-            "8",
+            "1024",
             "--entry",
             "start.kcs",
         ])
@@ -240,7 +258,7 @@ fn smoke_accepts_one_or_more_paths_and_reports_each_failure() {
             "--frames",
             "1",
             "--budget",
-            "8",
+            "1024",
             "--entry",
             "start.kcs",
             first.0.to_str().expect("temporary path is UTF-8"),
@@ -260,7 +278,7 @@ fn smoke_accepts_one_or_more_paths_and_reports_each_failure() {
     assert!(batch_stdout.contains("smoke[2]: error"));
     assert!(batch_stdout.contains("smoke[3]: ok"));
     assert!(batch_stdout.contains("vm-error"));
-    assert!(batch_stdout.contains("KCS native call 123 is not implemented"));
+    assert!(batch_stdout.contains(&format!("KCS native call {UNKNOWN_SMOKE_NATIVE} is not implemented")));
     assert!(batch_stdout.contains("smoke: failed samples=1/3 frames=1"));
     assert!(String::from_utf8_lossy(&batch.stderr).contains("smoke failed: 1/3"));
 }
@@ -274,6 +292,7 @@ fn diff_has_stable_success_and_failure_exit_codes() {
     fs::write(equal.0.join("sample.txt"), b"fixture").expect("fixture should be written");
     fs::write(different.0.join("sample.txt"), b"different").expect("fixture should be written");
     for temp in [&left, &equal, &different] {
+        write_waiting_kcs(&temp.0.join("main.kcs"));
         fs::create_dir_all(temp.0.join("config")).expect("config directory should be created");
         fs::write(temp.0.join("config/startup.xml"), b"<startup/>")
             .expect("config fixture should be written");
@@ -362,6 +381,7 @@ fn json_workflows_use_the_stable_cli_schema() {
     let right = TempDir::new();
     for temp in [&left, &right] {
         fs::write(temp.0.join("sample.txt"), b"fixture").expect("fixture should be written");
+        write_waiting_kcs(&temp.0.join("main.kcs"));
     }
 
     let run_json = |args: &[&str]| -> serde_json::Value {

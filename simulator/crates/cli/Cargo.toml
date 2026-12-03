@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 cs2-formats = { path = "../formats" }
-cs2-desktop = { path = "../desktop" }
+cs2-desktop = { path = "../desktop", features = ["diagnostics"] }
 cs2-runtime = { path = "../runtime" }
 cs2-script = { path = "../script" }
 serde.workspace = true

@@ -8,15 +8,13 @@ use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::Path;
 
-// Probe the actual script codec within each legacy archive. A numbered update
-// can also be a Japanese archive, even if it contains a same-named scene.
-const GBK_SCENE_ARCHIVES: [(&str, &[&str]); 3] = [
-    ("scene.int", &["aft_002.cst", "BLAOP1_END.cst"]),
-    ("update01.int", &["op.cst", "com01.cst"]),
-    ("update05.int", &["common00.cst", "common01.cst"]),
-];
-const DAYDREAM_PATCH: (&str, &[&str]) = ("update03.int", &["prologue.cst", "c00_01.cst"]);
-const CAMPANELLA_GLYPH_PATCH: &str = "update00.int";
+#[path = "resource_patch_profiles.rs"]
+mod patch_profiles;
+
+#[path = "game_patch_manifest.rs"]
+pub mod game_patch_manifest;
+pub use game_patch_manifest::{GamePatchManifest, FesPatchRuleKind, PatchManifestSource};
+
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GameLanguage {
@@ -89,6 +87,12 @@ pub struct ResourceRouter {
     declared_localization_patches: Vec<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     localization_font_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    patch_manifest_sources: Vec<PatchManifestSource>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    fes_patch_rules: Vec<game_patch_manifest::ResolvedFesPatchRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ignored_empty_entries: Vec<(usize, String)>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -102,19 +106,6 @@ pub enum LocalizedSceneEncoding {
 const LOCALIZATION_MANIFEST: &str = "cs2-localization.json";
 pub(crate) const ARCHIVE_LIST_WARNING_PREFIX: &str = "archive list: ";
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LocalizationManifest {
-    patches: Vec<LocalizationPatch>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LocalizationPatch {
-    archive: String,
-    scene_encoding: Option<LocalizedSceneEncoding>,
-    font_family: Option<String>,
-}
 
 fn valid_font_family(name: &str) -> Option<&str> {
     let name = name.trim();
@@ -127,7 +118,8 @@ impl Default for ResourceRouter {
         Self { slots: vec![ResourceSlot::default(); 256], groups: Vec::new(), patches: Vec::new(),
             island_chinese_scene: None, island_chinese_fes: None, daydream_gbk_scene_archive: None,
             campanella_glyph_patch: None, localized_scene_encodings: Vec::new(),
-            declared_localization_patches: Vec::new(), localization_font_family: None }
+            declared_localization_patches: Vec::new(), localization_font_family: None,
+            patch_manifest_sources: Vec::new(), fes_patch_rules: Vec::new(), ignored_empty_entries: Vec::new() }
     }
 }
 
@@ -157,6 +149,15 @@ pub(crate) fn encode_wide_name<'a>(name: &str, scratch: &'a mut [u16; MAX_PATH_U
 enum RouteSource<'a> { File(&'a [u16]), Archive(u8), Patch(usize) }
 
 impl ResourceRouter {
+    pub fn patch_manifest_sources(&self) -> &[PatchManifestSource] { &self.patch_manifest_sources }
+
+    /// Rules only authorize a named, implemented compatibility behavior on
+    /// exact source bytes. Unknown opcodes and arbitrary FES rewrites are not
+    /// expressible by this manifest.
+    pub fn fes_patch_rules(&self, index: &crate::ResourceIndex, candidate: &crate::ResourceCandidate, bytes: &[u8]) -> Vec<FesPatchRuleKind> {
+        game_patch_manifest::matching_fes_rules(&self.fes_patch_rules, index, candidate, bytes)
+    }
+
     pub fn localization_font_family(&self) -> Option<&str> {
         self.localization_font_family.as_deref()
     }
@@ -177,6 +178,7 @@ impl ResourceRouter {
         // Both versions of C301_02_end jump here, but this translation's
         // directory points to an empty member at EOF. Keep the base scene.
         self.campanella_glyph_patch == Some(archive) && name.eq_ignore_ascii_case("C301_03.cst")
+            || self.ignored_empty_entries.iter().any(|(source, member)| *source == archive && member.eq_ignore_ascii_case(name))
     }
 
     pub fn localized_scene_encoding(
@@ -537,37 +539,9 @@ impl ResourceRouter {
         patches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         builder.router.patches = patches.into_iter().filter(|(_, _, entry)| entry.is_readable())
             .map(|(_, archive, entry)| ArchiveMount { archive, path: entry.path.to_string_lossy().encode_utf16().collect() }).collect();
+        builder.bind_builtin_profiles();
+        builder.record_builtin_profiles();
         builder.bind_localization_patches()?;
-        let gbk_archives = GBK_SCENE_ARCHIVES.map(|(name, scenes)| builder.gbk_scene_archive(name, scenes));
-        let daydream = builder.gbk_scene_archive(DAYDREAM_PATCH.0, DAYDREAM_PATCH.1);
-        let campanella = builder.campanella_patch();
-        // This patch replaced the base scene archive on disk. Keep its codec
-        // even in Japanese mode so the remaining installed text is readable.
-        if let Some(archive) = gbk_archives[0] {
-            builder.router.localized_scene_encodings.push((archive, LocalizedSceneEncoding::Gbk));
-        }
-        if index.game_language() == GameLanguage::Japanese {
-            let disabled = [gbk_archives[1], gbk_archives[2], campanella, builder.utate_glyph_patch(), daydream];
-            builder.router.patches.retain(|mount| !disabled.contains(&Some(mount.archive)));
-            return Ok(builder.router);
-        }
-        if builder.router.localization_font_family.is_none() {
-            builder.router.localization_font_family = builder.installed_uif_font_family();
-        }
-        builder.router.campanella_glyph_patch = campanella;
-        let labyrinth_patch = base.join(crate::resource::LABYRINTH_PATCH);
-        if let Some((archive, entry)) = index.archives().iter().enumerate()
-            .find(|(_, entry)| entry.is_readable() && physical_path_equal(&entry.path, &labyrinth_patch))
-        {
-            builder.router.patches.insert(0, ArchiveMount {
-                archive, path: entry.path.to_string_lossy().encode_utf16().collect(),
-            });
-            builder.router.localized_scene_encodings.push((archive, LocalizedSceneEncoding::Gbk));
-        }
-        for archive in gbk_archives.into_iter().skip(1).flatten() {
-            builder.router.localized_scene_encodings.push((archive, LocalizedSceneEncoding::Gbk));
-        }
-        builder.router.daydream_gbk_scene_archive = daydream;
 
         Ok(builder.router)
     }
@@ -583,197 +557,6 @@ struct MountBuilder<'a> {
 }
 
 impl MountBuilder<'_> {
-    fn bind_localization_patches(&mut self) -> RuntimeResult<()> {
-        let relative = self.base.join(LOCALIZATION_MANIFEST);
-        if !self.index.files().iter().any(|file| file.relative_path == relative) {
-            return Ok(());
-        }
-        let path = self.index.root().join(relative);
-        let read_error = |source| RuntimeError::Io { path: path.clone(), source };
-        const MAX_MANIFEST_BYTES: usize = 64 * 1024;
-        let mut bytes = Vec::new();
-        std::fs::File::open(&path).map_err(read_error)?
-            .take((MAX_MANIFEST_BYTES + 1) as u64).read_to_end(&mut bytes).map_err(read_error)?;
-        if bytes.len() > MAX_MANIFEST_BYTES {
-            return Err(error("cs2-localization.json exceeds 64 KiB"));
-        }
-        let manifest: LocalizationManifest = serde_json::from_slice(&bytes)
-            .map_err(|cause| error(&format!("cs2-localization.json: {cause}")))?;
-        let language = self.index.game_language();
-        let use_translation = language != GameLanguage::Japanese;
-        let mut patches = Vec::with_capacity(manifest.patches.len());
-        let mut declared = BTreeSet::new();
-        for patch in manifest.patches {
-            let name = Path::new(&patch.archive);
-            if name.file_name() != Some(name.as_os_str())
-                || patch.archive.contains(['/', '\\', ':', '\0'])
-                || !name.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("int"))
-            {
-                return Err(error("cs2-localization.json requires a local .int archive filename"));
-            }
-            if !declared.insert(patch.archive.to_ascii_lowercase()) {
-                return Err(error(&format!("cs2-localization.json: duplicate archive {}", patch.archive)));
-            }
-            let relative = self.base.join(name);
-            let Some((archive, entry)) = self.index.archives().iter().enumerate()
-                .find(|(_, entry)| physical_path_equal(&entry.path, &relative) && entry.is_readable())
-            else {
-                if language == GameLanguage::Localized {
-                    return Err(error(&format!("cs2-localization.json: unreadable archive {}", patch.archive)));
-                }
-                continue;
-            };
-            patches.push(ArchiveMount { archive, path: entry.path.to_string_lossy().encode_utf16().collect() });
-            if use_translation {
-                self.router.declared_localization_patches.push(archive);
-                if let Some(encoding) = patch.scene_encoding {
-                    self.router.localized_scene_encodings.push((archive, encoding));
-                }
-                if let Some(family) = patch.font_family {
-                    let family = valid_font_family(&family)
-                        .ok_or_else(|| error("cs2-localization.json: invalid font family"))?;
-                    self.router.localization_font_family.get_or_insert_with(|| family.to_owned());
-                }
-            }
-        }
-        // Declared patches come first. Keep the original update order for the fallback.
-        self.router.patches.retain(|existing|
-            !patches.iter().any(|mount| mount.archive == existing.archive));
-        if !use_translation { return Ok(()); }
-        patches.append(&mut self.router.patches);
-        self.router.patches = patches;
-        Ok(())
-    }
-
-    fn installed_uif_font_family(&self) -> Option<String> {
-        let relative = self.base.join("uif_config.json");
-        let config = self.index.files().iter()
-            .find(|file| physical_path_equal(&file.relative_path, &relative) && file.size <= 64 * 1024)?;
-        let mut bytes = Vec::new();
-        std::fs::File::open(self.index.root().join(&config.relative_path)).ok()?
-            .take(64 * 1024 + 1).read_to_end(&mut bytes).ok()?;
-        if bytes.len() > 64 * 1024 { return None; }
-        let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
-        let config: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-        let substitution = &config["character_substitution"];
-        let fonts = &config["font_manager"];
-        let creation = &fonts["spoof_creation"];
-        if substitution["enable"].as_bool() != Some(true)
-            || fonts["enable"].as_bool() != Some(true)
-            || creation["enable"].as_bool() != Some(true)
-            || !fonts["resource_files"].as_array()?.iter().filter_map(serde_json::Value::as_str)
-                .any(|name| self.index.files().iter().any(|file|
-                    physical_path_equal(&file.relative_path, &self.base.join(name))))
-        {
-            return None;
-        }
-        valid_font_family(creation["override_face"].as_str()?).map(str::to_owned)
-    }
-
-    fn bind_island_translation(&mut self) {
-        for (original, translated, marker) in [
-            ("scene.int", "cnscene.int", "BAD_02.cst"),
-            ("fes.int", "cnfes.int", "title.fes"),
-        ] {
-            let Some(chinese) = self.archive_named(translated) else { continue; };
-            let Some(japanese) = self.archive_named(original) else { continue; };
-            // These archives substitute the original slot, so a partial
-            // overlay belongs in the ordinary localization manifest instead.
-            let names: BTreeSet<_> = self.index.archives()[chinese].entries.iter()
-                .map(|entry| entry.raw_name.to_ascii_lowercase()).collect();
-            if !names.contains(marker.to_ascii_lowercase().as_bytes())
-                || !self.index.archives()[japanese].entries.iter().all(|entry|
-                    names.contains(&entry.raw_name.to_ascii_lowercase()))
-            {
-                continue;
-            }
-            let mut mounted = false;
-            for slot in &mut self.router.slots {
-                if let Some(mount) = &mut slot.archive && mount.archive == japanese {
-                    mount.archive = chinese;
-                    mounted = true;
-                }
-            }
-            if mounted {
-                if translated == "cnscene.int" {
-                    self.router.island_chinese_scene = Some(chinese);
-                } else {
-                    self.router.island_chinese_fes = Some(chinese);
-                }
-            }
-        }
-    }
-
-    fn archive_named(&self, name: &str) -> Option<usize> {
-        let path = self.base.join(name);
-        self.index.archives().iter().position(|entry|
-            physical_path_equal(&entry.path, &path) && entry.is_readable())
-    }
-
-    fn archive_scene(&self, archive: usize, member: &str) -> Option<cs2_script::CstDocument> {
-        let path = self.index.root().join(&self.index.archives()[archive].path);
-        let candidate = self.index.archive_candidates(member).find(|candidate| {
-            matches!(&candidate.location, crate::ResourceLocation::Archive { path: source, .. }
-                if *source == path)
-        })?;
-        let bytes = self.index.read_candidate_bounded(candidate, 256 * 1024).ok()??;
-        cs2_script::CstDocument::parse(&bytes).ok()
-    }
-
-    fn gbk_scene_archive(&self, name: &str, probes: &[&str]) -> Option<usize> {
-        let archive = self.archive_named(name)?;
-        probes.iter().any(|name| {
-            let Some(scene) = self.archive_scene(archive, name) else { return false; };
-            let dialogue = scene.records.iter().filter(|line| matches!(line.kind, 0x20 | 0x21));
-            dialogue.clone().any(|line|
-                SHIFT_JIS.decode_without_bom_handling_and_without_replacement(&line.text).is_none())
-                && dialogue.into_iter().all(|line|
-                    GBK.decode_without_bom_handling_and_without_replacement(&line.text).is_some())
-        }).then_some(archive)
-    }
-
-    fn campanella_patch(&self) -> Option<usize> {
-        let patch = self.archive_named(CAMPANELLA_GLYPH_PATCH)?;
-        let scene = self.archive_named("scene.int")?;
-        let transition = self.archive_scene(patch, "C301_02_end.cst")?;
-        let destination = self.archive_scene(scene, "C301_03.cst")?;
-        (transition.records.iter().any(|record| record.kind == 0x30 && record.text == b"next C301_03")
-            && !destination.records.is_empty()
-            && self.index.archives()[patch].entries.iter().any(|entry|
-                entry.name.eq_ignore_ascii_case("C301_03.cst") && entry.size == 0))
-            .then_some(patch)
-    }
-
-    fn utate_glyph_patch(&self) -> Option<usize> {
-        let archive = self.archive_named("update02.int")?;
-        let entries = &self.index.archives()[archive].entries;
-        if !entries.iter().any(|entry| entry.name.eq_ignore_ascii_case("01_end.cst"))
-            || !entries.iter().all(|entry| entry.name.to_ascii_lowercase().ends_with(".cst"))
-        {
-            return None;
-        }
-        let local_file = |name: &str| {
-            let path = self.base.join(name);
-            self.index.files().iter().find(|file| physical_path_equal(&file.relative_path, &path))
-        };
-        local_file("UTATEMEGURI.id")?;
-        local_file("UtateMeguriSimplifiedChinese.otf")?;
-        let config = local_file("uif_config.json")?;
-        let mut bytes = Vec::new();
-        std::fs::File::open(self.index.root().join(&config.relative_path)).ok()?
-            .take(64 * 1024 + 1).read_to_end(&mut bytes).ok()?;
-        if bytes.len() > 64 * 1024 {
-            return None;
-        }
-        let config: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-        let substitutions = &config["character_substitution"];
-        let source = substitutions["source_characters"].as_str()?;
-        let target = substitutions["target_characters"].as_str()?;
-        (substitutions["enable"].as_bool() == Some(true) && !source.is_empty()
-            && source.chars().count() == target.chars().count())
-            .then_some(archive)
-    }
-
     fn register(&mut self, prefix: &str, directory: &str) -> RuntimeResult<Option<u8>> {
         // PE 52c7f1..52c83b unloads an existing successful mount with the
         // same actual loaded name before taking the first free pointer slot.
@@ -967,7 +750,7 @@ mod localization_manifest_tests {
     #[test]
     fn campanella_loads_the_base_scene_after_the_localized_transition() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../games/祝福のカンパネラ");
-        if !root.join(CAMPANELLA_GLYPH_PATCH).is_file() { return; }
+        if !root.join(patch_profiles::CAMPANELLA_GLYPH_PATCH).is_file() { return; }
         let index = crate::ResourceIndex::scan_with_language(root, GameLanguage::Localized).unwrap();
         let select_scene = |source| {
             index.category_names(b"scene", source).unwrap().into_iter().find_map(|name|

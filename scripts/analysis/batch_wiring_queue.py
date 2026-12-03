@@ -14,6 +14,7 @@ import re
 
 from native_batch_contracts import analyze
 from native_coverage import RustSource
+from player_source_paths import player_source_dir
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -39,7 +40,7 @@ def command_sites(entry: dict) -> list[dict]:
 
 def receivers() -> dict[int, list[dict]]:
     result = defaultdict(list)
-    for path in sorted((ROOT / "simulator/crates/desktop/src").glob("*.rs")):
+    for path in sorted(player_source_dir(ROOT).glob("*.rs")):
         raw = path.read_bytes()
         text = raw.decode("utf-8-sig")
         if not re.search(r"match\s+(?:command|packet|message)\.code\s*\{", text):

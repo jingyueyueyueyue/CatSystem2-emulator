@@ -11,7 +11,8 @@ use crate::{HeadlessPlayer, HostEffectSettings, HostMenuItem};
 #[path = "settings_menu_general_windows.rs"]
 mod general;
 pub(super) use general::{apply as apply_general_policy, camouflaged as general_camouflaged};
-use super::settings_menu_native::{HostSettingKind, HostSettingsEdit, HostSettingsPage,
+use cs2_player_core::{HostSettingKind, HostSettingsEdit, HostSettingsPage};
+use cs2_player_core::host_ui::{
     settings_decimal_text, settings_decimal_value, settings_preset_edit, settings_sound_edit, input_view_checks,
     font_face_indices, font_select, font_reset};
 

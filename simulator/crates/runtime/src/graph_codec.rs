@@ -227,6 +227,8 @@ impl<'de> de::Deserializer<'de> for &mut Reader<'de> {
         let minimum = match name {
             "FesScriptDriver" => len.saturating_sub(6),
             "BacklogSnapshot" => len.saturating_sub(1),
+            "HostContinuation" => len.saturating_sub(1),
+            "GraphCompatibilityIdentity" => len.saturating_sub(1),
             _ => len,
         };
         self.sequence(visitor, Some(minimum..=len), false)

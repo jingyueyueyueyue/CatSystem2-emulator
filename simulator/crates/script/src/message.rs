@@ -390,8 +390,16 @@ mod tests {
         .unwrap();
         assert_eq!(layout.entries.len(), 3);
         assert_eq!(layout.entries[0].token_index, 0);
-        assert_eq!(layout.entries[1].line, 0);
-        assert_eq!(layout.entries[2].line, 1);
+        assert_eq!(layout.entries[0].line, 0);
+        assert_eq!(layout.entries[1].token_index, 0);
+        assert_eq!(layout.entries[1].line, 1);
+        assert_eq!(layout.entries[2].token_index, 2);
+        assert_eq!(layout.entries[2].line, 2);
+        assert_eq!(layout.entries[0].position, [0, 0]);
+        assert_eq!(layout.entries[1].position, [0, 20]);
+        assert_eq!(layout.entries[2].position, [0, 40]);
+        assert_eq!(layout.line_count, 3);
+        assert_eq!(layout.cursor, [16, 40]);
     }
 
     #[test]

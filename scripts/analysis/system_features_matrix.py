@@ -5,6 +5,7 @@ from collections import Counter, defaultdict
 import json
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
+from player_source_paths import player_source_dir
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -62,7 +63,7 @@ def escaped(value):
 
 
 def source_candidates(root):
-    desktop = root / "simulator/crates/desktop/src"
+    desktop = player_source_dir(root)
     script = root / "simulator/crates/script/src"
     files = {*desktop.glob("fes*.rs"), *(desktop / name for name in FES_DISPATCH),
              script / "scene.rs", *script.glob("fes*.rs"), *script.glob("fes/**/*.rs")}

@@ -582,7 +582,7 @@ static FEATURES_11: &[NativeFeature] = &[
 
 static KNOWN_PROFILES: &[FeatureProfile] = &[
     FeatureProfile {
-        pe_sha256: "0e1dde51e86e9152d8e1d27b82efb15916cb9f82d23dd30990212fafd96c8b9f",
+        pe_sha256: crate::engine_identity_quirks::ReviewedEngine::V401.sha256(),
         file_version: "2.6.1.74",
         table: OrdinaryTableFingerprint {
             table_rva: 0x0073c900,
@@ -594,7 +594,7 @@ static KNOWN_PROFILES: &[FeatureProfile] = &[
         reviewed: FEATURES_0,
     },
     FeatureProfile {
-        pe_sha256: "1f3288d5fd5408bee4d395faab708aca78c9eeaa6c172dc06dcce09c844ba9d5",
+        pe_sha256: crate::engine_identity_quirks::ReviewedEngine::Daydream.sha256(),
         file_version: "2.6.1.90",
         table: OrdinaryTableFingerprint {
             table_rva: 0x006250e8,
@@ -606,7 +606,7 @@ static KNOWN_PROFILES: &[FeatureProfile] = &[
         reviewed: FEATURES_1,
     },
     FeatureProfile {
-        pe_sha256: "3b359fc2d737d5ceed454d6b65e6e5b5e6dfb4a24cf88ee361df86e454203f18",
+        pe_sha256: crate::engine_identity_quirks::ReviewedEngine::Newton.sha256(),
         file_version: "2.6.1.78",
         table: OrdinaryTableFingerprint {
             table_rva: 0x0051fc80,
@@ -618,7 +618,7 @@ static KNOWN_PROFILES: &[FeatureProfile] = &[
         reviewed: FEATURES_2,
     },
     FeatureProfile {
-        pe_sha256: "474cc11d875d7be9df9581f3a55d64698ccf4e760c44013df403cced85e505f1",
+        pe_sha256: crate::engine_identity_quirks::ReviewedEngine::Island.sha256(),
         file_version: "2.6.1.68",
         table: OrdinaryTableFingerprint {
             table_rva: 0x0035a948,
@@ -630,7 +630,7 @@ static KNOWN_PROFILES: &[FeatureProfile] = &[
         reviewed: FEATURES_3,
     },
     FeatureProfile {
-        pe_sha256: "4ccb48ad4bb6bfb5a15a45b8e1f2c2e62072cfad9f1487f869561a473770ed94",
+        pe_sha256: crate::engine_identity_quirks::ReviewedEngine::Radio.sha256(),
         file_version: "2.6.1.80",
         table: OrdinaryTableFingerprint {
             table_rva: 0x005f1d38,
@@ -642,7 +642,7 @@ static KNOWN_PROFILES: &[FeatureProfile] = &[
         reviewed: FEATURES_4,
     },
     FeatureProfile {
-        pe_sha256: "63de0e14cd8ce11ad2d68e7ed6076641ff5e5b73d822603cc52764009d812976",
+        pe_sha256: crate::engine_identity_quirks::ReviewedEngine::Yukikoi.sha256(),
         file_version: "2.6.1.90",
         table: OrdinaryTableFingerprint {
             table_rva: 0x006270e8,
@@ -654,7 +654,7 @@ static KNOWN_PROFILES: &[FeatureProfile] = &[
         reviewed: FEATURES_5,
     },
     FeatureProfile {
-        pe_sha256: "6f75ae3877e018de1982a68f1089c127870d895d748c6290dd2ee85cd8daa4de",
+        pe_sha256: crate::engine_identity_quirks::ReviewedEngine::NewtonLocalized.sha256(),
         file_version: "2.6.1.78",
         table: OrdinaryTableFingerprint {
             table_rva: 0x0051fc80,
@@ -666,7 +666,7 @@ static KNOWN_PROFILES: &[FeatureProfile] = &[
         reviewed: FEATURES_6,
     },
     FeatureProfile {
-        pe_sha256: "ac226c8455eff72114d6b1b9929fae01ac49ba90b8ba579f049f179c4c6dd8d5",
+        pe_sha256: crate::engine_identity_quirks::ReviewedEngine::GrisaiaLabyrinth.sha256(),
         file_version: "2.6.1.37",
         table: OrdinaryTableFingerprint {
             table_rva: 0x002a9080,
@@ -678,7 +678,7 @@ static KNOWN_PROFILES: &[FeatureProfile] = &[
         reviewed: FEATURES_7,
     },
     FeatureProfile {
-        pe_sha256: "c2af2ee9baf4b26a3c2cf8a1c867f15f92b54ad1ac5fac381858046a47818f6c",
+        pe_sha256: crate::engine_identity_quirks::ReviewedEngine::GrisaiaEden.sha256(),
         file_version: "2.6.1.58",
         table: OrdinaryTableFingerprint {
             table_rva: 0x002e0170,
@@ -690,7 +690,7 @@ static KNOWN_PROFILES: &[FeatureProfile] = &[
         reviewed: FEATURES_8,
     },
     FeatureProfile {
-        pe_sha256: "c47c9d883126f641ce07d92eb57b6ac9833fe7495996001c12c68c55b99974d3",
+        pe_sha256: crate::engine_identity_quirks::ReviewedEngine::Kokonatsu.sha256(),
         file_version: "2.6.1.70",
         table: OrdinaryTableFingerprint {
             table_rva: 0x00364900,
@@ -702,7 +702,7 @@ static KNOWN_PROFILES: &[FeatureProfile] = &[
         reviewed: FEATURES_9,
     },
     FeatureProfile {
-        pe_sha256: "c48d383c335c5b283bb0c17bd9f14b2b8bfef4a2e3d635365157b1c69498df78",
+        pe_sha256: crate::engine_identity_quirks::ReviewedEngine::Hatsumira.sha256(),
         file_version: "2.6.1.68",
         table: OrdinaryTableFingerprint {
             table_rva: 0x0035a948,
@@ -714,7 +714,7 @@ static KNOWN_PROFILES: &[FeatureProfile] = &[
         reviewed: FEATURES_10,
     },
     FeatureProfile {
-        pe_sha256: "c71c5b85e6eca660474f156d96b0021a53a5f05690dd077d7861d72ff5b11adc",
+        pe_sha256: crate::engine_identity_quirks::ReviewedEngine::Nekopara.sha256(),
         file_version: "2.6.1.76",
         table: OrdinaryTableFingerprint {
             table_rva: 0x0062dd38,

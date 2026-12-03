@@ -15,7 +15,10 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 
+from player_source_paths import native_dispatch_source, player_source_dir, player_source_prefix
+
 ROOT = Path(__file__).resolve().parents[2]
+PLAYER = player_source_prefix(ROOT)
 REPORT = ROOT / "reports" / "workload_status_20261116"
 
 
@@ -35,22 +38,22 @@ def reviewed_partial_routes() -> list[dict]:
     """
     checks = [
         ([576], {
-            "simulator/crates/desktop/src/lib.rs":
+            native_dispatch_source(ROOT).relative_to(ROOT).as_posix():
                 ("if index == 576", "return self.restore_css_task_native(arguments)"),
-            "simulator/crates/desktop/src/css_task_native.rs":
-                ("fn restore_css_task_native", "const COMMANDS:", "self.receive_css_task_command"),
+            f"{PLAYER}/css_task_native.rs":
+                ("fn restore_css_task_native", "self.css_restore_spec()", "self.receive_css_task_command"),
         }),
         ([688, 689], {
-            "simulator/crates/desktop/src/lib.rs":
+            native_dispatch_source(ROOT).relative_to(ROOT).as_posix():
                 ("native_tasks::ObjectGraphReceiver::supports(index)",
                  "return self.portable_object_graph_native(index, arguments)"),
-            "simulator/crates/desktop/src/native_tasks.rs":
+            f"{PLAYER}/native_tasks.rs":
                 ("pub(crate) use object_graph::ObjectGraphReceiver;",),
-            "simulator/crates/desktop/src/object_graph.rs":
+            f"{PLAYER}/object_graph.rs":
                 ("matches!(index, 688 | 689)", "fn portable_object_graph_native",
                  "return self.original_state_tree_native(index, args)"),
-            "simulator/crates/desktop/src/state_tree_native.rs":
-                ("fn original_state_tree_native", "self.state_tree_abi()"),
+            f"{PLAYER}/state_tree_native.rs":
+                ("fn original_state_tree_native", "self.data_services.capability_resolver().state_tree()"),
         }),
     ]
     result = []
@@ -186,7 +189,7 @@ def build_report() -> dict:
                 if row["classification"] == "runtime translation PNG archive FUYINPAK"),
             "reader_implemented_not_rerun": True,
             "image_replacement_source_implemented": (
-                ROOT / "simulator/crates/desktop/src/image_island_patch.rs").is_file(),
+                ROOT / f"{PLAYER}/image_island_patch.rs").is_file(),
             "image_replacement_verified": False,
         }
     return {

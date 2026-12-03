@@ -482,7 +482,7 @@ dependencies = [
 name = "cs2-android"
 version = "0.1.0"
 dependencies = [
- "cs2-desktop",
+ "cs2-player-core",
  "cs2-runtime",
 ]
 
@@ -504,22 +504,13 @@ name = "cs2-desktop"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "ash",
- "cs2-formats",
+ "cs2-player-core",
  "cs2-renderer",
  "cs2-runtime",
- "cs2-script",
- "encoding_rs",
- "fontdue",
  "image",
- "lewton",
- "libc",
- "ogg",
  "pollster",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
- "ttf-parser",
  "wgpu",
  "windows-sys 0.52.0",
  "winit",
@@ -536,6 +527,33 @@ dependencies = [
  "image",
  "lewton",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "cs2-player-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ash",
+ "cs2-formats",
+ "cs2-renderer",
+ "cs2-runtime",
+ "cs2-script",
+ "encoding_rs",
+ "flate2",
+ "fontdue",
+ "image",
+ "lewton",
+ "libc",
+ "naga",
+ "ogg",
+ "pollster",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "ttf-parser",
+ "wgpu",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

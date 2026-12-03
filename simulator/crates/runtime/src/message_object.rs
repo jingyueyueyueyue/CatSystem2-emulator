@@ -1461,6 +1461,36 @@ impl MessageLayout {
     }
 }
 
+/// Backends consume the previous entry positions in local coordinates. Borrow
+/// the retained layout for the synchronous call and restore it on every exit.
+struct LocalLayout<'a> {
+    layout: &'a mut MessageLayout,
+    offset: [i32; 2],
+}
+
+impl<'a> LocalLayout<'a> {
+    fn new(layout: &'a mut MessageLayout, offset: [i32; 2]) -> Self {
+        if offset != [0; 2] {
+            for entry in &mut layout.entries {
+                entry.position[0] = entry.position[0].wrapping_sub(offset[0]);
+                entry.position[1] = entry.position[1].wrapping_sub(offset[1]);
+            }
+        }
+        Self { layout, offset }
+    }
+}
+
+impl Drop for LocalLayout<'_> {
+    fn drop(&mut self) {
+        if self.offset != [0; 2] {
+            for entry in &mut self.layout.entries {
+                entry.position[0] = entry.position[0].wrapping_add(self.offset[0]);
+                entry.position[1] = entry.position[1].wrapping_add(self.offset[1]);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MessageGlyphState {
     #[default]
@@ -1668,6 +1698,47 @@ impl ParserState {
             font_overrides: initial_font_overrides(),
             font_depth: 0,
         }
+    }
+}
+
+/// Parsing only appends atoms/font names and changes these scalar fields.
+/// A checkpoint preserves failed-prepare semantics without cloning the page.
+struct ParsedAppend<'a> {
+    state: &'a mut ParserState,
+    atoms: &'a mut Vec<MessageAtom>,
+    style: MessageStyle,
+    restore_color: u32,
+    next_group: u32,
+    accumulated_units: u32,
+    font_depth: u32,
+    font_names: usize,
+    atom_count: usize,
+    committed: bool,
+}
+
+impl<'a> ParsedAppend<'a> {
+    fn new(state: &'a mut ParserState, atoms: &'a mut Vec<MessageAtom>) -> Self {
+        Self {
+            style: state.style, restore_color: state.restore_color, next_group: state.next_group,
+            accumulated_units: state.accumulated_units, font_depth: state.font_depth,
+            font_names: state.font_overrides.len(), atom_count: atoms.len(),
+            state, atoms, committed: false,
+        }
+    }
+
+    fn commit(mut self) { self.committed = true; }
+}
+
+impl Drop for ParsedAppend<'_> {
+    fn drop(&mut self) {
+        if self.committed { return; }
+        self.atoms.truncate(self.atom_count);
+        self.state.style = self.style;
+        self.state.restore_color = self.restore_color;
+        self.state.next_group = self.next_group;
+        self.state.accumulated_units = self.accumulated_units;
+        self.state.font_depth = self.font_depth;
+        self.state.font_overrides.truncate(self.font_names);
     }
 }
 
@@ -2408,35 +2479,25 @@ impl MessageObject {
             .configuration
             .as_ref()
             .ok_or_else(|| invalid("message object is not configured"))?;
-        let mut parser = self
+        let parser = self
             .parser
-            .clone()
+            .as_mut()
             .ok_or_else(|| invalid("message parser is missing"))?;
-        let mut atoms = self.atoms.clone();
-        let mut identifiers = self.identifiers.clone();
-        parse_append(
-            &self.source,
-            self.parsed_bytes,
-            self.encoding,
-            configuration,
-            time_scale,
-            &mut parser,
-            &mut atoms,
-            &mut identifiers,
-        )?;
-        let mut previous = self.layout.clone();
-        if let Some(layout) = &mut previous {
-            for entry in &mut layout.entries {
-                entry.position[0] = entry.position[0].wrapping_sub(self.local_offset[0]);
-                entry.position[1] = entry.position[1].wrapping_sub(self.local_offset[1]);
-            }
+        let parsed = ParsedAppend::new(parser, &mut self.atoms);
+        let mut identifiers = BTreeMap::new();
+        if self.parsed_bytes != self.source.len() {
+            parse_append(
+                &self.source, self.parsed_bytes, self.encoding, configuration, time_scale,
+                parsed.state, parsed.atoms, &mut identifiers,
+            )?;
         }
-        let mut layout = backend.layout_with_break_characters(
-            configuration,
-            &atoms,
-            previous.as_ref(),
-            &self.break_characters,
-        )?;
+        let mut layout = {
+            let previous = self.layout.as_mut().map(|layout| LocalLayout::new(layout, self.local_offset));
+            backend.layout_with_break_characters(
+                configuration, parsed.atoms,
+                previous.as_ref().map(|previous| &*previous.layout), &self.break_characters,
+            )?
+        };
         for entry in &mut layout.entries {
             entry.position[0] = entry.position[0].wrapping_add(self.local_offset[0]);
             entry.position[1] = entry.position[1].wrapping_add(self.local_offset[1]);
@@ -2444,21 +2505,20 @@ impl MessageObject {
         layout.cursor[0] = layout.cursor[0].wrapping_add(self.local_offset[0]);
         layout.cursor[1] = layout.cursor[1].wrapping_add(self.local_offset[1]);
         layout.bottom = layout.bottom.wrapping_add(self.local_offset[1]);
-        layout.validate(&atoms)?;
-        let mut old = BTreeMap::new();
-        if let Some(previous) = &self.layout {
-            for (index, entry) in previous.entries.iter().enumerate() {
-                if let Some(atom) = entry.atom {
-                    old.insert(atom, (self.states[index], self.deadlines[index]));
-                }
-            }
-        }
+        layout.validate(parsed.atoms)?;
+        // Both validated layouts preserve atom order. Match their entries in
+        // one pass, including changes to inserted automatic newlines.
+        let mut old = self.layout.iter().flat_map(|layout| layout.entries.iter().enumerate())
+            .filter_map(|(index, entry)| entry.atom.map(|atom| {
+                (atom, self.states[index], self.deadlines[index])
+            })).peekable();
         let mut states = vec![MessageGlyphState::Hidden; layout.entries.len()];
         let mut deadlines = vec![0; layout.entries.len()];
         for (index, entry) in layout.entries.iter().enumerate() {
             if let Some(atom) = entry.atom {
-                deadlines[index] = atoms[atom].deadline;
-                if let Some(&(state, deadline)) = old.get(&atom) {
+                deadlines[index] = parsed.atoms[atom].deadline;
+                while old.peek().is_some_and(|(previous, _, _)| *previous < atom) { old.next(); }
+                if let Some(&(_, state, deadline)) = old.peek().filter(|(previous, _, _)| *previous == atom) {
                     states[index] = state;
                     deadlines[index] = deadline;
                 }
@@ -2467,9 +2527,8 @@ impl MessageObject {
                 }
             }
         }
-        self.atoms = atoms;
-        self.identifiers = identifiers;
-        self.parser = Some(parser);
+        parsed.commit();
+        for (key, value) in identifiers { self.identifiers.entry(key).or_insert(value); }
         self.layout = Some(layout);
         self.states = states;
         self.deadlines = deadlines;
@@ -3029,6 +3088,9 @@ mod reveal_tests {
     #[derive(Default)]
     struct RecordingBackend {
         copy: Option<MessageCopy>,
+        layout_failure: u8,
+        automatic_breaks: bool,
+        expected_previous_y: Option<i32>,
     }
 
     impl MessageBackend for RecordingBackend {
@@ -3036,18 +3098,28 @@ mod reveal_tests {
             &mut self,
             _configuration: &MessageConfiguration,
             atoms: &[MessageAtom],
-            _previous: Option<&MessageLayout>,
+            previous: Option<&MessageLayout>,
         ) -> Result<MessageLayout> {
-            Ok(MessageLayout {
-                entries: (0..atoms.len())
-                    .map(|index| MessageLayoutEntry {
-                        atom: Some(index),
-                        position: [index as i32 * 10, 0],
-                        size: [10, 10],
-                        line: 0,
+            if let Some(y) = self.expected_previous_y {
+                assert!(previous.unwrap().entries.iter().all(|entry| entry.position[1] == y));
+            }
+            if self.layout_failure == 1 { return Err(invalid("synthetic layout failure")); }
+            let mut entries = Vec::new();
+            for index in 0..atoms.len() {
+                if self.automatic_breaks && index != 0 {
+                    entries.push(MessageLayoutEntry {
+                        atom: None, position: [0; 2], size: [0; 2], line: index as u32,
                         display_anchor: None,
-                    })
-                    .collect(),
+                    });
+                }
+                entries.push(MessageLayoutEntry {
+                    atom: Some(index), position: [index as i32 * 10, 0], size: [10, 10],
+                    line: 0, display_anchor: None,
+                });
+            }
+            if self.layout_failure == 2 { entries.clear(); }
+            Ok(MessageLayout {
+                entries,
                 line_count: u32::from(!atoms.is_empty()),
                 ..Default::default()
             })
@@ -3172,6 +3244,73 @@ mod reveal_tests {
         message.start(1, MessagePlaneDisplay::Visible, 1001, scale, &mut backend).unwrap();
         message.frame_update(1001, scale, &mut backend).unwrap();
         assert_eq!(message.playback_time(), 8);
+    }
+
+    #[test]
+    fn prepare_parser_failure_rolls_back_appended_atoms_names_timing_and_identifiers() {
+        let mut backend = RecordingBackend::default();
+        let mut message = timed_message(&mut backend, Some(5));
+        message.prepare(Some(5), &mut backend).unwrap();
+        let text = "\\id17:99;\\zScoped;A\\c123;\\wf12;[B/\u{1f600}";
+        message.append_decoded(text.as_bytes(), text).unwrap();
+        let before = message.clone();
+        assert!(message.prepare(Some(5), &mut backend).is_err());
+        assert_eq!(message, before);
+        assert!(message.prepare(Some(5), &mut backend).is_err());
+        assert_eq!(message, before);
+    }
+
+    #[test]
+    fn prepare_layout_failure_restores_shifted_previous_layout_and_retries_cleanly() {
+        let mut backend = RecordingBackend::default();
+        let mut message = timed_message(&mut backend, Some(5));
+        message.prepare(Some(5), &mut backend).unwrap();
+        message.local_offset = [7, 13];
+        for entry in &mut message.layout.as_mut().unwrap().entries {
+            entry.position[0] += 7;
+            entry.position[1] += 13;
+        }
+        message.append(b"\\id42:19;\\zFixture;AB").unwrap();
+        let before = message.clone();
+        backend.expected_previous_y = Some(0);
+        for failure in [1, 2] {
+            backend.layout_failure = failure;
+            assert!(message.prepare(Some(5), &mut backend).is_err());
+            assert_eq!(message, before);
+        }
+        backend.layout_failure = 0;
+        message.prepare(Some(5), &mut backend).unwrap();
+        assert_eq!(message.identifier(42), 19);
+        assert_eq!(message.font_overrides().last().unwrap(), &"Fixture".encode_utf16().collect::<Vec<_>>());
+        assert!(message.layout().unwrap().entries.iter().all(|entry| entry.position[1] == 13));
+        message.append(b"\\id42:99;C").unwrap();
+        message.prepare(Some(5), &mut backend).unwrap();
+        assert_eq!(message.identifier(42), 19);
+    }
+
+    #[test]
+    fn prepare_linear_state_merge_preserves_deadlines_across_automatic_newlines() {
+        let mut backend = RecordingBackend::default();
+        let mut message = timed_message(&mut backend, Some(5));
+        message.prepare(Some(5), &mut backend).unwrap();
+        for (index, entry) in message.layout.as_ref().unwrap().entries.iter().enumerate() {
+            if matches!(message.atoms[entry.atom.unwrap()].kind, MessageAtomKind::Glyph { .. }) {
+                message.states[index] = if index % 2 == 0 {
+                    MessageGlyphState::Complete
+                } else { MessageGlyphState::Revealing };
+            }
+        }
+        let states = message.states.clone();
+        let deadlines = message.deadlines.clone();
+        message.append(b"D").unwrap();
+        backend.automatic_breaks = true;
+        message.prepare(Some(5), &mut backend).unwrap();
+        for (index, entry) in message.layout().unwrap().entries.iter().enumerate() {
+            if let Some(atom) = entry.atom.filter(|&atom| atom < states.len()) {
+                assert_eq!(message.glyph_states()[index], states[atom]);
+                assert_eq!(message.deadlines()[index], deadlines[atom]);
+            }
+        }
     }
 }
 

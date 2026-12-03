@@ -6,10 +6,22 @@ use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}};
 use std::time::Instant;
-use cs2_desktop::{HeadlessPlayer, HostFrameTiming, HostPerfDetails, HostPresentationFrame};
+use cs2_player_core::{HeadlessPlayer, HostFrameTiming, HostPerfDetails, HostPresentationFrame};
 use cs2_runtime::{InputEvent, InputKey};
 use cs2_runtime::message_object::MessageTextInputEvent;
 use cs2_runtime::resource_router::GameLanguage;
+mod ffi_contract;
+mod wire_schema;
+
+/// Checked before any shared pointer crosses the ABI. Covers phase order and
+/// actual Rust/C shared structure sizes, alignment, field offsets and types.
+#[unsafe(no_mangle)]
+pub extern "C" fn cs2_android_abi_signature() -> u64 {
+    (cs2_player_core::HOST_ABI_SIGNATURE ^ ffi_contract::EXPORTS).rotate_left(17) ^ ffi_contract::WIRE
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cs2_android_wire_signature() -> u64 { ffi_contract::WIRE }
 
 #[derive(Default)]
 struct Sessions {
@@ -83,20 +95,22 @@ struct PresentationFrame {
 }
 
 impl PresentationFrame {
+    fn matches_current_device(&self) -> bool {
+        #[cfg(target_os = "android")]
+        { self.frame.has_current_android_device() }
+        #[cfg(not(target_os = "android"))]
+        { true }
+    }
+
     fn matches_player(&self, player: &HeadlessPlayer) -> bool {
         // Publish backend changes even if the visible frame is unchanged. The
         // presentation thread can then release the retired device and surface.
-        #[cfg(target_os = "android")]
-        if !self.frame.has_current_android_device() {
-            return false;
-        }
+        if !self.matches_current_device() { return false; }
         match (self.device_revision, player.host_device_frame_revision()) {
             (Some(previous), Some(current)) => previous == current,
             (None, None) => {
-                let previous = self.frame.rgba();
-                let current = player.frame_rgba();
                 self.frame.size() == player.logical_size()
-                    && (std::ptr::eq(previous, current) || previous == current)
+                    && self.frame.content_revision() == player.host_frame_revision()
             }
             _ => false,
         }
@@ -106,10 +120,55 @@ impl PresentationFrame {
 #[derive(Default)]
 struct FrameOutput {
     latest: Option<Arc<PresentationFrame>>,
+    older: Option<Arc<PresentationFrame>>,
+    acquired_revision: u64,
     inputs: VecDeque<(u64, u64)>,
 }
 
+impl FrameOutput {
+    fn publish(&mut self, frame: Arc<PresentationFrame>, allow_fifo: bool) -> [Option<Arc<PresentationFrame>>; 2] {
+        let previous = self.latest.replace(frame);
+        if !allow_fifo {
+            return [self.older.take(), previous];
+        }
+        // Keep one unpublished successor between a producer burst and the
+        // next display callback. Resize/retry can still replay the latest.
+        if self.older.is_none() && previous.as_ref().is_some_and(|frame| frame.revision > self.acquired_revision) {
+            self.older = previous;
+            return [None, None];
+        }
+        [None, previous]
+    }
+
+    fn acquire(&mut self) -> Option<Arc<PresentationFrame>> {
+        let frame = self.older.take().or_else(|| self.latest.clone())?;
+        self.acquired_revision = frame.revision;
+        Some(frame)
+    }
+}
+
 static FRAME_OUTPUT: Mutex<BTreeMap<u64, FrameOutput>> = Mutex::new(BTreeMap::new());
+
+fn presentation_fifo_enabled() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            unsafe extern "C" { fn __system_property_get(name: *const c_char, value: *mut c_char) -> i32; }
+            let mut value = [0u8; 92];
+            let length = unsafe { __system_property_get(c"debug.cs2.present_fifo".as_ptr(), value.as_mut_ptr().cast()) };
+            length == 1 && value[0] == b'1'
+        })
+    }
+    #[cfg(not(target_os = "android"))]
+    { false }
+}
+
+fn discard_older_presentation(id: u64) {
+    if !presentation_fifo_enabled() { return; }
+    let older = FRAME_OUTPUT.lock().ok().and_then(|mut output| output.get_mut(&id)?.older.take());
+    drop(older);
+}
 
 const STORY_HEARTBEAT_FRAMES: u64 = 30;
 const STORY_SCENE_LIMIT: usize = 256;
@@ -290,10 +349,10 @@ pub unsafe extern "C" fn cs2_android_open(game: *const c_char, saves: *const c_c
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn cs2_android_tick_delay(id: u64, reset: i32) -> i32 {
+pub extern "C" fn cs2_android_tick_delay_ns(id: u64, reset: i32) -> i64 {
     call(-1, |sessions| {
         let player = sessions.players.get_mut(&id).ok_or("Android session is absent")?;
-        Ok(player.host_tick_delay_ms(reset != 0) as i32)
+        Ok(player.host_tick_delay(reset != 0).as_nanos() as i64)
     })
 }
 
@@ -323,9 +382,11 @@ unsafe fn open_game(game: *const c_char, saves: *const c_char, story: i32, langu
         player.set_host_iteration_work_budget(Some(std::time::Duration::from_millis(4)));
         player.enable_host_async_images();
         player.enable_host_emote_pose_jobs();
+        player.configure_host_scene_render_jobs().map_err(|error| format!("Render worker: {error:#}"))?;
         player.enable_host_system_open_queue();
         player.enable_host_tweet_queue();
         player.enable_host_dialog_queue();
+        #[cfg(feature = "diagnostics")]
         if story != 0 {
             player.enable_host_story_trace();
         }
@@ -429,9 +490,11 @@ pub unsafe extern "C" fn cs2_android_message_lists(
         let revision = player.message_list_revision();
         if sessions.message_revisions.get(&id) == Some(&revision) { return Ok(0); }
         let views = player.message_list_views();
+        if views.len() > wire_schema::MAX_VIEWS { return Err("Too many message-list views".into()); }
         let mut bytes = Vec::new();
         append_message_bytes(&mut bytes, &(views.len() as u32).to_le_bytes())?;
         for view in views {
+            if view.rows.len() > wire_schema::MAX_MESSAGE_ROWS { return Err("Too many message-list rows".into()); }
             for word in [view.task, u32::from(view.visible), view.rows.len() as u32] {
                 append_message_bytes(&mut bytes, &word.to_le_bytes())?;
             }
@@ -451,7 +514,7 @@ pub unsafe extern "C" fn cs2_android_message_lists(
 }
 
 fn append_message_bytes(bytes: &mut Vec<u8>, value: &[u8]) -> Result<(), String> {
-    let length = bytes.len().checked_add(value.len()).filter(|&length| length <= 64 * 1024 * 1024)
+    let length = bytes.len().checked_add(value.len()).filter(|&length| length <= wire_schema::MAX_PAYLOAD_BYTES)
         .ok_or("Android message-list snapshot exceeds 64 MiB")?;
     bytes.try_reserve(length - bytes.len()).map_err(|_| "Android message-list allocation failed")?;
     bytes.extend_from_slice(value);
@@ -469,11 +532,15 @@ pub unsafe extern "C" fn cs2_android_scene_tools(
         let revision = player.scene_tool_revision();
         if sessions.scene_revisions.get(&id) == Some(&revision) { return Ok(0); }
         let views = player.scene_tool_views();
+        if views.len() > wire_schema::MAX_VIEWS { return Err("Too many scene-tool views".into()); }
         let mut bytes = Vec::new();
         append_message_bytes(&mut bytes, &(views.len() as u32).to_le_bytes())?;
         for view in views {
-            let row_count = if view.kind == 33 { view.scenes.len() }
-                else { view.records.len() + view.variables.len() + view.log.len() + 1 };
+            if !matches!(view.kind, 32 | 33) { return Err("Unknown scene-tool kind".into()); }
+            let row_count = if view.kind == 33 { Some(view.scenes.len()) }
+                else { view.records.len().checked_add(view.variables.len())
+                    .and_then(|count| count.checked_add(view.log.len())).and_then(|count| count.checked_add(1)) }
+                .filter(|&count| count <= wire_schema::MAX_SCENE_ROWS).ok_or("Too many scene-tool rows")?;
             for word in [view.task, view.kind, u32::from(view.visible), row_count as u32] {
                 append_message_bytes(&mut bytes, &word.to_le_bytes())?;
             }
@@ -529,7 +596,7 @@ pub extern "C" fn cs2_android_scene_tool_action(
         let player = sessions.players.get_mut(&id).ok_or("Android session is absent")?;
         match operation {
             0 => player.select_scene_list_entry(task, parameter),
-            1 => player.set_scene_tool_visible(task, parameter != 0),
+            1 if parameter <= 1 => player.set_scene_tool_visible(task, parameter != 0),
             2 => player.set_scene_debug_variable(task, parameter, value),
             _ => return Err("Unknown scene-tool UI action".into()),
         }.map_err(|cause| format!("Scene tool: {cause:#}"))?;
@@ -573,7 +640,7 @@ pub unsafe extern "C" fn cs2_android_tweet_count(
         }
         let body = std::str::from_utf8(unsafe { std::slice::from_raw_parts(body, body_length) }).map_err(|_| "Invalid UTF8")?;
         let suffix = std::str::from_utf8(unsafe { std::slice::from_raw_parts(suffix, suffix_length) }).map_err(|_| "Invalid UTF8")?;
-        let count = cs2_desktop::tweet_character_count(body, suffix).map_err(|cause| cause.to_string())?;
+        let count = cs2_player_core::tweet_character_count(body, suffix).map_err(|cause| cause.to_string())?;
         i32::try_from(count).map_err(|_| "Tweet count overflow".into())
     }));
     match result { Ok(Ok(count)) => count, _ => -1 }
@@ -659,6 +726,7 @@ pub unsafe extern "C" fn cs2_android_dialog(
 #[unsafe(no_mangle)]
 pub extern "C" fn cs2_android_dialog_result(id: u64, request: u64, shown: i32) -> i32 {
     call(-1, |sessions| {
+        if !(0..=1).contains(&shown) { return Err("Dialog result must be Boolean".into()); }
         sessions.players.get_mut(&id).ok_or("Android session is absent")?
             .complete_host_dialog(request, if shown != 0 { Ok(()) } else {
                 Err("Android dialog could not be displayed".into())
@@ -675,7 +743,7 @@ pub extern "C" fn cs2_android_message_list_action(
         let player = sessions.players.get_mut(&id).ok_or("Android session is absent")?;
         match operation {
             0 => player.select_message_list_input(task, value),
-            1 => player.set_message_list_visible(task, value != 0),
+            1 if value <= 1 => player.set_message_list_visible(task, value != 0),
             _ => return Err("Unknown message-list UI action".into()),
         }.map_err(|error| format!("Message list: {error:#}"))?;
         Ok(0)
@@ -811,10 +879,12 @@ pub unsafe extern "C" fn cs2_android_step_profiled_v4(
             FRAME_CHANGED
         };
         if result == FRAME_UNCHANGED {
+            discard_older_presentation(id);
             resolve_inputs_without_present(id, "unchanged");
         } else if result == 2 {
             resolve_inputs_without_present(id, "quit");
         }
+        #[cfg(feature = "diagnostics")]
         if completed {
             if let (Some(output), Some(trace)) = (story_row, sessions.story_traces.get_mut(&id)) {
                 *output = trace.observe(player.host_story_trace()).map_or(std::ptr::null(), CStr::as_ptr);
@@ -892,6 +962,7 @@ pub unsafe extern "C" fn cs2_android_text_entry(id: u64, output: *mut *const u8,
         if output.is_null() || length.is_null() { return Err("Text-entry output is null".into()); }
         let player = sessions.players.get_mut(&id).ok_or("Android session is absent")?;
         let Some(request) = player.take_host_text_entry() else { return Ok(0); };
+        if !(1..=1023).contains(&request.limit) { return Err("Invalid text-entry maximum".into()); }
         let bytes = &mut sessions.window_ui;
         bytes.clear();
         append_message_bytes(bytes, &request.id.to_le_bytes())?;
@@ -915,7 +986,8 @@ pub unsafe extern "C" fn cs2_android_text_entry_result(id: u64, request: u64, ac
         }
         let bytes = if length == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(text, length) } };
         let value = (accepted != 0)
-            .then(|| String::from_utf8_lossy(bytes).replace('\0', ""));
+            .then(|| std::str::from_utf8(bytes).map(|text| text.replace('\0', "")))
+            .transpose().map_err(|_| "Text-entry result is not UTF-8")?;
         // A result can arrive after the FES task that opened the keyboard has closed.
         sessions.players.get_mut(&id).ok_or("Android session is absent")?
             .complete_host_text_entry(request, value);
@@ -953,13 +1025,13 @@ pub extern "C" fn cs2_android_take_window_request(id: u64) -> i32 {
         let player = sessions.players.get_mut(&id).ok_or("Android session is absent")?;
         Ok(match player.take_host_window_request() {
             None => 0,
-            Some(cs2_desktop::HostWindowRequest::ToggleFullscreen) => 1,
-            Some(cs2_desktop::HostWindowRequest::Minimize) => 2,
-            Some(cs2_desktop::HostWindowRequest::Settings) => 3,
-            Some(cs2_desktop::HostWindowRequest::Menu) => 4,
-            Some(cs2_desktop::HostWindowRequest::MenuConfirmation) => 5,
-            Some(cs2_desktop::HostWindowRequest::SystemVolume) => 6,
-            Some(cs2_desktop::HostWindowRequest::MenuInfo) => 7,
+            Some(cs2_player_core::HostWindowRequest::ToggleFullscreen) => 1,
+            Some(cs2_player_core::HostWindowRequest::Minimize) => 2,
+            Some(cs2_player_core::HostWindowRequest::Settings) => 3,
+            Some(cs2_player_core::HostWindowRequest::Menu) => 4,
+            Some(cs2_player_core::HostWindowRequest::MenuConfirmation) => 5,
+            Some(cs2_player_core::HostWindowRequest::SystemVolume) => 6,
+            Some(cs2_player_core::HostWindowRequest::MenuInfo) => 7,
         })
     })
 }
@@ -1115,6 +1187,7 @@ fn apply_input(player: &mut HeadlessPlayer, kind: u32, a: i32, b: i32) -> Result
 
 #[unsafe(no_mangle)]
 pub extern "C" fn cs2_android_input(id: u64, kind: u32, a: i32, b: i32) -> i32 {
+    if kind == 5 && a == 0 { discard_older_presentation(id); }
     if kind == 5 && a == 0 && let Ok(mut queues) = INPUT_QUEUES.lock() {
         queues.pending.remove(&id);
         queues.consumed.remove(&id);
@@ -1183,12 +1256,27 @@ pub extern "C" fn cs2_android_publish_frame(id: u64, revision: u64) -> i32 {
     call(-1, |sessions| {
         let player = sessions.players.get_mut(&id).ok_or("Android session is absent")?;
         let frame = player.host_presentation_frame();
+        let device_revision = player.host_device_frame_revision();
+        let previous = sessions.published_frames.get(&id);
+        let allow_fifo = presentation_fifo_enabled()
+            && !player.host_fast_forward_active()
+            && !frame.needs_presentation_acknowledgement()
+            && previous.is_some_and(|previous| {
+                !previous.frame.needs_presentation_acknowledgement()
+                    && previous.frame.size() == frame.size()
+                    && previous.device_revision.is_some() == device_revision.is_some()
+                    && match (previous.device_revision, device_revision) {
+                        (Some(old), Some(new)) => old != new,
+                        _ => previous.frame.content_revision() != frame.content_revision(),
+                    }
+                    && previous.matches_current_device()
+            });
         let [width, height] = frame.size();
         if u64::from(width) * u64::from(height) * 4 > 512 * 1024 * 1024 {
             return Err("Android frame exceeds its size limit".into());
         }
         let published = Arc::new(PresentationFrame {
-            id, revision, device_revision: player.host_device_frame_revision(), frame,
+            id, revision, device_revision, frame,
         });
         sessions.published_frames.insert(id, Arc::clone(&published));
         let inputs = INPUT_QUEUES.lock().map_err(|_| "Android input mailbox is poisoned")?
@@ -1197,7 +1285,7 @@ pub extern "C" fn cs2_android_publish_frame(id: u64, revision: u64) -> i32 {
             let mut output = FRAME_OUTPUT.lock().map_err(|_| "Android frame mailbox is poisoned")?;
             let output = output.entry(id).or_default();
             let overflow = append_presentation_inputs(&mut output.inputs, inputs);
-            let old = output.latest.replace(published);
+            let old = output.publish(published, allow_fifo && output.inputs.is_empty());
             (old, overflow)
         };
         drop(old);
@@ -1241,7 +1329,7 @@ pub unsafe extern "C" fn cs2_android_begin_presentation(
         let next = {
             let mut output = FRAME_OUTPUT.lock().map_err(|_| "Android frame mailbox is poisoned")?;
             output.get_mut(&id).and_then(|output| {
-                Some((Arc::clone(output.latest.as_ref()?), std::mem::take(&mut output.inputs)))
+                Some((output.acquire()?, std::mem::take(&mut output.inputs)))
             })
         };
         let Some((frame, inputs)) = next else { return Ok(-2); };
@@ -1264,11 +1352,14 @@ pub extern "C" fn cs2_android_end_presentation(result: i32) -> i32 {
         if result == -2 {
             let discarded = FRAME_OUTPUT.lock().ok().and_then(|mut output| {
                 let output = output.get_mut(&frame.id)?;
+                let older = output.older.take();
                 let discarded = append_presentation_inputs(&mut inputs, std::mem::take(&mut output.inputs));
                 output.inputs = std::mem::take(&mut inputs);
-                Some(discarded)
+                Some((older, discarded))
             });
-            report_unresolved_inputs(frame.id, discarded.unwrap_or_default(), "queue_overflow");
+            let (older, discarded) = discarded.unwrap_or_default();
+            drop(older);
+            report_unresolved_inputs(frame.id, discarded, "queue_overflow");
             report_unresolved_inputs(frame.id, inputs, "close");
         } else {
             report_unresolved_inputs(frame.id, inputs, "vulkan_unavailable");
@@ -1308,6 +1399,11 @@ pub extern "C" fn cs2_android_present_vulkan(window: *mut std::ffi::c_void) -> i
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub extern "C" fn cs2_android_detach_vulkan() {
+    if presentation_fifo_enabled() {
+        let older = FRAME_OUTPUT.lock().ok().map(|mut output| output.values_mut()
+            .filter_map(|output| output.older.take()).collect::<Vec<_>>());
+        drop(older);
+    }
     HeadlessPlayer::detach_android_surface();
 }
 
@@ -1336,6 +1432,32 @@ pub extern "C" fn cs2_android_last_error() -> *const c_char {
 #[cfg(test)]
 mod frame_tests {
     use super::*;
+
+    #[test]
+    fn presentation_fifo_keeps_one_unacquired_frame_and_latest_replay() -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("cs2-presentation-fifo-{}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        let player = HeadlessPlayer::open_with_save_root(&root, root.join("profile"));
+        std::fs::remove_dir(&root)?;
+        let mut player = player?;
+        let mut output = FrameOutput::default();
+        let mut publish = |output: &mut FrameOutput, revision, eligible| {
+            output.publish(Arc::new(PresentationFrame {
+                id: 1, revision, device_revision: None, frame: player.host_presentation_frame(),
+            }), eligible);
+        };
+        publish(&mut output, 1, false);
+        publish(&mut output, 2, true);
+        publish(&mut output, 3, true);
+        assert_eq!(output.acquire().unwrap().revision, 1);
+        assert_eq!(output.acquire().unwrap().revision, 3);
+        assert_eq!(output.acquire().unwrap().revision, 3);
+        publish(&mut output, 4, true);
+        publish(&mut output, 5, true);
+        publish(&mut output, 6, false);
+        assert_eq!(output.acquire().unwrap().revision, 6);
+        Ok(())
+    }
 
     #[test]
     fn presentation_retries_keep_input_order_within_the_queue_limit() {

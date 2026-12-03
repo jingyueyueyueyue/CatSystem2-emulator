@@ -7,11 +7,12 @@ import json
 import re
 from collections import Counter
 from pathlib import Path
+from player_source_paths import player_source_prefix
 
 from native_coverage import (
     DESKTOP, ROOT, VERSION_CHANGED, RustSource, external_data_abi,
     external_dispatches, helper_abi, helpers, logging_host_source,
-    numbers, possible_routes, rust_mask, source_kind,
+    matching, numbers, possible_routes, rust_mask, source_kind,
 )
 
 
@@ -39,7 +40,7 @@ def source_coverage(root: Path):
     blobs = {path.relative_to(root).as_posix(): path.read_bytes() for path in paths if path.is_file()}
     ordinary = logging_host_source(blobs[DESKTOP])
     overlays = external_dispatches(root, ordinary, blobs)
-    desktop = "simulator/crates/desktop/src/"
+    desktop = player_source_prefix(root) + "/"
     modules = {path.removeprefix(desktop).removesuffix(".rs"): RustSource(
         data.decode("utf-8-sig"), path, require_dispatch=False,
     ) for path, data in sorted(blobs.items()) if path.startswith(desktop) and path != DESKTOP}
@@ -47,6 +48,8 @@ def source_coverage(root: Path):
     for module in modules.values():
         for name in module.functions:
             helper_sources.setdefault(name, module)
+    for module in {ordinary, *modules.values(), *(item["module"] for item in overlays)}:
+        module.helper_sources = helper_sources
     motion = modules["motion_vm"]
     particle = modules["particle_vm"]
     limits, _ = particle.function("native_count")
@@ -63,15 +66,24 @@ def source_coverage(root: Path):
     particle_args = argument_table(particle, "particle_native", r"let\s+words\s*=\s*")
     dispatch = ordinary.mask[ordinary.call_brace:ordinary.call_match]
     version_guard = re.search(
-        r"if cs2_runtime::native_table::OrdinaryNativeTable::is_feature_slot\(index\)\s*\{"
-        r"\s*return Err\(cs2_script::ScriptError::UnimplementedNativeCall\s*\{\s*index\s*\}\)",
+        r"if cs2_runtime::native_table::OrdinaryNativeTable::is_feature_slot\(index\)\s*\{",
         dispatch,
+    )
+    # Diagnostics may precede the same required-operation rejection. Inspect
+    # this exact if body so unrelated later errors cannot satisfy the gate.
+    version_body = ""
+    if version_guard is not None:
+        brace = dispatch.index("{", version_guard.start())
+        version_body = dispatch[brace:matching(dispatch, brace) + 1]
+    required_rejection = re.search(
+        r"return Err\(cs2_script::ScriptError::UnimplementedNativeCall\s*\{\s*index\s*\}\)",
+        version_body,
     )
     table_path = "simulator/crates/runtime/src/native_table.rs"
     native_table = RustSource(blobs[table_path].decode("utf-8-sig"), table_path, require_dispatch=False)
     feature_slot, _ = native_table.function("is_feature_slot")
     feature_set = re.fullmatch(r"\{\s*matches!\(index, ([0-9. |=]+)\)\s*\}", rust_mask(feature_slot))
-    if version_guard is None or feature_set is None or numbers(feature_set[1]) != VERSION_CHANGED:
+    if required_rejection is None or feature_set is None or numbers(feature_set[1]) != VERSION_CHANGED:
         raise ValueError("ordinary version gate changed; review pre-dispatch coverage")
 
     def checked_helper(name: str, *markers: str, module: RustSource | None = None) -> dict:

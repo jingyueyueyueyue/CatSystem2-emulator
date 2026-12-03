@@ -219,6 +219,12 @@ impl EmoteArchiveVersion {
             ResourceLocation::Archive { path, .. } | ResourceLocation::File { path } => path,
         };
         let metadata = fs::metadata(path).ok()?;
+        Self::observe_metadata(candidate, &metadata)
+    }
+
+    /// Construct a resource stamp from a transaction-local physical-file
+    /// observation. Callers must never persist the metadata between polls.
+    pub fn observe_metadata(candidate: &ResourceCandidate, metadata: &fs::Metadata) -> Option<Self> {
         if !metadata.is_file() { return None; }
         if let ResourceLocation::Archive { offset, size, .. } = &candidate.location
             && offset.checked_add(*size)? > metadata.len() { return None; }
@@ -623,6 +629,16 @@ pub trait EmoteBackend: Send {
         &mut self, _task: u32, _sample: &CpuPlayer, _variables: &BTreeMap<String, f64>,
     ) -> Result<EmoteRasterFrame> {
         Err(EmoteError::Backend("backend does not support sampled scene poses".into()))
+    }
+    /// Raster and modulate a pose without replacing a transition's last
+    /// displayed source. Returns (visible frame, unmodulated source).
+    fn prepare_sampled_scene_rgba(
+        &mut self, _task: u32, _sample: &CpuPlayer, _variables: &BTreeMap<String, f64>,
+    ) -> Result<(EmoteRasterFrame, EmoteRasterFrame)> {
+        Err(EmoteError::Backend("backend does not prepare sampled scene poses".into()))
+    }
+    fn commit_sampled_scene_rgba(&mut self, _task: u32, _source: &EmoteRasterFrame) -> Result<()> {
+        Err(EmoteError::Backend("backend does not commit sampled scene poses".into()))
     }
     fn scene_raster_player(&self, _task: u32) -> Option<(&CpuPlayer, CpuViewport)> {
         None
@@ -1036,6 +1052,20 @@ impl EmoteServices {
         self.require_task(task)?;
         self.backend.as_mut().ok_or(EmoteError::MissingBackend)?
             .render_sampled_scene_rgba(task, sample, variables)
+    }
+
+    pub fn prepare_sampled_scene_rgba(
+        &mut self, task: u32, sample: &CpuPlayer, variables: &BTreeMap<String, f64>,
+    ) -> Result<(EmoteRasterFrame, EmoteRasterFrame)> {
+        self.require_task(task)?;
+        self.backend.as_mut().ok_or(EmoteError::MissingBackend)?
+            .prepare_sampled_scene_rgba(task, sample, variables)
+    }
+
+    pub fn commit_sampled_scene_rgba(&mut self, task: u32, source: &EmoteRasterFrame) -> Result<()> {
+        self.require_task(task)?;
+        self.backend.as_mut().ok_or(EmoteError::MissingBackend)?
+            .commit_sampled_scene_rgba(task, source)
     }
 
     pub fn scene_raster_player(&self, task: u32) -> Option<(&CpuPlayer, CpuViewport)> {

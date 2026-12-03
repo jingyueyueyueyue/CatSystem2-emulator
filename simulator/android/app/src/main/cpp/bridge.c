@@ -3,6 +3,8 @@
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
 #include <inttypes.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,75 +13,45 @@
 #include <time.h>
 
 #include "egl_presenter.h"
+#include "cs2_host_abi.h"
+#include "cs2_android_ffi.h"
 
-// Keep these indices aligned with HostPhase in the portable Rust host.
 enum {
-    PERF_COMPOSE_OTHER = 4, PERF_SCRIPT_DETAIL = 5, PERF_SCRIPT_READ = 13, PERF_SCRIPT_PARSE,
-    PERF_OPEN_SCAN, PERF_OPEN_INITIALIZE, PERF_OPEN_STARTUP,
-    PERF_COMPOSE_LAYERS_OTHER, PERF_COMPOSE_TEXT, PERF_COMPOSE_EMOTE, PERF_COMPOSE_TRANSITION,
-    PERF_COMPOSE_PLANE, PERF_COMPOSE_KX, PERF_COMPOSE_RESOURCE_REDRAW, PERF_PHASES,
+    PERF_COMPOSE_OTHER = CS2_HOST_PHASE_COMPOSE,
+    PERF_SCRIPT_DETAIL = CS2_HOST_PHASE_SCRIPT_INPUT,
+    PERF_SCRIPT_READ = CS2_HOST_PHASE_SCRIPT_READ, PERF_SCRIPT_PARSE = CS2_HOST_PHASE_SCRIPT_PARSE,
+    PERF_OPEN_SCAN = CS2_HOST_PHASE_OPEN_SCAN, PERF_OPEN_INITIALIZE = CS2_HOST_PHASE_OPEN_INITIALIZE,
+    PERF_OPEN_STARTUP = CS2_HOST_PHASE_OPEN_STARTUP,
+    PERF_COMPOSE_LAYERS_OTHER = CS2_HOST_PHASE_COMPOSE_LAYERS,
+    PERF_COMPOSE_TEXT = CS2_HOST_PHASE_COMPOSE_TEXT, PERF_COMPOSE_EMOTE = CS2_HOST_PHASE_COMPOSE_EMOTE,
+    PERF_COMPOSE_TRANSITION = CS2_HOST_PHASE_COMPOSE_TRANSITION, PERF_COMPOSE_PLANE = CS2_HOST_PHASE_COMPOSE_PLANE,
+    PERF_COMPOSE_KX = CS2_HOST_PHASE_COMPOSE_KX, PERF_COMPOSE_RESOURCE_REDRAW = CS2_HOST_PHASE_COMPOSE_RESOURCE_REDRAW,
+    PERF_PHASES = CS2_HOST_TIMING_PHASES,
     PERF_BATCH = 8
 };
 enum { FRAME_CHANGED = 1, FRAME_UNCHANGED = 4, FRAME_MOVIE = 5 };
 
-typedef struct {
-    uint64_t phase_ns[PERF_PHASES];
-} HostFrameTiming;
 
-extern uint64_t cs2_android_open_profiled_v5(const char *, const char *, int32_t, int32_t, HostFrameTiming *, uint64_t);
-extern int32_t cs2_android_close(uint64_t);
-extern int32_t cs2_android_step_profiled_v4(uint64_t, uint32_t, HostFrameTiming *, const char **,
-                                           uint64_t, uint64_t, const char **);
-extern const char *cs2_android_diagnostic(uint64_t);
-extern int32_t cs2_android_size(uint64_t, uint32_t);
-extern int32_t cs2_android_take_pointer(uint64_t, int32_t *);
-extern int32_t cs2_android_take_cursor_visibility(uint64_t);
-extern int32_t cs2_android_cursor_image(uint64_t, const uint8_t **, size_t *);
-extern int32_t cs2_android_text_entry(uint64_t, const uint8_t **, size_t *);
-extern int32_t cs2_android_text_entry_result(uint64_t, uint64_t, int32_t, const uint8_t *, size_t);
-extern int32_t cs2_android_take_window_request(uint64_t);
-extern int32_t cs2_android_general_window_policy(uint64_t);
-extern int32_t cs2_android_general_window_caption(uint64_t, const uint8_t **, size_t *);
-extern int32_t cs2_android_window_mode(uint64_t, int32_t);
-extern int32_t cs2_android_request_fullscreen(uint64_t, int32_t);
-extern int32_t cs2_android_window_ui(uint64_t, const uint8_t **, size_t *);
-extern int32_t cs2_android_window_ui_action(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t);
-extern int32_t cs2_android_settings_apply(uint64_t, uint64_t, const uint8_t *, size_t);
-extern int32_t cs2_android_settings_font_preview(uint64_t, uint64_t, uint32_t, uint32_t, const uint8_t **, size_t *);
-extern const char *cs2_android_take_clipboard(uint64_t);
-extern int32_t cs2_android_take_clipboard_wide(uint64_t, const uint16_t **, size_t *);
-extern int32_t cs2_android_message_lists(uint64_t, const uint8_t **, size_t *);
-extern int32_t cs2_android_message_list_action(uint64_t, uint32_t, uint32_t, uint32_t);
-extern int32_t cs2_android_scene_tools(uint64_t, const uint8_t **, size_t *);
-extern int32_t cs2_android_scene_tool_action(uint64_t, uint32_t, uint32_t, uint32_t, uint32_t);
-extern int32_t cs2_android_system_open(uint64_t, const uint8_t **, size_t *);
-extern int32_t cs2_android_system_open_result(uint64_t, uint64_t, const uint8_t *, size_t);
-extern int32_t cs2_android_tweet(uint64_t, const uint8_t **, size_t *);
-extern int32_t cs2_android_tweet_result(uint64_t, uint64_t, uint32_t, uint32_t, const uint8_t *, size_t);
-extern int32_t cs2_android_tweet_cancel(uint64_t);
-extern int32_t cs2_android_tweet_count(const uint8_t *, size_t, const uint8_t *, size_t);
-extern int32_t cs2_android_dialog(uint64_t, const uint8_t **, size_t *);
-extern int32_t cs2_android_dialog_result(uint64_t, uint64_t, int32_t);
-extern int32_t cs2_android_input(uint64_t, uint32_t, int32_t, int32_t);
-extern int32_t cs2_android_tick_delay(uint64_t, int32_t);
-extern int32_t cs2_android_retry_delay(uint64_t);
-extern int32_t cs2_android_enqueue_input(uint64_t, uint32_t, int32_t, int32_t, uint64_t, int64_t, uint64_t);
-extern int32_t cs2_android_take_consumed_input(uint64_t, uint64_t *, uint64_t *, int64_t *, uint64_t *);
-extern int32_t cs2_android_text(uint64_t, uint32_t, const uint8_t *, size_t, int32_t, int32_t);
-extern int32_t cs2_android_copy_frame(uint8_t *, int32_t, int32_t, int32_t);
-extern int32_t cs2_android_publish_frame(uint64_t, uint64_t);
-extern int32_t cs2_android_begin_presentation(uint64_t, uint64_t *, int32_t *, int32_t *);
-extern int32_t cs2_android_end_presentation(int32_t);
-extern int32_t cs2_android_gpu_timing(uint64_t *, uint64_t *);
-extern int32_t cs2_android_vulkan_candidate(void *);
-extern int32_t cs2_android_present_vulkan(void *);
-extern void cs2_android_detach_vulkan(void);
-extern void cs2_android_vulkan_display_stats_enable(int32_t);
-extern int32_t cs2_android_vulkan_display_stats(uint64_t *);
-extern const char *cs2_android_last_error(void);
+JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
+    (void)vm;
+    (void)reserved;
+    const uint64_t expected = cs2_android_expected_abi();
+    const uint64_t actual = cs2_android_abi_signature();
+    if (actual != expected) {
+        __android_log_print(ANDROID_LOG_ERROR, "CS2", "Rust/C host ABI mismatch: expected=%" PRIx64 " actual=%" PRIx64,
+                            expected, actual);
+        return JNI_ERR;
+    }
+    return JNI_VERSION_1_6;
+}
+
 
 #define JNI(name) Java_org_catsystem2_player_PlayerActivity_##name
 #define UNUSED_TYPES (void)type
+
+JNIEXPORT jlong JNICALL JNI(nativeWireSignature)(JNIEnv *env, jclass type) {
+    (void)env; UNUSED_TYPES; return (jlong)cs2_android_wire_signature();
+}
 #define PERF_TAG "CS2Perf"
 #define STORY_TAG "CS2Story"
 
@@ -105,7 +77,6 @@ typedef struct {
     uint64_t last_post_revision;
     uint64_t post_sequence;
     uint64_t frame_sequence;
-    uint64_t input_sequence;
     PerfTick tick;
     PerfFrame frames[PERF_FRAME_HISTORY];
     size_t log_size;
@@ -114,6 +85,53 @@ typedef struct {
 } PerfSession;
 
 static _Thread_local PerfSession perf;
+
+typedef struct PerfInputSession {
+    uint64_t handle;
+    uint64_t input_sequence;
+    struct PerfInputSession *next;
+} PerfInputSession;
+
+// JNI input can run on the UI thread, while frame timing belongs to the engine worker.
+static pthread_mutex_t perf_input_mutex = PTHREAD_MUTEX_INITIALIZER;
+static PerfInputSession *perf_input_sessions;
+static atomic_bool perf_input_active;
+
+static void perf_open_input_session(uint64_t handle) {
+    PerfInputSession *session = malloc(sizeof(*session));
+    if (session == NULL) return;
+    pthread_mutex_lock(&perf_input_mutex);
+    *session = (PerfInputSession){ .handle = handle, .next = perf_input_sessions };
+    perf_input_sessions = session;
+    atomic_store_explicit(&perf_input_active, true, memory_order_release);
+    pthread_mutex_unlock(&perf_input_mutex);
+}
+
+static void perf_close_input_session(uint64_t handle) {
+    pthread_mutex_lock(&perf_input_mutex);
+    PerfInputSession **link = &perf_input_sessions;
+    while (*link != NULL && (*link)->handle != handle) link = &(*link)->next;
+    PerfInputSession *session = *link;
+    if (session != NULL) *link = session->next;
+    if (perf_input_sessions == NULL) {
+        atomic_store_explicit(&perf_input_active, false, memory_order_release);
+    }
+    pthread_mutex_unlock(&perf_input_mutex);
+    free(session);
+}
+
+static uint64_t perf_next_input_id(uint64_t handle) {
+    if (!atomic_load_explicit(&perf_input_active, memory_order_acquire)) return 0;
+    pthread_mutex_lock(&perf_input_mutex);
+    PerfInputSession *session = perf_input_sessions;
+    while (session != NULL && session->handle != handle) session = session->next;
+    uint64_t input_id = 0;
+    if (session != NULL && session->input_sequence < UINT64_MAX) {
+        input_id = ++session->input_sequence;
+    }
+    pthread_mutex_unlock(&perf_input_mutex);
+    return input_id;
+}
 
 typedef struct {
     uint64_t tick_work_ns;
@@ -267,6 +285,7 @@ JNIEXPORT jlong JNICALL JNI(nativeOpen)(JNIEnv *env, jclass type, jbyteArray gam
     free(save_path);
     if (start && handle) {
         perf = (PerfSession){ .handle = handle, .opened_from_ns = start };
+        perf_open_input_session(handle);
         __android_log_print(ANDROID_LOG_INFO, PERF_TAG, "open session=%" PRIu64 " native_us=%" PRIu64,
                             handle, (perf_now_ns() - start) / 1000);
         const uint64_t *phase = timing.phase_ns;
@@ -288,6 +307,7 @@ JNIEXPORT jlong JNICALL JNI(nativeOpen)(JNIEnv *env, jclass type, jbyteArray gam
 
 JNIEXPORT jint JNICALL JNI(nativeClose)(JNIEnv *env, jclass type, jlong handle) {
     (void)env; UNUSED_TYPES;
+    perf_close_input_session((uint64_t)handle);
     hud = (HudTimings){0};
     if (perf.handle && perf.handle == (uint64_t)handle) {
         perf_flush();
@@ -343,9 +363,9 @@ JNIEXPORT jint JNICALL JNI(nativeStep)(JNIEnv *env, jclass type, jlong handle, j
     if (story_row != NULL) __android_log_write(ANDROID_LOG_DEBUG, STORY_TAG, story_row);
     return result;
 }
-JNIEXPORT jint JNICALL JNI(nativeTickDelay)(JNIEnv *env, jclass type, jlong handle, jboolean reset) {
+JNIEXPORT jlong JNICALL JNI(nativeTickDelayNs)(JNIEnv *env, jclass type, jlong handle, jboolean reset) {
     (void)env; UNUSED_TYPES;
-    return cs2_android_tick_delay((uint64_t)handle, reset ? 1 : 0);
+    return cs2_android_tick_delay_ns((uint64_t)handle, reset ? 1 : 0);
 }
 JNIEXPORT jint JNICALL JNI(nativeRetryDelay)(JNIEnv *env, jclass type, jlong handle) {
     (void)env; UNUSED_TYPES;
@@ -599,21 +619,23 @@ static jint dispatch_input(
     jlong handle, jint kind, jint a, jint b, jlong event_to_ui_ms, jlong ui_to_worker_us
 ) {
     uint64_t input_mono_us = 0;
-    if (perf.handle && perf.handle == (uint64_t)handle) {
-        if (kind == 1 && a == 0) {
-            input_mono_us = perf_now_ns() / 1000;
-            __android_log_print(ANDROID_LOG_INFO, PERF_TAG, "primary_down session=%" PRIu64
-                                " input_mono_us=%" PRIu64, perf.handle, input_mono_us);
-        } else if (kind == 5 && a == 0) {
-            perf_flush();
-            perf.last_post_ns = 0;
-        }
+    const uint64_t input_id = kind == 1 && a == 0 ? perf_next_input_id((uint64_t)handle) : 0;
+    if (input_id != 0) {
+        input_mono_us = perf_now_ns() / 1000;
+        // Keep the legacy frame-capture marker at the end of the direct diagnostic.
+        __android_log_print(ANDROID_LOG_INFO, PERF_TAG, "primary_down_direct input_id=%" PRIu64
+                            " primary_down session=%" PRIu64 " input_mono_us=%" PRIu64,
+                            input_id, (uint64_t)handle, input_mono_us);
+    } else if (kind == 5 && a == 0 && perf.handle && perf.handle == (uint64_t)handle) {
+        perf_flush();
+        perf.last_post_ns = 0;
     }
     const jint result = cs2_android_input((uint64_t)handle, (uint32_t)kind, (int32_t)a, (int32_t)b);
     if (input_mono_us && event_to_ui_ms >= 0 && ui_to_worker_us >= 0) {
-        __android_log_print(ANDROID_LOG_INFO, PERF_TAG, "primary_down_timing session=%" PRIu64
-                            " input_mono_us=%" PRIu64 " event_to_ui_ms=%" PRId64 " ui_to_worker_us=%" PRId64,
-                            (uint64_t)handle, input_mono_us, (int64_t)event_to_ui_ms, (int64_t)ui_to_worker_us);
+        __android_log_print(ANDROID_LOG_INFO, PERF_TAG, "primary_down_direct_timing session=%" PRIu64
+                            " input_id=%" PRIu64 " input_mono_us=%" PRIu64
+                            " event_to_ui_ms=%" PRId64 " ui_to_worker_us=%" PRId64,
+                            (uint64_t)handle, input_id, input_mono_us, (int64_t)event_to_ui_ms, (int64_t)ui_to_worker_us);
     }
     return result;
 }
@@ -628,17 +650,21 @@ JNIEXPORT jint JNICALL JNI(nativeEnqueueInput)(
     jlong input_ui_mono_us
 ) {
     (void)env; UNUSED_TYPES;
-    uint64_t input_mono_us = 0, input_id = 0;
-    if (perf.handle && perf.handle == (uint64_t)handle && kind == 1 && a == 0) {
-        const uint64_t jni_mono_us = perf_now_ns() / 1000;
-        input_mono_us = input_ui_mono_us > 0 ? (uint64_t)input_ui_mono_us : jni_mono_us;
-        input_id = ++perf.input_sequence;
+    uint64_t input_mono_us = 0, jni_mono_us = 0;
+    const uint64_t input_id = kind == 1 && a == 0 ? perf_next_input_id((uint64_t)handle) : 0;
+    if (input_id != 0) {
+        jni_mono_us = perf_now_ns() / 1000;
+        input_mono_us = input_ui_mono_us > 0 && (uint64_t)input_ui_mono_us <= jni_mono_us
+            ? (uint64_t)input_ui_mono_us : jni_mono_us;
+    }
+    const jint result = cs2_android_enqueue_input((uint64_t)handle, (uint32_t)kind, (int32_t)a, (int32_t)b,
+                                                   input_mono_us, (int64_t)event_to_ui_ms, input_id);
+    if (input_id != 0 && result == 0) {
         __android_log_print(ANDROID_LOG_INFO, PERF_TAG, "primary_down session=%" PRIu64
                             " input_id=%" PRIu64 " input_mono_us=%" PRIu64 " ui_to_jni_us=%" PRIu64,
-                            perf.handle, input_id, input_mono_us, jni_mono_us - input_mono_us);
+                            (uint64_t)handle, input_id, input_mono_us, jni_mono_us - input_mono_us);
     }
-    return cs2_android_enqueue_input((uint64_t)handle, (uint32_t)kind, (int32_t)a, (int32_t)b,
-                                     input_mono_us, (int64_t)event_to_ui_ms, input_id);
+    return result;
 }
 JNIEXPORT jint JNICALL JNI(nativeTimedPrimaryDown)(
     JNIEnv *env, jclass type, jlong handle, jlong event_to_ui_ms, jlong ui_to_worker_us

@@ -97,7 +97,7 @@ mod windows {
             (!device.unsupported_touch).then_some(device.bytes)
         });
         if let Some(snapshot) = snapshot { player.observe_host_device_history(snapshot); }
-        else { player.data_services.messages.pending_device_history = None; }
+        else { player.clear_host_device_history(); }
         Ok(())
     }
 }

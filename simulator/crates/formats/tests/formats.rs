@@ -388,7 +388,18 @@ fn indexes_tsunaban_legacy_kif_archive_directories() {
         })
         .collect();
     paths.sort();
-    assert_eq!(paths.len(), 22);
+    // Keep the original legacy archive fixture complete. External localization
+    // archives may use a different layout or encryption contract.
+    let required = ["bgm", "fes", "image", "kcs", "kx2", "mot", "movie",
+        "pcm_a", "pcm_b", "pcm_c", "pcm_d", "pcm_e", "pcm_f", "pcm_g",
+        "pcm_h", "pcm_i", "pcm_x", "pcm_y", "ptcl", "scene", "se", "wp"];
+    for name in required {
+        assert!(paths.iter().any(|path| path.file_stem().and_then(|name| name.to_str())
+            .is_some_and(|stem| stem.eq_ignore_ascii_case(name))), "missing original archive {name}.int");
+    }
+    paths.retain(|path| path.file_stem().and_then(|name| name.to_str())
+        .is_some_and(|stem| required.iter().any(|name| stem.eq_ignore_ascii_case(name))));
+    assert_eq!(paths.len(), required.len());
 
     for path in paths {
         let mut file = fs::File::open(&path).unwrap();

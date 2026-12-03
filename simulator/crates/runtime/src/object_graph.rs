@@ -23,6 +23,108 @@ const MAGIC: &[u8] = cs2_formats::save::HOST_GRAPH_MAGIC;
 #[path = "graph_codec.rs"]
 mod codec;
 
+/// A conservative alternative to exact file identity. Every field describes
+/// actual bytes or the active host contract, never a presumed engine version.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphCompatibilityIdentity {
+    pub version: u32,
+    pub pe_images: BTreeMap<String, String>,
+    pub script_sources: BTreeMap<String, String>,
+    pub programs: BTreeSet<String>,
+    pub host_abi_sha256: String,
+    #[serde(default)]
+    pub component_schema: BTreeMap<String, u32>,
+}
+
+/// Consumer contracts are versioned independently. Changing a wire or its
+/// semantic receiver requires incrementing the corresponding contract here.
+pub fn graph_component_schema() -> BTreeMap<String, u32> {
+    ["vm", "tasks", "messages", "scene", "fes_cpu", "resource_routes",
+        "native_abi", "storage", "input", "pixels"].into_iter()
+        .map(|name| (name.to_owned(), 1)).collect()
+}
+
+impl GraphCompatibilityIdentity {
+    pub fn validate(&self) -> RuntimeResult<()> {
+        let digest = |text: &str| text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit());
+        if !matches!(self.version, 1 | 2)
+            || self.version == 1 && !self.component_schema.is_empty()
+            || self.version == 2 && self.component_schema != graph_component_schema()
+            || self.pe_images.is_empty() || self.pe_images.len() > 1024
+            || self.script_sources.len() > 16_384 || self.programs.is_empty() || self.programs.len() > 65_536
+            || !digest(&self.host_abi_sha256)
+            || self.pe_images.iter().chain(&self.script_sources)
+                .any(|(name, hash)| name.is_empty() || name.len() > 4096 || name.contains('\0') || !digest(hash))
+            || self.programs.iter().any(|hash| !digest(hash))
+        { return Err(invalid("host graph compatibility evidence is incomplete or invalid")); }
+        Ok(())
+    }
+}
+
+/// Hash every PE32 section, layout/ABI header and inter-section padding.
+/// COFF build time, user-mode checksum and a proven unmapped certificate
+/// directory are normalized. Unmapped overlays are excluded; executable/data
+/// changes and malformed or non-x86 inputs never provide equivalent proof.
+pub fn pe32_mapped_image_sha256(bytes: &[u8]) -> Option<String> {
+    let word = |at: usize| Some(u16::from_le_bytes(bytes.get(at..at.checked_add(2)?)?.try_into().ok()?));
+    let dword = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?));
+    if bytes.len() > 64 * 1024 * 1024 || bytes.get(..2)? != b"MZ" { return None; }
+    let pe = usize::try_from(dword(0x3c)?).ok()?;
+    if pe < 64 || bytes.get(pe..pe.checked_add(4)?)? != b"PE\0\0" || word(pe + 4)? != 0x14c { return None; }
+    let count = usize::from(word(pe + 6)?);
+    let optional = pe.checked_add(24)?;
+    let optional_size = usize::from(word(pe + 20)?);
+    if !(1..=96).contains(&count) || optional_size < 224 || word(optional)? != 0x10b { return None; }
+    let sections = optional.checked_add(optional_size)?;
+    let table_end = sections.checked_add(count.checked_mul(40)?)?;
+    let headers = usize::try_from(dword(optional + 60)?).ok()?;
+    let image_size = dword(optional + 56)?;
+    let entry = dword(optional + 16)?;
+    if headers < table_end || headers > bytes.len() || image_size < headers as u32 || image_size > 512 * 1024 * 1024 {
+        return None;
+    }
+    let mut end = headers;
+    let mut raw_regions = Vec::new();
+    let mut virtual_regions = Vec::new();
+    let mut executable = false;
+    let mut entry_is_code = entry == 0;
+    for index in 0..count {
+        let section = sections + index * 40;
+        let virtual_size = dword(section + 8)?;
+        let virtual_start = dword(section + 12)?;
+        let raw_size = usize::try_from(dword(section + 16)?).ok()?;
+        let raw_start = usize::try_from(dword(section + 20)?).ok()?;
+        let virtual_end = virtual_start.checked_add(virtual_size.max(raw_size as u32))?;
+        if virtual_end > image_size || virtual_start < headers as u32 { return None; }
+        if virtual_start != virtual_end {
+            if virtual_regions.iter().any(|&(from, to)| virtual_start < to && from < virtual_end) { return None; }
+            virtual_regions.push((virtual_start, virtual_end));
+        }
+        if raw_size != 0 {
+            let raw_end = raw_start.checked_add(raw_size)?;
+            if raw_start < headers || raw_end > bytes.len()
+                || raw_regions.iter().any(|&(from, to)| raw_start < to && from < raw_end) { return None; }
+            raw_regions.push((raw_start, raw_end));
+            end = end.max(raw_end);
+        }
+        if dword(section + 36)? & 0x2000_0000 != 0 && raw_size != 0 {
+            executable = true;
+            entry_is_code |= entry >= virtual_start && entry < virtual_end;
+        }
+    }
+    if !executable || !entry_is_code || dword(optional + 92)? < 5 { return None; }
+    let certificates = usize::try_from(dword(optional + 128)?).ok()?;
+    let certificate_bytes = usize::try_from(dword(optional + 132)?).ok()?;
+    if (certificates == 0) != (certificate_bytes == 0)
+        || certificate_bytes != 0 && (certificates < end
+            || certificates.checked_add(certificate_bytes)? > bytes.len()) { return None; }
+    let mut mapped = bytes[..end].to_vec();
+    mapped[pe + 8..pe + 12].fill(0); // COFF TimeDateStamp
+    mapped[optional + 64..optional + 68].fill(0); // user-mode CheckSum
+    mapped[optional + 128..optional + 136].fill(0); // unmapped certificate table
+    Some(cs2_script::sha256(&mapped))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExternalBindingSnapshot { Vm(u32), Detached(usize) }
 
@@ -240,3 +342,73 @@ impl ObjectGraphSnapshot {
 }
 
 fn invalid(message: &str) -> RuntimeError { RuntimeError::InvalidSave(message.into()) }
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::*;
+
+    fn image() -> Vec<u8> {
+        let mut bytes = vec![0; 0x400];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+        bytes[0x84..0x86].copy_from_slice(&0x14cu16.to_le_bytes());
+        bytes[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        bytes[0x94..0x96].copy_from_slice(&224u16.to_le_bytes());
+        bytes[0x98..0x9a].copy_from_slice(&0x10bu16.to_le_bytes());
+        for (offset, value) in [(0xa8, 0x1000u32), (0xd0, 0x2000), (0xd4, 0x200),
+            (0xf4, 16), (0x180, 0x200), (0x184, 0x1000), (0x188, 0x200), (0x18c, 0x200), (0x19c, 0x6000_0020)] {
+            bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes[0x200] = 0xc3;
+        bytes
+    }
+
+    #[test]
+    fn component_contracts_reject_unknown_or_missing_versions_and_decode_legacy() {
+        #[derive(Serialize)]
+        struct Legacy { version: u32, pe_images: BTreeMap<String, String>, script_sources: BTreeMap<String, String>,
+            programs: BTreeSet<String>, host_abi_sha256: String }
+        let old = Legacy { version: 1, pe_images: [("game.exe".to_owned(), "a".repeat(64))].into(),
+            script_sources: BTreeMap::new(), programs: ["b".repeat(64)].into(), host_abi_sha256: "c".repeat(64) };
+        let mut identity: GraphCompatibilityIdentity = decode_component(&encode_component(&old).unwrap()).unwrap();
+        identity.validate().unwrap();
+        identity.version = 2;
+        assert!(identity.validate().is_err());
+        identity.component_schema = graph_component_schema(); identity.validate().unwrap();
+        identity.component_schema.insert("vm".into(), 999);
+        assert!(identity.validate().is_err());
+    }
+
+    #[test]
+    fn graph_pe_identity_normalizes_only_proven_nonexecution_metadata() {
+        let original = image();
+        let mut signed = original.clone(); signed.extend_from_slice(&[0; 16]);
+        signed[0x88..0x8c].copy_from_slice(&123u32.to_le_bytes());
+        signed[0xd8..0xdc].copy_from_slice(&456u32.to_le_bytes());
+        signed[0x118..0x11c].copy_from_slice(&0x400u32.to_le_bytes());
+        signed[0x11c..0x120].copy_from_slice(&16u32.to_le_bytes());
+        assert_eq!(pe32_mapped_image_sha256(&original), pe32_mapped_image_sha256(&signed));
+        signed[0x118..0x11c].copy_from_slice(&0x200u32.to_le_bytes());
+        assert!(pe32_mapped_image_sha256(&signed).is_none());
+    }
+
+    #[test]
+    fn graph_pe_identity_accepts_only_trailing_overlay_changes() {
+        let original = image();
+        let mut overlay = original.clone();
+        overlay.extend_from_slice(b"unmapped-overlay");
+        assert_ne!(cs2_script::sha256(&original), cs2_script::sha256(&overlay));
+        assert_eq!(pe32_mapped_image_sha256(&original), pe32_mapped_image_sha256(&overlay));
+        for offset in [0x200, 0x180, 0xa8] {
+            let mut changed = original.clone();
+            changed[offset] ^= 1;
+            assert_ne!(pe32_mapped_image_sha256(&original), pe32_mapped_image_sha256(&changed));
+        }
+        assert!(pe32_mapped_image_sha256(b"unidentified executable").is_none());
+        assert!(pe32_mapped_image_sha256(&original[..0x3ff]).is_none());
+        let mut invalid = original;
+        invalid[0x188..0x18c].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(pe32_mapped_image_sha256(&invalid).is_none());
+    }
+}

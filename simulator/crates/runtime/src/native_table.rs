@@ -1690,6 +1690,23 @@ mod tests {
     }
 
     #[test]
+    fn capability_resolver_preserves_registered_body_priority_over_identity_constants() {
+        use crate::engine_profile::{CapabilityResolver, EvidenceSource};
+        let pe = sample_pe();
+        let table = OrdinaryNativeTable::from_pe(&pe).unwrap();
+        let exact = &crate::native_profile::known_profiles()[0];
+        let resolver = CapabilityResolver::new(Some(&table), None, Some(exact));
+        let spec = resolver.feature_constant(925).unwrap();
+        assert_eq!(spec.value, ConstantNativeReturn::Value(0xaed0_0133));
+        assert_eq!(spec.source, EvidenceSource::RegisteredTable);
+        // Known identity has a reviewed constant here, but the active table's
+        // changed body is a jump, not a complete stub. It must veto fallback.
+        assert!(exact.constant(926).is_some());
+        assert_eq!(resolver.feature_constant(926), None);
+        assert!(CapabilityResolver::new(None, None, Some(exact)).feature_constant(926).is_some());
+    }
+
+    #[test]
     fn ordinary_table_uses_complete_stubs_and_the_actual_dword() {
         let mut pe = sample_pe();
         pe.extend_from_slice(b"unrelated overlay");

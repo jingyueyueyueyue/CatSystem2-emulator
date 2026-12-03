@@ -2,7 +2,7 @@
 
 use super::root_clock::read_word;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct StateTreeCommands {
     pub capture: u32,
     pub restore: u32,
@@ -127,6 +127,59 @@ mod tests {
     use crate::native_table::OrdinaryNativeTable;
     use crate::pe_resources::parse_sections;
     use std::{fs, io, path::Path};
+
+    fn direct_modern_packets(capture: u32) -> (Vec<u8>, Vec<u8>) {
+        fn put(body: &mut [u8], offset: usize, bytes: &[u8]) {
+            body[offset..offset + bytes.len()].copy_from_slice(bytes);
+        }
+        fn put_packet(body: &mut [u8], offset: usize, prefix: &[u8], command: u32, suffix: &[u8]) {
+            put(body, offset, prefix);
+            put(body, offset + prefix.len(), &command.to_le_bytes());
+            put(body, offset + prefix.len() + 4, suffix);
+        }
+        // Recovered direct-vtable dispatch layout, with relocatable call
+        // displacements left zero. This fixture carries no target-state ABI.
+        let mut save = vec![0; 0x100];
+        put(&mut save, 0, b"\x51\x53\x8b\x5c\x24\x14\x55\x57\x8b\x03\x89\x44\x24\x0c\x85\xc0\x74\x58");
+        put_packet(&mut save, 0x12,
+            b"\x8b\x7c\x24\x18\x8d\x4c\x24\x1c\x51\x6a\0\x6a\0\x8b\x07\x8b\xcf\x6a\0\x68", capture,
+            b"\xff\x73\x08\xff\x77\x04\xff\x50\x10\x8b\x6c\x24\x1c\x85\xed\x74\x2f");
+        for offset in [0x54, 0xb8] {
+            put_packet(&mut save, offset, b"\x51\x6a\0\x55\x6a\0\x68", capture + 2,
+                b"\xff\x73\x08\x8b\xcf\xff\x77\x04\xff\x50\x10");
+        }
+        put(&mut save, 0x6a, b"\x8b\x44\x24\x20\x5f\x5d\x5b\xc7\0\0\0\0\0\xb8\x01\0\0\0\x59\xc2\x10\0");
+        put(&mut save, 0x98, b"\xff\x74\x24\x1c\x8b\x4c\x24\x14\x56\xff\x73\x04\xe8");
+        put(&mut save, 0xce, b"\x8b\x44\x24\x24\x5e\x5f\x5d\xc7\0\x01\0\0\0\xb8\x01\0\0\0\x5b\x59\xc2\x10\0");
+        let mut restore = vec![0; 0xc0];
+        put(&mut restore, 0, b"\x55\x8b\xec\x6a\xff\x68");
+        put(&mut restore, 0x27, b"\x8b\x75\x10\x8b\x0e\x85\xc9\x75\x0b\x8b\x45\x14\xc7\0\0\0\0\0\xeb\x5c\x8d\x45\xf0\x50\xff\x76\x04\xe8");
+        put(&mut restore, 0x47, b"\x8b\xf8\x85\xff\x74\xe3\x8d\x4d\x10\xe8");
+        put_packet(&mut restore, 0x67,
+            b"\x8b\x4d\x0c\x8d\x55\xec\x52\x6a\0\x8d\x55\x10\x8b\x01\x52\x6a\0\x68", capture + 1,
+            b"\xff\x76\x08\xff\x71\x04\xff\x50\x10\x8b\x45\x14\x8d\x4d\x10\xc7\0\x01\0\0\0\xe8");
+        (save, restore)
+    }
+
+    #[test]
+    fn synthetic_modern_state_tree_packets_require_both_release_paths_and_restore_contract() {
+        for capture in [390, 401, 434, 445, 460] {
+            let (save, restore) = direct_modern_packets(capture);
+            assert_eq!(commands(&save, &restore), Some(StateTreeCommands {
+                capture, restore: capture + 1, release: capture + 2,
+            }));
+            for offset in [0x10, 0x5b, 0xbf] {
+                let mut changed = save.clone();
+                changed[offset] ^= 1;
+                assert_eq!(commands(&changed, &restore), None, "capture={capture} offset={offset:#x}");
+            }
+            let mut changed = restore.clone();
+            changed[0x79] ^= 1;
+            assert_eq!(commands(&save, &changed), None);
+        }
+        let (save, restore) = direct_modern_packets(461);
+        assert_eq!(commands(&save, &restore), None);
+    }
 
     #[test]
     #[ignore = "requires installed games with all four state-tree wrapper layouts"]

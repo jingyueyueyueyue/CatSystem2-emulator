@@ -2,8 +2,10 @@ use crate::{HeadlessPlayer, HostPresentationFrame};
 use anyhow::{Context, Result};
 #[cfg(test)]
 use cs2_renderer::Canvas;
+#[cfg(test)]
+use std::sync::mpsc;
 use std::{
-    sync::{Arc, Condvar, Mutex, mpsc},
+    sync::{Arc, Condvar, Mutex},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -98,7 +100,7 @@ mod tests {
         let (rendered, received) = mpsc::channel();
         let (resume, resume_worker) = mpsc::channel();
         let presenter = WindowPresenter::start(move |frame| {
-            let value = frame.rgba()[0];
+            let value = frame.rgba()?[0];
             rendered.send(value)?;
             if value == 1 { resume_worker.recv_timeout(Duration::from_secs(2))?; }
             Ok(true)
@@ -106,7 +108,7 @@ mod tests {
         let frame = |value| -> Result<WindowFrame> {
             let mut canvas = Canvas::new(1, 1)?;
             canvas.clear(cs2_renderer::Color::rgb(value, 0, 0));
-            Ok(WindowFrame { canvas, movies: Vec::new() })
+            Ok(HostPresentationFrame::from_cpu_canvas(canvas)?)
         };
         presenter.publish(frame(1)?)?;
         assert_eq!(received.recv_timeout(Duration::from_secs(2))?, 1);
@@ -125,15 +127,9 @@ mod tests {
 
 type WindowFrame = HostPresentationFrame;
 
-impl HostPresentationFrame {
-    fn acknowledge(&self) -> Result<()> {
-        for receipt in &self.movies {
-            receipt.surface
-                .mark_presented(receipt.playback, receipt.time)
-                .context("acknowledge presented movie frame")?;
-        }
-        Ok(())
-    }
+fn window_presentation_profiling() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("CS2_WINDOW_PERF_DETAIL").is_ok_and(|value| value == "1"))
 }
 
 pub(super) fn prepare(player: &mut HeadlessPlayer) -> WindowFrame {
@@ -142,7 +138,7 @@ pub(super) fn prepare(player: &mut HeadlessPlayer) -> WindowFrame {
 
 struct PendingFrame {
     frame: WindowFrame,
-    receipt: Option<mpsc::SyncSender<Result<(), String>>>,
+    queued: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -174,14 +170,19 @@ impl WindowPresenter {
                     }
                     ready.pending.take().unwrap()
                 };
+                let started = next.queued.map(|_| Instant::now());
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if draw(&next.frame)? { next.frame.acknowledge()?; }
+                    let presented = draw(&next.frame)?;
+                    if presented { next.frame.acknowledge_presented()?; }
+                    if let (Some(queued), Some(started)) = (next.queued, started) {
+                        eprintln!("window_present revision={} presented={} queue_us={} draw_us={} latency_us={}",
+                            next.frame.content_revision(), u8::from(presented),
+                            started.saturating_duration_since(queued).as_micros(),
+                            started.elapsed().as_micros(), queued.elapsed().as_micros());
+                    }
                     Ok(())
                 })).unwrap_or_else(|_| Err(anyhow::anyhow!("window presentation worker panicked")))
                     .map_err(|error| format!("{error:#}"));
-                if let Some(receipt) = next.receipt {
-                    let _ = receipt.send(result.clone());
-                }
                 if let Err(error) = result {
                     let mut ready = state.lock().unwrap();
                     ready.error = Some(error);
@@ -197,25 +198,18 @@ impl WindowPresenter {
     }
 
     pub(super) fn publish(&self, frame: WindowFrame) -> Result<()> {
-        let (receipt, receive) = if frame.movies.is_empty() {
-            (None, None)
-        } else {
-            // The logic thread needs the actual movie acknowledgement before
-            // advancing a dependent playback state.
-            let (send, receive) = mpsc::sync_channel(1);
-            (Some(send), Some(receive))
-        };
         let (state, wake) = &*self.shared;
         let old = {
             let mut ready = state.lock().unwrap();
             Self::check_state(&ready)?;
-            ready.pending.replace(PendingFrame { frame, receipt })
+            ready.pending.replace(PendingFrame { frame,
+                queued: window_presentation_profiling().then(Instant::now) })
         };
         wake.notify_one();
         drop(old);
-        if let Some(receive) = receive {
-            receive.recv().context("receive window presentation result")?.map_err(anyhow::Error::msg)?;
-        }
+        // Movie receipts live in the immutable frame. The presenter commits
+        // them only after a successful draw; the logic thread observes that
+        // surface state on its next tick without waiting on the swapchain.
         Ok(())
     }
 

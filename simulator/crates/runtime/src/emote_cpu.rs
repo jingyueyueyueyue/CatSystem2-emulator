@@ -865,7 +865,7 @@ impl CpuPlayer {
             viewport: CpuViewport { width: 1, height: 1, origin_x: 0.0, origin_y: 0.0,
                                     scale: 1.0, time_units_per_frame: 1.0 },
             target: &mut target, warnings: BTreeSet::new(), layers: 0, triangles: 0,
-            active: BTreeSet::new(), references,
+            active: [0; 65], active_len: 0, references,
             reference_path: Vec::new(), reference_update: true, reference_tick_current: false,
             visible_layers: Vec::new(),
             parameter_values: Vec::new(), parameter_cursors: Vec::new(),
@@ -948,7 +948,7 @@ impl CpuPlayer {
             warnings: BTreeSet::new(),
             layers: 0,
             triangles: 0,
-            active: BTreeSet::new(),
+            active: [0; 65], active_len: 0,
             references,
             reference_path: Vec::new(),
             reference_update: false,
@@ -1285,7 +1285,10 @@ struct RenderContext<'a, T> {
     warnings: BTreeSet<String>,
     layers: usize,
     triangles: usize,
-    active: BTreeSet<(String, String)>,
+    // Motion objects are immutable inside the model. Their addresses identify
+    // recursion without allocating/cloning object and motion names twice.
+    active: [usize; 65],
+    active_len: usize,
     references: super::timeline::CpuReferenceTimelines,
     reference_path: Vec<usize>,
     reference_update: bool,
@@ -1510,11 +1513,17 @@ impl<'a, T: EmoteDrawTarget> RenderContext<'a, T> {
         primitives: &mut Vec<ColorPrimitive<'a>>,
         capture: bool,
     ) -> Result<Vec<Arc<DrawLayer<'a>>>> {
-        if depth > 64 || !self.active.insert((object.to_owned(), name.to_owned())) {
+        if depth > 64 {
             return Err(unsupported("recursive/cyclic PSB motion reference"));
         }
         let player = self.player;
         let motion = player.model.motion(object, name)?;
+        let motion_identity = std::ptr::from_ref(motion) as usize;
+        if self.active[..self.active_len].contains(&motion_identity) || self.active_len == self.active.len() {
+            return Err(unsupported("recursive/cyclic PSB motion reference"));
+        }
+        self.active[self.active_len] = motion_identity;
+        self.active_len += 1;
         let params = motion.get("parameter").and_then(PsbValue::list).unwrap_or(&[]);
         let parameter = self.bound_parameter_clock(motion, params)?;
         let frame = self.motion_frame(motion, time, parameter)?;
@@ -1560,7 +1569,8 @@ impl<'a, T: EmoteDrawTarget> RenderContext<'a, T> {
             for draw in pending.iter().rev().flatten() {
                 self.collect_reference(draw, &[], primitives, false)?;
             }
-            self.active.remove(&(object.to_owned(), name.to_owned()));
+            self.active_len -= 1;
+            debug_assert_eq!(self.active[self.active_len], motion_identity);
             self.reference_raw_time = previous_raw;
             return Ok(Vec::new());
         }
@@ -1684,7 +1694,8 @@ impl<'a, T: EmoteDrawTarget> RenderContext<'a, T> {
             scope.ranges.set(ranges)
                 .map_err(|_| unsupported("motion primitive ranges already published"))?;
         }
-        self.active.remove(&(object.to_owned(), name.to_owned()));
+        self.active_len -= 1;
+        debug_assert_eq!(self.active[self.active_len], motion_identity);
         self.reference_raw_time = previous_raw;
         Ok(captured)
     }
@@ -1802,7 +1813,7 @@ impl<'a, T: EmoteDrawTarget> RenderContext<'a, T> {
         }
         if depth == 1 {
             if let Some(transform) = self.player.driver_transform {
-                transform.apply(content.to_mut())?;
+                content.apply_driver(transform)?;
             }
         }
         let local_slot = if use_node_cache() && content.is_unmodified() {
@@ -2308,7 +2319,7 @@ impl<'a, T: EmoteDrawTarget> RenderContext<'a, T> {
             model.node_cache(key).meshes.get(key).cloned()
         });
         let vertices = if let Some(vertices) = cached {
-            vertices.as_ref().clone()
+            vertices
         } else {
             let (geometry, anchor_delta) =
                 mesh_raster_plan(warps, mesh_owner, transform.point([0.0, 0.0]))?;
@@ -2330,9 +2341,10 @@ impl<'a, T: EmoteDrawTarget> RenderContext<'a, T> {
                     ]);
                 }
             }
+            let vertices = Arc::new(vertices);
             if let Some(key) = cache_key {
                 let value_bytes = vertices.capacity() * size_of::<[f64; 4]>();
-                let cached = Arc::new(vertices.clone());
+                let cached = Arc::clone(&vertices);
                 let mut cache = model.node_cache(&key);
                 cache.meshes.insert(key, cached, value_bytes);
             }
@@ -2508,7 +2520,7 @@ pub struct EmoteSpriteMesh<'a> {
     pub source: &'a str,
     pub texture: &'a CpuTexture,
     pub opacity: f64,
-    pub vertices: Vec<[f64; 4]>,
+    pub vertices: Arc<Vec<[f64; 4]>>,
     grid: CpuMeshGrid,
 }
 
@@ -2516,8 +2528,9 @@ impl<'a> EmoteSpriteMesh<'a> {
     /// Construct the same indexed node grid consumed by CPU and device backends.
     pub fn from_grid(
         source: &'a str, texture: &'a CpuTexture, opacity: f64,
-        vertices: Vec<[f64; 4]>, grid: CpuMeshGrid,
+        vertices: impl Into<Arc<Vec<[f64; 4]>>>, grid: CpuMeshGrid,
     ) -> Result<Self> {
+        let vertices = vertices.into();
         texture.check()?;
         let (_, expected) = grid.raster_layout()?;
         if vertices.len() != expected || !opacity.is_finite()
@@ -2534,7 +2547,7 @@ impl<'a> EmoteSpriteMesh<'a> {
 pub struct OwnedEmoteSpriteMesh {
     source: String,
     opacity: f64,
-    vertices: Vec<[f64; 4]>,
+    vertices: Arc<Vec<[f64; 4]>>,
     grid: CpuMeshGrid,
 }
 
@@ -3438,6 +3451,27 @@ pub struct CpuEmoteBackend {
     surface_tinter: Option<HostSurfaceTinter>,
 }
 impl CpuEmoteBackend {
+    fn raster_sampled_scene_source(
+        &mut self, task: u32, sample: &CpuPlayer, variables: &BTreeMap<String, f64>,
+    ) -> Result<EmoteRasterFrame> {
+        let state = self.players.get_mut(&task).ok_or(EmoteError::UnknownTask(task))?;
+        state.surface.discard_invalid_device_frames();
+        if state.surface.frame().is_some() {
+            return Err(unsupported("sampled E-mote pose crosses a live surface transition"));
+        }
+        let mut warnings = Vec::new();
+        state.append_owner_warnings(&mut warnings);
+        check_strict_warnings(&warnings)?;
+        self.viewport.check()?;
+        match self.rasterizer.and_then(|rasterizer| {
+            rasterizer(sample, self.viewport, variables).filter(EmoteRasterFrame::is_valid)
+        }) {
+            Some(frame) => Ok(frame),
+            None => sample.render_resolved(self.viewport, variables, std::mem::take(&mut self.raster_scratch))?
+                .into_strict(),
+        }
+    }
+
     pub fn new(viewport: CpuViewport) -> Result<Self> {
         viewport.check()?;
         Ok(Self {
@@ -4667,31 +4701,29 @@ impl EmoteBackend for CpuEmoteBackend {
     fn render_sampled_scene_rgba(
         &mut self, task: u32, sample: &CpuPlayer, variables: &BTreeMap<String, f64>,
     ) -> Result<EmoteRasterFrame> {
+        let mut frame = self.raster_sampled_scene_source(task, sample, variables)?;
+        self.commit_sampled_scene_rgba(task, &frame)?;
+        Self::tint_surface(self.surface_tinter, self.players[&task].tint_argb(), &mut frame)?;
+        Ok(frame)
+    }
+    fn prepare_sampled_scene_rgba(
+        &mut self, task: u32, sample: &CpuPlayer, variables: &BTreeMap<String, f64>,
+    ) -> Result<(EmoteRasterFrame, EmoteRasterFrame)> {
+        let mut frame = self.raster_sampled_scene_source(task, sample, variables)?;
+        let source = frame.clone();
+        Self::tint_surface(self.surface_tinter, self.players[&task].tint_argb(), &mut frame)?;
+        Ok((frame, source))
+    }
+    fn commit_sampled_scene_rgba(&mut self, task: u32, source: &EmoteRasterFrame) -> Result<()> {
         let state = self.players.get_mut(&task).ok_or(EmoteError::UnknownTask(task))?;
-        state.surface.discard_invalid_device_frames();
-        if state.surface.frame().is_some() {
-            return Err(unsupported("sampled E-mote pose crosses a live surface transition"));
-        }
-        let mut warnings = Vec::new();
-        state.append_owner_warnings(&mut warnings);
-        check_strict_warnings(&warnings)?;
-        self.viewport.check()?;
-        let mut frame = match self.rasterizer.and_then(|rasterizer| {
-            rasterizer(sample, self.viewport, variables).filter(EmoteRasterFrame::is_valid)
-        }) {
-            Some(frame) => frame,
-            None => sample.render_resolved(self.viewport, variables, std::mem::take(&mut self.raster_scratch))?
-                .into_strict()?,
-        };
-        // The off-screen transition owner must observe what was displayed,
-        // and the current driver's exact raster cache keeps its own identity.
-        if let Some(bytes) = state.surface.remember(frame.clone()).and_then(EmoteRasterFrame::try_recycle)
+        // The off-screen transition owner observes the source only when the
+        // whole sampled scene is admitted for composition.
+        if let Some(bytes) = state.surface.remember(source.clone()).and_then(EmoteRasterFrame::try_recycle)
             && bytes.capacity() > self.raster_scratch.capacity()
         {
             self.raster_scratch = bytes;
         }
-        Self::tint_surface(self.surface_tinter, state.tint_argb(), &mut frame)?;
-        Ok(frame)
+        Ok(())
     }
     fn playback_info(&self, task: u32) -> Result<EmotePlaybackInfo> {
         let state = self
@@ -4912,6 +4944,49 @@ mod tests {
     }
 
     #[test]
+    fn motion_cycle_guard_allows_shared_siblings_and_rejects_ancestor_cycles() -> Result<()> {
+        let reference = |name: &str| object([
+            ("type", PsbValue::Integer(3)),
+            ("transformOrder", PsbValue::Integers(vec![0, 1, 2, 3])),
+            ("children", PsbValue::List(Vec::new())),
+            ("parameterize", PsbValue::Null),
+            ("frameList", PsbValue::List(vec![object([("content", object([
+                ("src", PsbValue::String("actor".into())),
+                ("icon", PsbValue::String(name.into())),
+            ]))])])),
+        ]);
+        let viewport = CpuViewport { width: 1, height: 1, origin_x: 0.0,
+            origin_y: 0.0, scale: 1.0, time_units_per_frame: 1.0 };
+        for indexed in [false, true] {
+            for cyclic in [false, true] {
+                let leaf = if cyclic { vec![reference("idle")] } else { Vec::new() };
+                let root = object([("object", object([("actor", object([("motion", object([
+                    ("idle", object([("layer", PsbValue::List(vec![reference("leaf"), reference("leaf")]))])),
+                    ("leaf", object([("layer", PsbValue::List(leaf))])),
+                ]))]))]))]);
+                let mut model = CpuMotionModel {
+                    document: Arc::new(PsbDocument::from_test_root(root)),
+                    layer_timelines: None, parameter_slots: Arc::default(), node_cache: Arc::default(),
+                    textures: BTreeMap::new(), base_object: "actor".into(), base_motion: "idle".into(),
+                };
+                if indexed { model.prepare_layer_timelines(); }
+                let mut player = CpuPlayer::new(model);
+                if cyclic {
+                    assert_eq!(player.update_reference_timelines().err(),
+                        Some(unsupported("recursive/cyclic PSB motion reference")));
+                    assert_eq!(player.render_preview(viewport).err(),
+                        Some(unsupported("recursive/cyclic PSB motion reference")));
+                } else {
+                    // The same immutable motion appears twice, outside its own ancestor chain.
+                    player.update_reference_timelines()?;
+                    assert_eq!(player.render_strict(viewport)?.rgba().unwrap(), &[0, 0, 0, 0]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn held_key_affine_survives_ticks_but_parent_transform_still_moves_pixels() -> Result<()> {
         let backend = backend()?;
         let mut player = backend.player(1)?.clone();
@@ -4991,6 +5066,20 @@ mod tests {
         assert!(EmoteSpriteMesh::from_grid("a", &texture, 1.0, vertices[..3].to_vec(), grid).is_err());
         let mut invalid = vertices; invalid[0][0] = f64::NAN;
         assert!(EmoteSpriteMesh::from_grid("a", &texture, 1.0, invalid, grid).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn sprite_mesh_retains_shared_geometry_without_copying_vertices() -> Result<()> {
+        let texture = CpuTexture::from_rgba(1, 1, vec![255; 4])?;
+        let vertices = Arc::new(vec![[0.0; 4]; 4]);
+        let mesh = EmoteSpriteMesh::from_grid("a", &texture, 1.0, Arc::clone(&vertices),
+            CpuMeshGrid { columns: 1, rows: 1 })?;
+        assert!(Arc::ptr_eq(&mesh.vertices, &vertices));
+        let owned = mesh.into_owned();
+        let cloned = owned.clone();
+        assert!(Arc::ptr_eq(&owned.vertices, &cloned.vertices));
+        assert!(Arc::ptr_eq(&vertices, &cloned.vertices));
         Ok(())
     }
 
@@ -5238,6 +5327,26 @@ mod tests {
         backend.players.get_mut(&1).unwrap().m2_owner = Some(owner);
         backend.viewport.origin_x = 1.0;
         assert!(backend.render_rgba(1).unwrap_err().to_string().contains("live test warning"));
+        Ok(())
+    }
+
+    #[test]
+    fn sampled_pose_preparation_keeps_the_transition_source_until_scene_commit() -> Result<()> {
+        let mut backend = backend()?;
+        let previous = backend.render_rgba(1)?;
+        backend.viewport.origin_x = 1.0;
+        backend.set_base_argb(1, 0x80808080)?;
+        let sample = backend.player(1)?.clone();
+        let variables = sample.effective_variables()?;
+        let (visible, source) = backend.prepare_sampled_scene_rgba(1, &sample, &variables)?;
+        assert!(Arc::ptr_eq(&previous.pixels,
+            &backend.players[&1].surface.capture().unwrap().pixels));
+        assert_ne!(source.rgba()?, previous.rgba()?);
+        assert_ne!(visible.rgba()?, source.rgba()?, "visible tint must not alter the remembered source");
+        backend.commit_sampled_scene_rgba(1, &source)?;
+        assert!(Arc::ptr_eq(&source.pixels,
+            &backend.players[&1].surface.capture().unwrap().pixels));
+        assert_eq!(backend.render_sampled_scene_rgba(1, &sample, &variables)?.rgba()?, visible.rgba()?);
         Ok(())
     }
 

@@ -8,6 +8,10 @@ license.workspace = true
 name = "cs2_android"
 crate-type = ["cdylib"]
 
+[features]
+default = []
+diagnostics = ["cs2-player-core/diagnostics"]
+
 [dependencies]
-cs2-desktop = { path = "../desktop" }
+cs2-player-core = { path = "../player" }
 cs2-runtime = { path = "../runtime" }

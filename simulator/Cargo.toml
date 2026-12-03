@@ -5,6 +5,7 @@ members = [
     "crates/script",
     "crates/runtime",
     "crates/renderer",
+    "crates/player",
     "crates/desktop",
     "crates/cli",
     "crates/android",
@@ -59,6 +60,9 @@ codegen-units = 16
 strip = "debuginfo"
 
 [profile.playthrough.package.cs2-renderer]
+opt-level = 3
+
+[profile.playthrough.package.cs2-player-core]
 opt-level = 3
 
 # Keep actual Android integration iterations out of whole-program LTO.

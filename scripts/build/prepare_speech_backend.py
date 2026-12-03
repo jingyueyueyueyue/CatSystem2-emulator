@@ -16,6 +16,9 @@ import tarfile
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
+ADAPTER = ROOT / "simulator/crates/player/src"
+if not (ADAPTER / "cs2_speech.c").is_file():
+    ADAPTER = ROOT / "simulator/crates/desktop/src"
 DEFAULT = ROOT / "archive/2026-11/20261116_D_speech_sources"
 PACKAGES = {
     "open_jtalk-1.11": (
@@ -102,12 +105,12 @@ def prepare(output: Path) -> None:
         "source_archives": [str(output / f"{name}.tar.gz") for name in PACKAGES],
         "licenses": str(licenses),
         "adapter_sha256": {
-            name: hashlib.sha256((ROOT / "simulator/crates/desktop/src" / name).read_bytes()).hexdigest()
+            name: hashlib.sha256((ADAPTER / name).read_bytes()).hexdigest()
             for name in ["cs2_speech.c", "cs2_speech.h", "cs2_speech_utf8_io.h"]
         },
     }, indent=2), encoding="utf-8")
 
-    adapter = ROOT / "simulator/crates/desktop/src"
+    adapter = ADAPTER
     components = " ".join(shlex.quote(name) for name in COMPONENTS)
     includes = " ".join(f'-I"$JT/{name}"' for name in COMPONENTS)
     archives = " ".join(

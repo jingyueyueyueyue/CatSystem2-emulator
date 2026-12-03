@@ -2,7 +2,6 @@ use crate::content_audit::{self, AuditDiagnostic, GameAudit, WorkspaceAudit};
 use anyhow::{Context, Result};
 use cs2_desktop::{CompatibilityReport, HeadlessReport, LogicEvent};
 use cs2_runtime::{ArchiveIndex, ArchiveStatus, GameScan, ScanDiagnostic, ScanDiagnosticLevel};
-use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -206,6 +205,18 @@ pub fn headless_json(report: &HeadlessReport, mode: &str) -> Value {
             "signature": report.scan.engine.signature,
         })),
         "compatibility": compatibility_json(&report.compatibility, Some(&report.scan)),
+        "engine_profile": report.engine_profile,
+        "native_call_observations": {
+            "slots": report.native_call_observations.slots(),
+            "conflicting_width_slots": report.native_call_observations.conflicting_width_slots(),
+            "dropped": report.native_call_observations.dropped(),
+            "authorizes_execution": false,
+        },
+        "compatibility_policy": {
+            "mode": report.compatibility_mode,
+            "decisions": report.compatibility_diagnostics,
+            "dropped": report.compatibility_diagnostics_dropped,
+        },
         "loaded": report.loaded.as_ref().map(|loaded| json!({
             "name": loaded.name,
             "kind": loaded.kind,

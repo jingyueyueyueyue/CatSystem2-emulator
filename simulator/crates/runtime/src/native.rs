@@ -8,6 +8,12 @@ use std::collections::BTreeMap;
 pub type NativeHandler =
     Box<dyn FnMut(&[u8], &mut Vm, &mut RuntimeState) -> RuntimeResult<NativeReturn> + Send>;
 
+/// Embedding API for owned, `Send + 'static` handlers over `RuntimeState`.
+/// This registry deliberately has no borrowed host-service context. Desktop
+/// dispatch borrows its resource/task/scene domains for one VM call; storing
+/// those borrows in these external closures would violate their lifetime and
+/// state contract. CapabilityResolver supplies the shared evidence decisions
+/// without making this embedding API a second desktop dispatch owner.
 #[derive(Default)]
 pub struct NativeCallRegistry {
     handlers: BTreeMap<u32, NativeHandler>,

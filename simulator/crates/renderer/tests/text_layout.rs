@@ -137,3 +137,13 @@ fn unicode_record_eight_breaks_lines_and_overwide_ruby_is_right_limited() {
         .collect();
     assert_eq!(reading, [-10, 0, 10]);
 }
+#[test]
+fn markup_clones_share_immutable_token_storage_and_preserve_value_equality() {
+    let markup = cs2_renderer::TextMarkup::parse("ABC", cs2_renderer::TextStyle::default()).unwrap();
+    let cloned = markup.clone();
+    let reparsed = cs2_renderer::TextMarkup::parse("ABC", cs2_renderer::TextStyle::default()).unwrap();
+    assert!(std::ptr::eq(markup.tokens(), cloned.tokens()));
+    assert_eq!(markup, cloned);
+    assert_eq!(markup, reparsed);
+    assert!(!std::ptr::eq(markup.tokens(), reparsed.tokens()));
+}

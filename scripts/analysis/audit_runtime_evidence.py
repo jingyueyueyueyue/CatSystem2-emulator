@@ -18,6 +18,8 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from player_source_paths import native_dispatch_source
+from native_coverage import logging_host_source
 
 import pefile
 from Crypto.Cipher import Blowfish
@@ -26,7 +28,7 @@ from Crypto.Cipher import Blowfish
 WORKSPACE = Path(__file__).resolve().parents[2]
 INVENTORY_PATH = WORKSPACE / "reports" / "sample_inventory.json"
 FUNCTION_LEDGER_PATH = WORKSPACE / "reports" / "runtime_function_ledger_acceptance.json"
-DESKTOP_SOURCE_PATH = WORKSPACE / "simulator" / "crates" / "desktop" / "src" / "lib.rs"
+NATIVE_SOURCE_PATH = native_dispatch_source(WORKSPACE)
 SCRIPT_SOURCE_PATH = WORKSPACE / "simulator" / "crates" / "script" / "src" / "lib.rs"
 ARCHIVE_ROOT = (WORKSPACE / "archive" / "2026-11").resolve()
 
@@ -457,31 +459,8 @@ def collect_kcs(root: Path, name_seed: int) -> dict[str, Any]:
 
 
 def parse_implemented_native_indices(source: str) -> list[int]:
-    start = source.index("impl Host for LoggingHost<'_>")
-    end = source.index("pub struct HeadlessPlayer", start)
-    host = source[start:end]
-    match_start = host.index("match index {")
-    match_end = host.index("\n        }\n    }\n}", match_start)
-    arms = host[match_start:match_end]
-    indices: set[int] = set()
-    for line in arms.splitlines():
-        line = line.strip()
-        if "=>" not in line:
-            continue
-        pattern = line.split("=>", 1)[0].strip()
-        pattern = pattern.split(" if ", 1)[0].strip()
-        if not pattern or pattern == "_":
-            continue
-        for token in pattern.split("|"):
-            token = token.strip()
-            range_match = re.fullmatch(r"(\d+)\.\.=([0-9]+)", token)
-            if range_match:
-                indices.update(
-                    range(int(range_match.group(1)), int(range_match.group(2)) + 1)
-                )
-            elif token.isdecimal():
-                indices.add(int(token))
-    return sorted(indices)
+    dispatch = logging_host_source(source.encode("utf-8"))
+    return sorted(set().union(*(arm.values or set() for arm in dispatch.arms)))
 
 
 def reference_opcode_set(source: str) -> list[int]:
@@ -522,9 +501,9 @@ def candidate_ledger(ledger: dict[str, Any], sample_id: str) -> list[dict[str, A
 def analyze(workspace: Path) -> dict[str, Any]:
     inventory = read_json(workspace / "reports" / "sample_inventory.json")
     ledger = read_json(workspace / "reports" / "runtime_function_ledger_acceptance.json")
-    desktop_source = (workspace / DESKTOP_SOURCE_PATH.relative_to(WORKSPACE)).read_text(
-        encoding="utf-8"
-    )
+    dispatch_path = native_dispatch_source(workspace)
+    desktop_source = dispatch_path.read_text(encoding="utf-8")
+    dispatch = logging_host_source(desktop_source.encode("utf-8"), dispatch_path.relative_to(workspace).as_posix())
     script_source = (workspace / SCRIPT_SOURCE_PATH.relative_to(WORKSPACE)).read_text(
         encoding="utf-8"
     )
@@ -621,7 +600,9 @@ def analyze(workspace: Path) -> dict[str, Any]:
             ),
         },
         "native_call_routes": {
-            "source": "simulator/crates/desktop/src/lib.rs: LoggingHost::call",
+            "source": dispatch.path,
+            "function": dispatch.call_function,
+            "line": dispatch.line(dispatch.call_brace),
             "implemented_static_indices": implemented_native,
             "sample_union_indices": sorted(union_native),
             "sample_union_implemented_indices": sorted(

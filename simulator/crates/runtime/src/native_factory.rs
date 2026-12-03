@@ -4,15 +4,26 @@ use super::root_clock::{primary_task_vtable, read_word, relative_target};
 use crate::pe_resources::Section;
 
 #[derive(Debug, Default, Clone, Copy)]
-pub struct NullTaskFactory([bool; 2]);
+pub struct NullTaskFactory {
+    null: [bool; 2],
+    kind42_slider: bool,
+    kind42_unhandled_above: Option<u32>,
+}
 
 impl NullTaskFactory {
     pub fn returns_null(self, kind: u32) -> bool {
         match kind {
-            14 => self.0[0],
-            43 => self.0[1],
+            14 => self.null[0],
+            43 => self.null[1],
             _ => false,
         }
+    }
+
+    /// Recovered factory meaning, independent of the historical kind42 label.
+    pub fn kind42_is_slider(self) -> bool { self.kind42_slider }
+
+    pub fn kind42_preserves_output(self, command: u32) -> bool {
+        self.kind42_unhandled_above.is_some_and(|last| command > last)
     }
 }
 
@@ -79,16 +90,66 @@ pub(super) fn registered_factory<'a>(
         }
     }
 
-    let null = NullTaskFactory([14, 43].map(|kind| {
+    let null = [14, 43].map(|kind| {
         target(kind)
             .filter(|&entry| entry > factory_rva && entry < table_rva)
             .and_then(&code)
             .is_some_and(|body| body.starts_with(dispatch.null_epilogue))
-    }));
+    });
+    let slider = target(42).and_then(|leaf| kind42_slider(
+        leaf, image, sections, image_base, &code,
+    ));
+    let null = NullTaskFactory { null, kind42_slider: slider.is_some(),
+        kind42_unhandled_above: slider.flatten() };
     let emote = emote_load_wrapper
         .and_then(|wrapper| emote_factory(target(54)?, wrapper, image, sections, image_base, &code))
         .is_some();
     Some((null, emote))
+}
+
+fn kind42_slider<'a>(
+    leaf_rva: u32, image: &[u8], sections: &[Section], image_base: u32,
+    code: &impl Fn(u32) -> Option<&'a [u8]>,
+) -> Option<Option<u32>> {
+    let (vtable, methods) = super::root_clock::primary_task_vtable_location::<8>(
+        image, sections, image_base, b".?AVkcTaskCtrlSlider@@\0", code, false,
+    )?;
+    let leaf = code(leaf_rva)?.get(..128)?;
+    // The verified factory's constructor result is moved into ESI immediately
+    // before its common success tail. Follow that call, not a kind-number guess.
+    let mut matched = 0;
+    for (offset, candidate) in leaf.windows(9).enumerate() {
+        if candidate[0] != 0xe8 || candidate[5..7] != [0x8b, 0xf0]
+            || !matches!(candidate[7], 0xe9 | 0xeb) { continue; }
+        let constructor = code(relative_target(leaf_rva, offset + 1, read_word(candidate, 1)?)?)?;
+        if constructor.get(..512)?.windows(6).any(|store|
+            store[0] == 0xc7 && matches!(store[1], 0x00 | 0x03 | 0x06 | 0x07)
+                && read_word(store, 2) == Some(vtable))
+        { matched += 1; }
+    }
+    (matched == 1).then_some(())?;
+    Some(slider_unhandled_above(methods[7], code))
+}
+
+fn slider_unhandled_above<'a>(
+    receiver_rva: u32, code: &impl Fn(u32) -> Option<&'a [u8]>,
+) -> Option<u32> {
+    let body = code(receiver_rva)?;
+    let bias = if body.starts_with(b"\x8b\x44\x24\x08\x53\x8b\xd9\x56\x57\x3d") { 0 }
+        else if body.starts_with(b"\x51\x8b\x44\x24\x0c\x53\x8b\xd9\x56\x57\x3d") { 1 }
+        else { return None; };
+    if body.get(14 + bias..16 + bias)? != b"\x0f\x8f" { return None; }
+    let upper_rva = relative_target(receiver_rva, 16 + bias, read_word(body, 16 + bias)?)?;
+    let upper = code(upper_rva)?;
+    if upper[0] != 0x05 || upper.get(5..10)? != b"\x83\xf8\x07\x0f\x87"
+        || upper.get(14..17)? != b"\xff\x24\x85" { return None; }
+    let first = read_word(upper, 1)?.wrapping_neg();
+    if first != read_word(body, 10 + bias)?.checked_add(1)? { return None; }
+    let last = first.checked_add(7)?;
+    let default = code(relative_target(upper_rva, 10, read_word(upper, 10)?)?)?;
+    default.starts_with(if bias == 0 { b"\x5f\x5e\xb8\x01\0\0\0\x5b\xc2\x18\0".as_slice() }
+        else { b"\x5f\x5e\xb8\x01\0\0\0\x5b\x59\xc2\x18\0" })
+        .then_some(last)
 }
 
 fn emote_factory<'a>(
@@ -221,6 +282,57 @@ mod tests {
     use crate::native_table::OrdinaryNativeTable;
     use crate::pe_resources::{parse_sections, x86_image_layout};
     use std::{fs, io, path::Path};
+
+    #[test]
+    fn slider_unknown_command_proof_rejects_output_or_branch_mutation() {
+        for bias in [0, 1] {
+            let mut receiver = vec![0; 128];
+            let prefix: &[u8] = if bias == 0 { b"\x8b\x44\x24\x08\x53\x8b\xd9\x56\x57\x3d" }
+                else { b"\x51\x8b\x44\x24\x0c\x53\x8b\xd9\x56\x57\x3d" };
+            receiver[..prefix.len()].copy_from_slice(prefix);
+            receiver[10 + bias..14 + bias].copy_from_slice(&354u32.to_le_bytes());
+            receiver[14 + bias..16 + bias].copy_from_slice(b"\x0f\x8f");
+            receiver[16 + bias..20 + bias].copy_from_slice(&(64u32 - 20 - bias as u32).to_le_bytes());
+            let mut upper = vec![0; 32];
+            upper[0] = 5;
+            upper[1..5].copy_from_slice(&355u32.wrapping_neg().to_le_bytes());
+            upper[5..10].copy_from_slice(b"\x83\xf8\x07\x0f\x87");
+            upper[10..14].copy_from_slice(&(128u32 - 64 - 14).to_le_bytes());
+            upper[14..17].copy_from_slice(b"\xff\x24\x85");
+            let tail: &[u8] = if bias == 0 { b"\x5f\x5e\xb8\x01\0\0\0\x5b\xc2\x18\0" }
+                else { b"\x5f\x5e\xb8\x01\0\0\0\x5b\x59\xc2\x18\0" };
+            let code = |rva| match rva { 0 => Some(receiver.as_slice()), 64 => Some(upper.as_slice()), 128 => Some(tail), _ => None };
+            assert_eq!(slider_unhandled_above(0, &code), Some(362));
+            let mut changed_tail = tail.to_vec();
+            changed_tail[3] = 0;
+            let code = |rva| match rva { 0 => Some(receiver.as_slice()), 64 => Some(upper.as_slice()), 128 => Some(changed_tail.as_slice()), _ => None };
+            assert_eq!(slider_unhandled_above(0, &code), None);
+            receiver[14 + bias] ^= 1;
+            let code = |rva| match rva { 0 => Some(receiver.as_slice()), 64 => Some(upper.as_slice()), 128 => Some(tail), _ => None };
+            assert_eq!(slider_unhandled_above(0, &code), None);
+        }
+    }
+
+    #[test]
+    #[ignore = "reads installed engine PE bytes only"]
+    fn modern_kind42_is_registered_slider_and_preserves_obsolete_tree_output() -> io::Result<()> {
+        let games = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../games");
+        for relative in ["cs2_full_v401/system/cs2_open.exe", "ISLAND/ISLAND.exe", "Yukikoi Melt/YukikoiMelt.exe"] {
+            let mut bytes = fs::read(games.join(relative))?;
+            for overlay in [b"".as_slice(), b"layout proof survives unrelated overlay"] {
+                bytes.extend_from_slice(overlay);
+                let table = OrdinaryNativeTable::from_pe(&bytes).unwrap();
+                let commands = table.state_tree_commands().unwrap();
+                let factory = table.null_task_factory();
+                assert!(factory.kind42_is_slider(), "{relative}");
+                for command in [commands.capture, commands.restore, commands.release] {
+                    assert!(factory.kind42_preserves_output(command), "{relative}: {command}");
+                }
+                assert!(!factory.kind42_preserves_output(3));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires the installed M2 and V401 engine samples"]

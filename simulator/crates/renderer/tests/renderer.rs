@@ -237,11 +237,31 @@ fn hg2_old_and_new_headers_are_inspectable_without_placeholder_pixels() {
     assert_eq!(inspection.frames[0].width, 1);
     assert_eq!(inspection.frames[0].image_offset, [0, 0]);
     assert!(inspection.has_native_pixels());
+    let decoded = RgbaFrame::decode_hg(&old, AnimationFrameSelection::Index(0)).unwrap();
+    assert_eq!(decoded.dimensions(), (1, 1));
+    assert_eq!(decoded.pixels(), [255, 0, 0, 255]);
 
     let current = frame.encode_hg2().unwrap();
     let inspection = inspect_hg(&current).unwrap();
     assert_eq!(inspection.container, cs2_renderer::HgContainer::Hg2V25);
     assert_eq!(inspection.frames[0].alpha_flag, 1);
+}
+
+#[test]
+fn hg2_v20_frame_sets_follow_each_relative_payload_pointer() {
+    let frames = [vec![1, 2, 3, 255], vec![40, 50, 60, 127]];
+    let set = RgbaFrameSet::new(frames.iter().enumerate().map(|(index, rgba)| {
+        RgbaFrame::from_rgba8_with_metadata(1, 1, rgba.clone(), FrameMetadata {
+            frame_id: Some(index as u32 + 4), ..FrameMetadata::raster([1, 1])
+        }).unwrap()
+    }).collect()).unwrap();
+    let encoded = set.encode_hg2_v20().unwrap();
+    let inspection = inspect_hg(&encoded).unwrap();
+    assert_eq!(inspection.frames.len(), 2);
+    for (index, pixels) in frames.iter().enumerate() {
+        let decoded = RgbaFrame::decode_hg(&encoded, AnimationFrameSelection::Id(index as u32 + 4)).unwrap();
+        assert_eq!(decoded.pixels(), pixels);
+    }
 }
 
 #[test]
@@ -908,6 +928,125 @@ impl CanvasReadback for TestCanvasReadback {
     fn as_any(&self) -> &dyn std::any::Any { self }
 }
 
+#[derive(Debug)]
+struct RetryCanvasReadback {
+    rgba: Vec<u8>,
+    fail: std::sync::atomic::AtomicBool,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl CanvasReadback for RetryCanvasReadback {
+    fn read_rgba(&self, output: &mut [u8]) -> bool {
+        use std::sync::atomic::Ordering;
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        // A failed transfer is allowed to modify its destination. Those bytes
+        // must never become a successful CPU snapshot or replace the source.
+        output.fill(238);
+        if self.fail.load(Ordering::Relaxed) || output.len() != self.rgba.len() { return false; }
+        output.copy_from_slice(&self.rgba);
+        true
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any { self }
+}
+
+#[test]
+fn device_readback_errors_preserve_the_source_and_identity_for_every_cpu_draw_family() {
+    use std::sync::{Arc, atomic::Ordering};
+    type Operation = (&'static str, fn(&mut Canvas) -> cs2_renderer::Result<()>);
+    let operations: &[Operation] = &[
+        ("pixel", |c| c.pixel(0, 0).map(|_| ())),
+        ("mutable pixels", |c| c.try_pixels_mut().map(|_| ())),
+        ("frame", |c| c.clone().try_into_frame().map(|_| ())),
+        ("snapshot", |c| c.try_snapshot().map(|_| ())),
+        ("hash", |c| c.try_hash().map(|_| ())),
+        ("compare", |c| c.try_eq(&Canvas::new(2, 1)?).map(|_| ())),
+        ("set pixel", |c| c.set_pixel(0, 0, Color::WHITE)),
+        ("blend pixel", |c| c.blend_pixel(0, 0, Color::WHITE)),
+        ("blend mode", |c| c.blend_pixel_with_mode(0, 0, Color::WHITE, cs2_renderer::BlendMode::AddSource)),
+        ("rows", |c| c.blend_rgba_rows(Rect::new(0, 0, 2, 1), &[255; 8], 8, cs2_renderer::BlendMode::SourceOver)),
+        ("mask", |c| c.apply_mask(&AlphaMask::solid(2, 1, 123)?, None)),
+        ("fill", |c| c.fill_rect(Rect::new(0, 0, 1, 1), Color::WHITE)),
+        ("image", |c| c.draw_frame(&RgbaFrame::from_rgba8(1, 1, vec![255; 4])?, &ImageDrawOptions::new(Point::new(0, 0)))),
+        ("transformed image", |c| {
+            let mut options = ImageDrawOptions::new(Point::new(0, 0));
+            options.rotation_radians = 0.1;
+            c.draw_frame(&RgbaFrame::from_rgba8(1, 1, vec![255; 4])?, &options)
+        }),
+        ("copy image", |c| c.copy_frame(&RgbaFrame::from_rgba8(1, 1, vec![255; 4])?, &ImageDrawOptions::new(Point::new(0, 0)))),
+        ("crossfade", |c| {
+            let frame = RgbaFrame::from_rgba8(1, 1, vec![255; 4])?;
+            c.crossfade_frames(&frame, &frame, 123, Point::new(0, 0), None)
+        }),
+        ("transition", |c| {
+            let frame = RgbaFrame::from_rgba8(1, 1, vec![255; 4])?;
+            c.mask_transition(&frame, &frame, &frame, 123, cs2_renderer::MaskTransitionChannel::Alpha, Point::new(0, 0), None)
+        }),
+        ("particle", |c| c.draw_particle(ParticlePoint::new(Point::new(0, 0), Color::WHITE))),
+        ("sprite", |c| {
+            let mut particle = Particle::new([0.5, 0.5], Color::WHITE);
+            particle.size = 2.0;
+            c.draw_particle_sprite(&particle, None, None, cs2_renderer::BlendMode::SourceOver)
+        }),
+        ("glyph", |c| c.draw_glyph(&GlyphMask::from_alpha(1, 1, vec![255])?, Point::new(0, 0), Color::WHITE, 255, None, None)),
+        ("outlined glyph", |c| {
+            let mut options = cs2_renderer::GlyphDrawOptions::new(Color::WHITE);
+            options.effects.outline = true;
+            c.draw_styled_glyph(&GlyphMask::from_alpha(1, 1, vec![255])?, Point::new(0, 0), &options)
+        }),
+    ];
+    for &(name, operation) in operations {
+        let source = Arc::new(RetryCanvasReadback {
+            rgba: vec![20, 40, 60, 80, 100, 120, 140, 160], fail: true.into(), calls: 0.into(),
+        });
+        let mut canvas = Canvas::new(2, 1).unwrap();
+        canvas.set_deferred_device_pixels(source.clone());
+        let snapshot = canvas.share_snapshot();
+        let revision = canvas.content_revision();
+        assert!(canvas.try_eq(&snapshot).unwrap(), "shared identity compares without a transfer");
+        assert!(matches!(operation(&mut canvas), Err(RendererError::DeviceReadbackFailed)), "{name}");
+        assert_eq!(canvas.content_revision(), revision, "{name}");
+        let retained = canvas.device_pixels().unwrap().as_any().downcast_ref::<RetryCanvasReadback>().unwrap();
+        assert!(std::ptr::eq(retained, source.as_ref()), "{name}");
+        assert!(snapshot.device_pixels().is_some(), "{name}");
+        source.fail.store(false, Ordering::Relaxed);
+        assert_eq!(canvas.try_pixels().unwrap(), source.rgba, "{name}");
+        assert_eq!(snapshot.try_pixels().unwrap(), source.rgba, "{name}");
+        assert_eq!(source.calls.load(Ordering::Relaxed), 2, "{name}");
+    }
+}
+
+#[test]
+fn successful_readback_retry_detaches_writes_and_whole_frame_replacement_needs_no_readback() {
+    use std::sync::{Arc, atomic::Ordering};
+    let source = Arc::new(RetryCanvasReadback {
+        rgba: vec![20, 40, 60, 80, 100, 120, 140, 160], fail: true.into(), calls: 0.into(),
+    });
+    let mut canvas = Canvas::new(2, 1).unwrap();
+    canvas.set_deferred_device_pixels(source.clone());
+    let snapshot = canvas.share_snapshot();
+    let revision = canvas.content_revision();
+    assert!(canvas.set_pixel(0, 0, Color::WHITE).is_err());
+    assert_eq!(canvas.content_revision(), revision);
+    source.fail.store(false, Ordering::Relaxed);
+    canvas.set_pixel(0, 0, Color::WHITE).unwrap();
+    assert_eq!(canvas.try_pixels().unwrap(), [255, 255, 255, 255, 100, 120, 140, 160]);
+    assert_eq!(snapshot.try_pixels().unwrap(), source.rgba);
+    assert_ne!(canvas.content_revision(), revision);
+    assert_eq!(snapshot.content_revision(), revision);
+    assert_eq!(source.calls.load(Ordering::Relaxed), 2);
+
+    source.fail.store(true, Ordering::Relaxed);
+    canvas.set_deferred_device_pixels(source.clone());
+    canvas.clear(Color::BLACK);
+    assert_eq!(canvas.try_pixels().unwrap(), [0, 0, 0, 255, 0, 0, 0, 255]);
+    canvas.set_deferred_device_pixels(source.clone());
+    let replacement = Canvas::from_rgba8(2, 1, vec![7; 8]).unwrap();
+    canvas.copy_from_canvas(&replacement).unwrap();
+    assert_eq!(canvas.try_pixels().unwrap(), [7; 8]);
+    assert_eq!(source.calls.load(Ordering::Relaxed), 2);
+}
+
 #[test]
 fn capture_bmp_propagates_device_readback_failure() {
     let source = std::sync::Arc::new(TestCanvasReadback { rgba: vec![], calls: 0.into() });
@@ -970,4 +1109,97 @@ fn frame_snapshot_keeps_cpu_and_device_pixels_independent() {
     assert_eq!(snapshot.pixels(), [20, 40, 60, 80]);
     assert_eq!(canvas.pixels(), [9, 10, 11, 12]);
     assert_eq!(source.calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn canvas_content_identity_follows_snapshots_copies_and_all_writable_access() {
+    let mut canvas = Canvas::new(2, 2).unwrap();
+    let initial = canvas.content_revision();
+    assert_eq!(initial, canvas.content_revision());
+    assert_ne!(initial, Canvas::new(2, 2).unwrap().content_revision());
+    let mut copy = canvas.clone();
+    let snapshot = canvas.share_snapshot();
+    assert_eq!(initial, copy.content_revision());
+    assert_eq!(initial, snapshot.content_revision());
+
+    canvas.set_pixel(0, 0, Color::WHITE).unwrap();
+    assert_ne!(initial, canvas.content_revision());
+    assert_eq!(initial, snapshot.content_revision());
+    copy.copy_from_canvas(&canvas).unwrap();
+    assert_eq!(canvas.content_revision(), copy.content_revision());
+    assert_eq!(canvas.pixels(), copy.pixels());
+    let previous = copy.content_revision();
+    // Even a caller that writes the same byte invalidates the old identity.
+    let _borrow = copy.pixels_mut();
+    assert_ne!(previous, copy.content_revision());
+
+    let previous = canvas.content_revision();
+    canvas.fill_rect(Rect::new(0, 0, 2, 2), Color::WHITE).unwrap();
+    assert_ne!(previous, canvas.content_revision());
+    let previous = canvas.content_revision();
+    let frame = RgbaFrame::from_rgba8(2, 2, vec![128; 16]).unwrap();
+    canvas.draw_frame(&frame, &ImageDrawOptions::new(Point::new(0, 0))).unwrap();
+    assert_ne!(previous, canvas.content_revision());
+    let previous = canvas.content_revision();
+    canvas.clear(Color::BLACK);
+    assert_ne!(previous, canvas.content_revision());
+}
+
+#[test]
+fn canvas_identity_and_whole_frame_replacement_do_not_read_back_retired_device_pixels() {
+    use std::sync::{Arc, atomic::Ordering};
+    let source = Arc::new(TestCanvasReadback { rgba: vec![20, 40, 60, 80], calls: 0.into() });
+    let mut canvas = Canvas::new(1, 1).unwrap();
+    let initial = canvas.content_revision();
+    canvas.set_deferred_device_pixels(source.clone());
+    let device = canvas.content_revision();
+    assert_ne!(initial, device);
+    let snapshot = canvas.share_snapshot();
+    assert_eq!(device, snapshot.content_revision());
+    assert_eq!(source.calls.load(Ordering::Relaxed), 0);
+
+    let replacement = Canvas::from_rgba8(1, 1, vec![1, 2, 3, 4]).unwrap();
+    canvas.copy_from_canvas(&replacement).unwrap();
+    assert_eq!(canvas.content_revision(), replacement.content_revision());
+    assert_eq!(canvas.pixels(), replacement.pixels());
+    assert_eq!(source.calls.load(Ordering::Relaxed), 0);
+    assert_eq!(snapshot.pixels(), [20, 40, 60, 80]);
+    assert_eq!(source.calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn canvas_content_identity_is_consistent_across_concurrent_readers() {
+    let canvas = Canvas::new(2, 2).unwrap();
+    let revisions = std::thread::scope(|scope| {
+        (0..8).map(|_| scope.spawn(|| canvas.content_revision()))
+            .collect::<Vec<_>>().into_iter().map(|thread| thread.join().unwrap()).collect::<Vec<_>>()
+    });
+    assert!(revisions.iter().all(|&revision| revision == canvas.content_revision()));
+}
+
+#[test]
+fn canvas_identity_tracks_bulk_and_glyph_writes_but_preserves_failed_commits() {
+    let mut canvas = Canvas::new(2, 2).unwrap();
+    let revision = canvas.content_revision();
+    canvas.blend_rgba_rows(Rect::new(0, 0, 2, 2), &[120; 16], 8,
+        cs2_renderer::BlendMode::SourceOver).unwrap();
+    assert_ne!(revision, canvas.content_revision());
+    let revision = canvas.content_revision();
+    canvas.apply_mask(&AlphaMask::solid(2, 2, 123).unwrap(), None).unwrap();
+    assert_ne!(revision, canvas.content_revision());
+    let revision = canvas.content_revision();
+    let glyph = GlyphMask::from_alpha(1, 1, vec![178]).unwrap();
+    canvas.draw_glyph(&glyph, Point::new(0, 0), Color::WHITE, 255, None, None).unwrap();
+    assert_ne!(revision, canvas.content_revision());
+
+    let revision = canvas.content_revision();
+    assert!(canvas.copy_from_canvas(&Canvas::new(1, 1).unwrap()).is_err());
+    assert_eq!(revision, canvas.content_revision());
+    let source = std::sync::Arc::new(TestCanvasReadback { rgba: vec![], calls: 0.into() });
+    assert!(canvas.set_device_pixels_with(source.clone(), |_| false).is_err());
+    assert_eq!(revision, canvas.content_revision());
+    assert!(canvas.set_verified_device_pixels(source.clone(), &[]).is_err());
+    assert_eq!(revision, canvas.content_revision());
+    canvas.set_verified_device_pixels(source, &[6; 16]).unwrap();
+    assert_ne!(revision, canvas.content_revision());
 }

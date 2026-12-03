@@ -112,6 +112,7 @@ def summarize(snapshots: list[set[int]], min_samples: int, profile: str = "33ms"
                 sum(interval <= SUSTAINED_P95_NS for interval in intervals) / sample_count
                 if sample_count else None
             ),
+            first_two_minutes=None,
             final_two_minutes=None,
         )
         if reason is None:
@@ -125,16 +126,18 @@ def summarize(snapshots: list[set[int]], min_samples: int, profile: str = "33ms"
                 )
                 metrics["status"] = "PASS" if passed else "FAIL"
         if span_ns >= HOT_DURATION_NS and not uncovered:
-            cutoff = timestamps[-1] - HOT_DURATION_NS
-            # Count all presents after the cutoff and keep their full preceding intervals.
-            hot = sorted(interval for end, interval in covered_intervals if end > cutoff)
-            metrics["final_two_minutes"] = {
-                "sample_count": len(hot),
-                "actual_fps": len(hot) * NS_PER_SECOND / HOT_DURATION_NS,
-                "p95_ms": milliseconds(percentile_ns(hot, 95)),
-                "p99_ms": milliseconds(percentile_ns(hot, 99)),
-                "max_ms": milliseconds(hot[-1] if hot else None),
-            }
+            for name, start in (("first_two_minutes", timestamps[0]),
+                                ("final_two_minutes", timestamps[-1] - HOT_DURATION_NS)):
+                # Count presents inside the window and keep their preceding intervals.
+                sample = sorted(interval for end, interval in covered_intervals
+                                if start < end <= start + HOT_DURATION_NS)
+                metrics[name] = {
+                    "sample_count": len(sample),
+                    "actual_fps": len(sample) * NS_PER_SECOND / HOT_DURATION_NS,
+                    "p95_ms": milliseconds(percentile_ns(sample, 95)),
+                    "p99_ms": milliseconds(percentile_ns(sample, 99)),
+                    "max_ms": milliseconds(sample[-1] if sample else None),
+                }
     return metrics
 
 

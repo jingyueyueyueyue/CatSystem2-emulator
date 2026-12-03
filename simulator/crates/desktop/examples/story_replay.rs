@@ -660,6 +660,10 @@ fn replay(
         player.enable_host_emote_pose_jobs();
         player.enable_host_async_images();
         player.set_host_iteration_work_budget(Some(std::time::Duration::from_millis(4)));
+        // Let hardware benchmarks exercise the window scheduler explicitly.
+        if std::env::var("CS2_BENCHMARK_SCENE_RENDER").is_ok_and(|value| value == "1") {
+            player.enable_host_scene_render_jobs()?;
+        }
     }
     player.enable_host_system_open_queue();
     player.enable_host_tweet_queue();
@@ -693,6 +697,13 @@ fn replay(
     let mut live_commands = Vec::new();
     let mut live_next = 0;
     let replay_started = std::time::Instant::now();
+    // Benchmark a settled route without sending any further game input.
+    // Both versions use this same observer; zero preserves ordinary replay.
+    let benchmark_tail_frames: u64 = std::env::var("CS2_BENCHMARK_TAIL_FRAMES")
+        .ok().map(|value| value.parse()).transpose()
+        .context("CS2_BENCHMARK_TAIL_FRAMES must be an unsigned frame count")?
+        .unwrap_or(0);
+    let mut benchmark_tail_start = None;
     for completed in 0..frames {
         let tick_started = std::time::Instant::now();
         if release_ctrl_at == Some(completed) {
@@ -840,8 +851,20 @@ fn replay(
                     story_route::Decision::Wait => None,
                     story_route::Decision::Input(input) => Some(input),
                     story_route::Decision::Done => {
-                        println!("replay_status=completed");
-                        return Ok(());
+                        if benchmark_tail_frames == 0 {
+                            println!("replay_status=completed");
+                            return Ok(());
+                        }
+                        let first = *benchmark_tail_start.get_or_insert_with(|| {
+                            eprintln!("benchmark_tail first={completed} frames={benchmark_tail_frames}");
+                            completed
+                        });
+                        if completed.saturating_sub(first) >= benchmark_tail_frames {
+                            capture(&player, output, completed)?;
+                            println!("replay_status=completed");
+                            return Ok(());
+                        }
+                        None
                     }
                     story_route::Decision::Stop(status, reason) => {
                         capture(&player, output, completed)?;
@@ -1442,7 +1465,7 @@ fn log_font_substitutions(
 fn capture(player: &HeadlessPlayer, output: &Path, frame: u64) -> Result<()> {
     let [width, height] = player.logical_size();
     let path = output.with_extension(format!("{frame:04}.png"));
-    image::save_buffer(&path, player.frame_rgba(), width, height, image::ColorType::Rgba8)?;
+    image::save_buffer(&path, player.try_frame_rgba()?, width, height, image::ColorType::Rgba8)?;
     eprintln!("frame {frame}: {}", path.display());
     Ok(())
 }

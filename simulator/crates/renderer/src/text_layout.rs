@@ -22,7 +22,7 @@ pub(super) fn layout(
     // Measure once. Looking ahead for a group must not rasterize the same
     // glyph again, nor depend on a stateful font callback returning it twice.
     let mut masks = Vec::with_capacity(markup.tokens.len());
-    for token in &markup.tokens {
+    for token in markup.tokens.iter() {
         masks.push(match token {
             TextToken::Glyph {
                 character,

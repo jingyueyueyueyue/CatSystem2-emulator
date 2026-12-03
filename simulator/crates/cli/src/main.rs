@@ -7,6 +7,7 @@ use cs2_runtime::{
     ArchiveStatus, ConfigCandidate, GameRoot, GameScan, ResourceLocation, ScanDiagnosticLevel,
 };
 use cs2_script::KcsProgram;
+use cs2_runtime::compatibility_policy::CompatibilityMode;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
@@ -34,6 +35,7 @@ USAGE:
   cs2-player smoke <sample>... [run options]
   cs2-player select [--window]
   cs2-player compat <game-directory> [--json]
+  cs2-player profile <game-directory> [--json]
   cs2-player compat-batch [--json] [--output <json-path>] <game-directory>...
   cs2-player report <game-directory> [--output <json-path>]
   cs2-player report-batch [--output <json-path>] <game-directory>...
@@ -45,7 +47,7 @@ The player reads game files and INT archives directly. It never starts the
 original game executable. A directory without options opens the game window;
 `run` or explicit run options use the headless diagnostic host.
 Run options: --entry <name>, --frames <n>, --budget <n>, --message <a,b,c,d>,
-             --encoding <cp932|gbk|utf-8>, --json.
+             --encoding <cp932|gbk|utf-8>, --compatibility <strict|tolerant>, --json.
 `trace` reports static KCS opcodes plus runtime
 native/VM events; dynamic opcode callbacks are not exposed by the desktop
 headless API.
@@ -58,6 +60,7 @@ struct RunOptions {
     frames: u64,
     budget: usize,
     encoding: ScriptTextEncoding,
+    compatibility: CompatibilityMode,
     messages: Vec<[u32; 4]>,
     json: bool,
 }
@@ -109,6 +112,19 @@ fn run_cli() -> Result<()> {
             Ok(())
         }
         "compat-batch" => run_compatibility_batch(args.collect()),
+        "profile" => {
+            let path = required_path(&mut args, "profile requires <game-directory>")?;
+            let json = parse_json_flag(args.collect(), "profile")?;
+            let player = open_player(&path)?;
+            let profile = player.engine_profile();
+            let value = serde_json::json!({
+                "schema": "cs2-engine-profile/v1", "profile": profile,
+                "observations_authorize_execution": false,
+                "scope": "recovered wrappers and reviewed quirks; unresolved receivers remain unsupported",
+            });
+            if json { print_json(&value)?; } else { println!("{profile:#?}"); }
+            Ok(())
+        }
         "report" => {
             let path = required_path(&mut args, "report requires <game-directory>")?;
             let output = parse_output_option(args.collect(), "report")?;
@@ -388,6 +404,7 @@ fn run_path_unchecked(path: PathBuf, options: &RunOptions, preserve_failed_repor
     progress("open-game");
     let mut player = open_player(&path)?;
     player.set_script_encoding(options.encoding);
+    player.set_compatibility_mode(options.compatibility);
     progress("load-entry");
     if let Some(entry) = &options.entry {
         player
@@ -402,7 +419,7 @@ fn run_path_unchecked(path: PathBuf, options: &RunOptions, preserve_failed_repor
     progress("run-frames");
     let result = player.run_frames(options.frames, options.budget);
     progress("collect-report");
-    let report = player.report();
+    let report = player.try_report()?;
     progress("report-ready");
     if let Err(cause) = result {
         // Hosts retain detailed failures in events. Include the final events
@@ -416,8 +433,11 @@ fn run_path_unchecked(path: PathBuf, options: &RunOptions, preserve_failed_repor
             .map(|event| format!("frame={} {} {}", event.frame, event.kind, event.detail))
             .collect::<Vec<_>>()
             .join("\n");
+        let failures=report.events.iter().filter(|event|is_runtime_failure(event)).count();
+        let summary=if failures==0 { String::new() }
+            else {format!("runtime reported {failures} failure event(s); ")};
         return Err(cause.context(format!(
-            "run {} frame(s) with instruction budget {}; recent events:\n{}",
+            "{summary}run {} frame(s) with instruction budget {}; recent events:\n{}",
             options.frames, options.budget, recent
         )));
     }
@@ -470,6 +490,7 @@ fn parse_smoke_args(args: Vec<OsString>) -> Result<(Vec<PathBuf>, RunOptions)> {
                     || value == OsStr::new("--frames")
                     || value == OsStr::new("--budget")
                     || value == OsStr::new("--encoding")
+                    || value == OsStr::new("--compatibility")
                     || value == OsStr::new("--message")
             )
         {
@@ -613,12 +634,14 @@ fn parse_run_options(args: Vec<OsString>, default_frames: u64) -> Result<RunOpti
         frames: default_frames,
         budget: 10_000,
         encoding: ScriptTextEncoding::default(),
+        compatibility: CompatibilityMode::Tolerant,
         messages: Vec::new(),
         json: false,
     };
     let mut seen_frames = false;
     let mut seen_budget = false;
     let mut seen_encoding = false;
+    let mut seen_compatibility = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].to_string_lossy().as_ref() {
@@ -659,6 +682,16 @@ fn parse_run_options(args: Vec<OsString>, default_frames: u64) -> Result<RunOpti
             "--message" => {
                 index += 1;
                 options.messages.push(parse_message(args.get(index))?);
+            }
+            "--compatibility" => {
+                if seen_compatibility { bail!("run option --compatibility was specified more than once"); }
+                seen_compatibility = true;
+                index += 1;
+                options.compatibility = match args.get(index).map(|value| value.to_string_lossy()).as_deref() {
+                    Some("strict") => CompatibilityMode::Strict,
+                    Some("tolerant") => CompatibilityMode::Tolerant,
+                    _ => bail!("--compatibility requires strict or tolerant"),
+                };
             }
             "--json" => {
                 if options.json {
@@ -1228,13 +1261,22 @@ fn normalized_logs(report: &HeadlessReport) -> Vec<String> {
     report
         .log
         .iter()
-        .map(|line| {
-            line.strip_prefix(&opened_prefix).map_or_else(
-                || line.clone(),
-                |rest| format!("opened <game-directory>:{rest}"),
-            )
-        })
+        .map(|line| normalized_log_line(&opened_prefix,line))
         .collect()
+}
+
+fn normalized_log_line(opened_prefix:&str,line:&str)->String {
+    if let Some(rest)=line.strip_prefix(opened_prefix) { return format!("opened <game-directory>:{rest}"); }
+    // Font registration latency is an observation of this process, while
+    // face/count/readiness/identity fields remain part of the semantic diff.
+    if line.starts_with("font_prewarm ") {
+        if let Some((fields,elapsed))=line.rsplit_once(" registration_us=") {
+            if !elapsed.is_empty()&&elapsed.bytes().all(|byte|byte.is_ascii_digit()) {
+                return format!("{fields} registration_us=<measured>");
+            }
+        }
+    }
+    line.to_owned()
 }
 
 fn run_smoke(paths: Vec<PathBuf>, options: &RunOptions) -> Result<()> {
@@ -1380,6 +1422,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn diff_normalizes_observation_latency_and_preserves_font_contract_fields() {
+        let first="font_prewarm faces=2 ready=2 unique_bytes=100 registration_us=123";
+        let second="font_prewarm faces=2 ready=2 unique_bytes=100 registration_us=456";
+        assert_eq!(normalized_log_line("opened fixture:",first),normalized_log_line("opened fixture:",second));
+        let changed="font_prewarm faces=2 ready=1 unique_bytes=100 registration_us=123";
+        assert_ne!(normalized_log_line("opened fixture:",first),normalized_log_line("opened fixture:",changed));
+        assert_eq!(normalized_log_line("opened fixture:","vm halted at pc=123"),"vm halted at pc=123");
+    }
+
+    #[test]
     fn help_mentions_all_headless_workflows() {
         assert!(USAGE.contains("scan"));
         assert!(USAGE.contains("list"));
@@ -1413,6 +1465,7 @@ mod tests {
                 frames: 4,
                 budget: 32,
                 encoding: ScriptTextEncoding::Utf8,
+                compatibility: CompatibilityMode::Tolerant,
                 messages: vec![[2, 0, 0, 0], [3, 1, 0, 0]],
                 json: false,
             }

@@ -13,6 +13,8 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -217,6 +219,61 @@ def build_cache_directory(name: str, integration: bool, *, workspace_root: Path 
     physical = cache_root / cache_name
     physical.mkdir(exist_ok=True)
     return physical
+
+
+def discard_build_directory(directory: Path, parent: Path, marker_name: str,
+                            expected_marker: dict) -> int:
+    """Remove only a verified attempt directory, never the shared cache root."""
+    parent = parent.resolve()
+    resolved = directory.resolve()
+    if (resolved.parent != parent or directory.is_symlink()
+            or resolved != directory.absolute()):
+        raise RuntimeError(f"Refusing to clean a redirected build directory: {directory}")
+    marker = resolved / marker_name
+    if not marker.is_file() or json.loads(marker.read_text(encoding="utf-8")) != expected_marker:
+        raise RuntimeError(f"Build cleanup ownership marker does not match: {directory}")
+    # Logical bytes removed from the target, not a physical free-space claim:
+    # archived artifacts can retain a hard link to the same file allocation.
+    logical_bytes = sum(path.stat().st_size for path in resolved.rglob("*")
+                        if path.is_file() and not path.is_symlink())
+    shutil.rmtree(resolved)
+    return logical_bytes
+
+
+@contextmanager
+def cargo_target_directory(cache: Path, attempt, no_build_cache: bool = False):
+    if not no_build_cache:
+        yield cache / "target"
+        return
+    cache = cache.resolve()
+    if not str(cache).isascii():
+        raise RuntimeError("Disposable Cargo targets require a physically ASCII cache directory")
+    target = Path(tempfile.mkdtemp(prefix="cargo-once-", dir=cache))
+    marker = {"archive_output": str(attempt.output.resolve())}
+    (target / "workspace-attempt.json").write_text(json.dumps(marker) + "\n", encoding="utf-8")
+    receipt = {"mode": "disposable", "cargo_target_dir": str(target),
+               "incremental": False, "cleanup_status": "pending"}
+    attempt.record["build_cache"] = receipt
+    failed = False
+    try:
+        attempt.write()
+        yield target
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        try:
+            receipt["removed_target_logical_bytes"] = discard_build_directory(
+                target, cache, "workspace-attempt.json", marker,
+            )
+            receipt["cleanup_status"] = "removed"
+        except Exception as error:
+            receipt.update(cleanup_status="failed", cleanup_error=str(error))
+            if not failed:
+                raise
+            print(f"Build cache cleanup failed: {error}", file=sys.stderr)
+        finally:
+            attempt.write()
 
 
 def staging_marker(staging: Path, output: Path, active: bool) -> None:
@@ -437,7 +494,7 @@ class BuildAttempt:
         step = {"name": name, "command": command, "cwd": str(cwd), "log": str(log_path),
                 "started_at": self.now(), "source_before_sha256": self.source["sha256"],
                 "build_environment": {key: env[key] for key in [
-                    "CS2_BUILD_STAGE", "CS2_IMPLEMENTATION_COMPLETE", "CARGO_TARGET_DIR", "RUSTFLAGS",
+                    "CS2_BUILD_STAGE", "CS2_IMPLEMENTATION_COMPLETE", "CARGO_TARGET_DIR", "CARGO_INCREMENTAL", "RUSTFLAGS",
                     "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER",
                 ] if key in env}}
         self.record["steps"].append(step)
@@ -679,7 +736,8 @@ def replay_source(receipt: Path) -> tuple[Path, str]:
 
 
 def build(sdk: Path, integration: bool = False, *, replay_build: Path | None = None,
-          skip_media: bool = False, profile: str | None = None) -> Path:
+          skip_media: bool = False, profile: str | None = None,
+          no_build_cache: bool = False) -> Path:
     if profile is not None and (not integration or profile not in {"android-integration", "release", "perf"}):
         raise ValueError("Android profile selection requires build --integration")
     source_root, expected_sha256 = replay_source(replay_build) if replay_build else (ROOT, None)
@@ -689,27 +747,61 @@ def build(sdk: Path, integration: bool = False, *, replay_build: Path | None = N
     output = new_build_directory("android", integration, archive_root=archive_root)
     attempt = BuildAttempt(
         output, integration, source_root=source_root,
-        build_scripts=[Path(__file__), ROOT / "scripts/build/prepare_android_ffmpeg.py"],
+        build_scripts=[Path(__file__), ROOT / "scripts/build/prepare_android_ffmpeg.py",
+                       ROOT / "scripts/analysis/check_architecture_contract.py",
+                       ROOT / "scripts/analysis/check_architecture_contract.json"],
     )
     try:
         if replay_build:
             if attempt.source["sha256"] != expected_sha256:
                 raise RuntimeError(f"Frozen source no longer matches the PC build: {source_root}")
             attempt.record["paired_replay_build"] = str(replay_build.resolve())
-        return build_apk(sdk, output, attempt, skip_media=skip_media, profile=profile)
+        cache = build_cache_directory("android", integration)
+        with cargo_target_directory(cache, attempt, no_build_cache) as target:
+            return build_apk(sdk, output, attempt, skip_media=skip_media, profile=profile,
+                             target=target, no_build_cache=no_build_cache)
     except Exception as error:
         attempt.fail(error)
         raise
     finally:
+        build_failed = sys.exc_info()[0] is not None
         cache = build_cache_directory("android", integration)
         attempts = cache / "attempts"
-        finish_staging(attempts / output.name, output)
-        cleanup_attempt_staging(attempts, archive_root)
+        staging = attempts / output.name
+        finish_staging(staging, output)
+        if no_build_cache and staging.exists():
+            cleanup = attempt.record.setdefault("build_cache", {})
+            try:
+                cleanup["removed_staging_logical_bytes"] = discard_build_directory(
+                    staging, attempts, "workspace-attempt.json", {
+                        "schema": "cs2-android-staging/v1", "archive_output": str(output), "active": False,
+                    },
+                )
+                cleanup["staging_cleanup_status"] = "removed"
+            except Exception as error:
+                cleanup.update(staging_cleanup_status="failed", staging_cleanup_error=str(error))
+                if not build_failed:
+                    raise
+                print(f"Android staging cleanup failed: {error}", file=sys.stderr)
+            finally:
+                attempt.write()
+        elif not no_build_cache:
+            cleanup_attempt_staging(attempts, archive_root)
 
 
 def build_apk(sdk: Path, output: Path, attempt: BuildAttempt, *, skip_media: bool = False,
-              profile: str | None = None) -> Path:
+              profile: str | None = None, target: Path | None = None,
+              no_build_cache: bool = False) -> Path:
+    if no_build_cache and target is None:
+        raise ValueError("Disposable builds require the managed per-attempt Cargo target")
     simulator = attempt.source_root / "simulator"
+    # Validate the frozen source contract too, before creating Cargo/Gradle state.
+    from generate_android_host_contract import validate_tree
+    validate_tree(attempt.source_root)
+    attempt.run("architecture_contract", [sys.executable, "-B", "-X", "utf8",
+        str(ROOT / "scripts/analysis/check_architecture_contract.py"),
+        "--root", str(attempt.source_root), "--output", str(output / "architecture_contract.json")],
+        env=os.environ.copy(), cwd=attempt.source_root, timeout=120)
     ndk = ascii_path(sdk / "ndk/28.2.13676358/toolchains/llvm/prebuilt/windows-x86_64")
     linker = ndk / "bin/aarch64-linux-android26-clang.cmd"
     ar = ndk / "bin/llvm-ar.exe"
@@ -723,7 +815,7 @@ def build_apk(sdk: Path, output: Path, attempt: BuildAttempt, *, skip_media: boo
     env["ANDROID_HOME"] = str(ascii_path(sdk))
     env["ANDROID_SDK_ROOT"] = str(ascii_path(sdk))
     cache = build_cache_directory("android", attempt.integration)
-    target = cache / "target"
+    target = target if target is not None else cache / "target"
     staging = cache / "attempts" / output.name
     staging.mkdir(parents=True, exist_ok=False)
     staging_marker(staging, output, True)
@@ -738,6 +830,8 @@ def build_apk(sdk: Path, output: Path, attempt: BuildAttempt, *, skip_media: boo
     }
     attempt.write()
     env["CARGO_TARGET_DIR"] = str(target)
+    if no_build_cache:
+        env["CARGO_INCREMENTAL"] = "0"
     env["CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"] = str(linker)
     env["CC_aarch64_linux_android"] = str(linker)
     env["AR_aarch64_linux_android"] = str(ar)
@@ -771,8 +865,9 @@ def build_apk(sdk: Path, output: Path, attempt: BuildAttempt, *, skip_media: boo
     commands = [
         [str(Path.home() / ".cargo/bin/cargo.exe"), "build", "--locked", "--profile", profile,
          "--target", "aarch64-linux-android", "-p", "cs2-android"],
-        [*gradle, "--no-daemon", "--project-cache-dir",
-         str(cache / "gradle-cache"), "-p", str(project), ":app:assembleDebug"],
+        [*gradle, "--no-daemon", *(["--no-build-cache"] if no_build_cache else []), "--project-cache-dir",
+         str(staging / "gradle-cache" if no_build_cache else cache / "gradle-cache"),
+         "-p", str(project), ":app:assembleDebug"],
     ]
     for index, command in enumerate(commands):
         attempt.run(f"build-{index}", command, env=env, cwd=simulator)
@@ -784,8 +879,13 @@ def build_apk(sdk: Path, output: Path, attempt: BuildAttempt, *, skip_media: boo
         raise RuntimeError("Gradle returned success without the expected APK")
     apk = output / "cs2-player.apk"
     archive_file(built_apk, apk)
-    attempt.finish([apk, output / "cs2-player-media-source.zip",
-                    libraries / "libcs2_android.so", *sorted((media_libraries / "arm64-v8a").glob("*.so"))])
+    native_artifacts = [libraries / "libcs2_android.so",
+                        *sorted((media_libraries / "arm64-v8a").glob("*.so"))]
+    if no_build_cache:
+        # Provenance must keep referring to retained files after staging is
+        # removed. archive_file hard-links when possible, without blob copies.
+        native_artifacts = [archive_file(path, output / path.name) for path in native_artifacts]
+    attempt.finish([apk, output / "cs2-player-media-source.zip", *native_artifacts])
     if attempt.record.get("paired_replay_build") and not attempt.record["source_consistent"]:
         raise RuntimeError(f"Paired build inputs changed: {output / 'build.json'}")
     build_report_path(attempt.integration).write_text(json.dumps({
@@ -949,6 +1049,8 @@ def main() -> None:
                         help="With build --integration, select the Rust optimization/profile A/B configuration.")
     parser.add_argument("--skip-media", action="store_true",
                         help="Reuse only a plan- and hash-verified FFmpeg cache; fail if none is available.")
+    parser.add_argument("--no-build-cache", action="store_true",
+                        help="Disable Cargo incremental compilation and remove this attempt's Cargo/Gradle staging after archiving outputs.")
     parser.add_argument("--exploratory", action="store_true",
                         help="Install an archived APK without live-source equality; does not mark it tested.")
     parser.add_argument("--apk", type=Path,
@@ -962,6 +1064,8 @@ def main() -> None:
         parser.error("--profile requires build --integration")
     if args.skip_media and args.phase != "build":
         parser.error("--skip-media applies only to build")
+    if args.no_build_cache and args.phase != "build":
+        parser.error("--no-build-cache applies only to build")
     if args.exploratory and args.phase != "install":
         parser.error("--exploratory applies only to install")
     if args.apk and (args.phase != "install" or not args.exploratory):
@@ -973,7 +1077,7 @@ def main() -> None:
         return
     if args.phase == "build":
         print(build(args.sdk, args.integration, replay_build=args.replay_build,
-                    skip_media=args.skip_media, profile=args.profile))
+                    skip_media=args.skip_media, profile=args.profile, no_build_cache=args.no_build_cache))
         return
     install(args.sdk, args.serial, args.integration, exploratory=args.exploratory, apk=args.apk)
 

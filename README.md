@@ -29,8 +29,16 @@
   ```
   游玩时按 F11 切换无边框全屏。
 - **手动构建**：
+  - 静态维护门禁：`python -B -X utf8 scripts/build/cs2_workspace.py check`。检查共享核心的物理归属、Android 依赖、七领域借用、诊断隔离及身份登记，生成 `reports/architecture_contract.json`；不启动 Cargo、游戏或设备。Windows／Android 构建和静态快照会自动执行同一门禁。
   - Windows：`python -B scripts/build/cs2_workspace.py build --integration`
   - Android：`python -B scripts/build/android_workspace.py build --integration`
+  - 节省硬盘空间：两端构建均可加 `--no-build-cache`，禁用 Cargo 增量编译，使用独立的临时编译目录，并在成功或失败后清理本次目录；Android 同时清理本次 Gradle 暂存目录。产物、日志和 `build.json` 归档保留，已有编译目录、Cargo 下载缓存与经校验的 FFmpeg 缓存保留。下次构建会重新编译。
+  - 性能验证使用优化构建：Windows 可运行 `python -B scripts/build/cs2_workspace.py build --integration --release --no-build-cache`；Android 可运行 `python -B scripts/build/android_workspace.py build --integration --profile release --no-build-cache`。Android 默认的 `android-integration` 使用 `opt-level=1`，适合开发迭代；性能对比请选择 `release`，或在前后两次都固定使用 `perf`。
+  - 热路径对比可运行 `python -B -X utf8 scripts/analysis/benchmark_hotpath_optimizations.py`；脚本归档样本并自动删除本次编译目录。2026-12-03 的前后数据保存在本地报告 `reports/hotpath_optimization_20261203.md`。
+  - GPU 与真实游戏帧对比：`python -B -X utf8 scripts/analysis/benchmark_render_regressions.py --label after --scene-thread 0`。使用相同 `perf` 优化配置构建，测量前检查没有编译进程；游戏样本与有 GPU 完成栅栏的专项压测分别记录，日志、隔离存档及截图归档至 `archive/2026-12/20261203_render_regression_benchmark/`。实测数据保存在本地报告 `reports/render_regression_optimization_20261203.md`。
+  - 正式交互宿主默认在当前帧完成场景绘制后发布画面；可用 `CS2_ASYNC_RENDER_THREAD=1` 显式选择渲染工作线程，该模式也在返回完成前安装本帧。混有 CSS／MDL／Effekseer 的场景自动使用现有精确 GPU 计算格式，常规 Plane、文字与 E-mote 随同一格式绘制。
+  - Android 配对性能构建使用 `scripts/build/build_android_render_regression.py`：通过 `--before-source`／`--after-source` 指定两份 Rust 源码，`--media-apk` 指定可复用的媒体库 APK，`--output` 指向日期归档目录，`--cache` 指向 ASCII 编译目录。两版使用同一 Java／JNI 宿主和 FFmpeg 库，以 `release` 编译 Rust；设备采样入口为 `scripts/analysis/sample_android_render_regression.py`，测试使用独立存档。用 `scripts/analysis/compare_android_render_regression.py` 合并已呈现帧与未换画面的逻辑 tick，并按双方共有的逻辑帧比较；主线程与后台 worker 耗时分别报告，避免旧画布呈现掩盖后台开销。
+  - Android 剧情性能复跑使用 `scripts/analysis/sample_android_render_regression.py` 的 `--game-dir` 和 `--checkpoint`，用 `--checkpoint-seconds <标签> 605` 测量持续十分钟的窗口。`compare_android_render_regression.py --checkpoint <标签>` 对比实际呈现时间戳、逻辑步进和 GPU 工作量。更换 Java／JNI 时，分别打包各自配套的宿主和 ARM64 核心。结果保存在本地报告 `reports/all_scene_60fps_20261203.md`。
 - **后台系统功能回归**：复用带 `build.json` 的 perf 集成回放器，交互和存档测试使用独立的回放档案。
   ```powershell
   python -B -X utf8 scripts/analysis/run_pc_system_features.py --player <story_replay.exe 的绝对路径> --jobs 2
@@ -50,16 +58,20 @@
 
 自动模式优先读取清单内的封包，缺项时继续读取已安装的游戏资源和 `UPDATE` 封包。补丁可用 `font_family` 指定封包内的字族。若安装目录提供 UIF 替字字体及 `uif_config.json`，模拟器也可按其中的字族设置显示游戏自带的汉化。
 
+新的 `cs2-patches.json` 可声明编码、字体、资源路由及绑定精确资源内容的 FES 修正规则；`cs2-compatibility.json` 可声明绑定精确引擎／脚本身份的已实现兼容能力。字段、限制、加载顺序和示例见 [补丁与兼容清单](simulator/COMPATIBILITY.md)，维护边界见 [架构说明](simulator/ARCHITECTURE.md)。
+
 ## 项目目录
 
 | 目录 | 说明 |
 | --- | --- |
 | `simulator/crates/` | Rust 引擎核心（格式解析、脚本虚拟机、运行时、渲染器、桌面与 Android 桥接） |
+| `simulator/crates/player/` | Windows、Android 与 CLI 共用的播放器核心、子系统及逻辑／渲染线程边界；维护契约见 [架构说明](simulator/ARCHITECTURE.md) |
 | `simulator/android/` | Android 应用界面、游戏库与播放宿主 |
 | `scripts/build/` | Windows 与 Android 构建脚本 |
 | `scripts/convert/` | 游戏资源与汉化补丁转换脚本 |
 | `scripts/analysis/` | PC 自动化回放测试、Android 性能分析与静态检查脚本 |
-| `archive/` | 按日期归档的临时检查产物、字体来源与构建日志 |
+| `reports/` | 架构维护说明、优化决策、实测数据对比与回归结果 |
+| `archive/` | 按月与日期归档的临时检查产物、字体来源、构建和采样日志及已停用编译缓存。60 FPS 同设备数据位于 `archive/2026-12/20261203_all_scene_60fps/` |
 | `localization/sengokux/` | 《战国恋姬 X》的模拟器汉化封包和加载清单 |
 | `localization/sengokuex1/` | 《战国恋姬 EX 壹 ～奥州的独眼龙篇～》的模拟器汉化封包、加载清单和分享压缩包 |
 
