@@ -4,10 +4,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["desktop-host"]
+desktop-host = ["dep:cs2-desktop", "diagnostics"]
+diagnostics = ["cs2-player-core/diagnostics", "cs2-desktop?/diagnostics"]
+
 [dependencies]
 anyhow.workspace = true
 cs2-formats = { path = "../formats" }
-cs2-desktop = { path = "../desktop", features = ["diagnostics"] }
+cs2-player-core = { path = "../player", default-features = false }
+cs2-desktop = { path = "../desktop", optional = true }
 cs2-runtime = { path = "../runtime" }
 cs2-script = { path = "../script" }
 serde.workspace = true

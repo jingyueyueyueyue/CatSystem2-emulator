@@ -8,7 +8,7 @@ license.workspace = true
 default = ["gpu-raster"]
 diagnostics = []
 gpu = ["gpu-raster"]
-gpu-raster = ["dep:ash", "dep:pollster", "dep:wgpu"]
+gpu-raster = ["cs2-renderer/gpu-raster", "dep:ash", "dep:pollster", "dep:wgpu"]
 
 [dependencies]
 anyhow.workspace = true

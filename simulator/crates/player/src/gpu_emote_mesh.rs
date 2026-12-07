@@ -806,82 +806,162 @@ struct PackedCompositeBinding {
 
 // Device poses may be read from another thread. Hold the submission lock
 // while encoding so a reader cannot release an upload slot in mid-command.
-#[derive(Debug, Default)]
-pub(in crate::gpu_raster) struct MeshSubmission {
-    pending: Mutex<MeshSubmissions>,
+#[derive(Debug)]
+pub(in crate::gpu_raster) struct MeshSubmission<F = wgpu::SubmissionIndex> {
+    pending: Mutex<MeshSubmissions<F>>,
+    polling: AtomicBool,
     failed: AtomicBool,
     needs_flush: AtomicBool,
 }
 
-#[derive(Debug, Default)]
-struct MeshSubmissions {
-    batch: Option<MeshCommandBatch>,
-    in_flight: VecDeque<(wgpu::SubmissionIndex, u32)>,
-    submitting: Option<PendingMeshSubmit>,
-    failed: bool,
-}
-
-impl MeshSubmissions {
-    fn try_finish_submit(&mut self) -> bool {
-        if self.failed { return false; }
-        if let Some(pending) = &self.submitting {
-            match pending.receipt.try_recv() {
-                Ok(submission) => {
-                    let uploads = self.submitting.take().unwrap().uploads;
-                    self.in_flight.push_back((submission, uploads));
-                }
-                Err(mpsc::TryRecvError::Empty) => return false,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    // The worker may have submitted before losing its receipt.
-                    // Retain its slot mask and stop admission until this whole
-                    // device/session is rebuilt; no fence permits slot reuse.
-                    self.failed = true;
-                    return false;
-                }
-            }
+impl<F> Default for MeshSubmission<F> {
+    fn default() -> Self {
+        Self {
+            pending: Mutex::new(MeshSubmissions::default()),
+            polling: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            needs_flush: AtomicBool::new(false),
         }
-        true
-    }
-
-    fn finish_submit(&mut self) -> bool {
-        if self.failed { return false; }
-        if let Some(pending) = &self.submitting {
-            let wait_started = Instant::now();
-            let submission = pending.receipt.recv();
-            emote_gpu_encode_elapsed(wait_started.elapsed());
-            match submission {
-                Ok(submission) => {
-                    let uploads = self.submitting.take().unwrap().uploads;
-                    self.in_flight.push_back((submission, uploads));
-                }
-                Err(_) => {
-                    self.failed = true;
-                    return false;
-                }
-            }
-        }
-        true
-    }
-
-    fn retire(&mut self, device: &wgpu::Device, wait: Duration) {
-        let mut wait = wait;
-        while let Some((submission, _)) = self.in_flight.front() {
-            if !gpu_submission_finished(device, submission, wait) { break; }
-            self.in_flight.pop_front();
-            wait = Duration::ZERO;
-        }
-    }
-
-    fn next_slot(&self) -> usize {
-        let reserved = self.batch.as_ref().map_or(0, |batch| batch.uploads);
-        let reserved = reserved | self.submitting.as_ref().map_or(0, |pending| pending.uploads);
-        self.in_flight.iter().fold(reserved, |used, (_, slots)| used | slots).trailing_ones() as usize
     }
 }
 
 #[derive(Debug)]
-struct PendingMeshSubmit {
-    receipt: mpsc::Receiver<wgpu::SubmissionIndex>,
+struct MeshSubmissions<F = wgpu::SubmissionIndex> {
+    batch: Option<MeshCommandBatch>,
+    in_flight: VecDeque<(F, u32)>,
+    submitting: Option<Arc<PendingMeshSubmit<F>>>,
+    failed: bool,
+}
+
+impl<F> Default for MeshSubmissions<F> {
+    fn default() -> Self {
+        Self { batch: None, in_flight: VecDeque::new(), submitting: None, failed: false }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MeshPollOutcome {
+    Complete,
+    Pending,
+    Busy,
+}
+
+struct MeshPollOwner<'a>(&'a AtomicBool);
+
+impl Drop for MeshPollOwner<'_> {
+    fn drop(&mut self) { self.0.store(false, Ordering::Release); }
+}
+
+impl<F> MeshSubmission<F> {
+    fn lock_pending(&self) -> std::sync::MutexGuard<'_, MeshSubmissions<F>> {
+        self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn try_poll_owner(&self) -> Option<MeshPollOwner<'_>> {
+        self.polling.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok().map(|_| MeshPollOwner(&self.polling))
+    }
+
+    fn finish_submit(&self) -> bool {
+        loop {
+            let submitting = {
+                let pending = self.lock_pending();
+                if pending.failed {
+                    self.failed.store(true, Ordering::Relaxed);
+                    return false;
+                }
+                pending.submitting.clone()
+            };
+            let Some(submitting) = submitting else { return true; };
+            let receipt = submitting.receipt.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            {
+                let pending = self.lock_pending();
+                if pending.failed {
+                    self.failed.store(true, Ordering::Relaxed);
+                    return false;
+                }
+                if pending.submitting.as_ref().is_none_or(|current| !Arc::ptr_eq(current, &submitting)) {
+                    continue;
+                }
+            }
+            let wait_started = Instant::now();
+            let submission = receipt.recv();
+            emote_gpu_encode_elapsed(wait_started.elapsed());
+            let mut pending = self.lock_pending();
+            match submission {
+                Ok(submission) => {
+                    let Some(completed) = pending.submitting.take() else {
+                        pending.failed = true;
+                        self.failed.store(true, Ordering::Relaxed);
+                        return false;
+                    };
+                    pending.in_flight.push_back((submission, completed.uploads));
+                    return true;
+                }
+                Err(_) => {
+                    pending.failed = true;
+                    self.failed.store(true, Ordering::Relaxed);
+                    return false;
+                }
+            }
+        }
+    }
+
+    fn retire_with(&self, wait: Duration, mut finished: impl FnMut(&F, Duration) -> bool) -> MeshPollOutcome
+    where F: Clone {
+        let Some(_owner) = self.try_poll_owner() else { return MeshPollOutcome::Busy; };
+        let mut wait = wait;
+        loop {
+            let submission = {
+                let pending = self.lock_pending();
+                let Some((submission, _)) = pending.in_flight.front() else { return MeshPollOutcome::Complete; };
+                submission.clone()
+            };
+            if !finished(&submission, wait) { return MeshPollOutcome::Pending; }
+            self.lock_pending().in_flight.pop_front();
+            wait = Duration::ZERO;
+        }
+    }
+}
+
+impl<F> MeshSubmissions<F> {
+    fn try_finish_submit(&mut self) -> bool {
+        if self.failed { return false; }
+        let Some(submitting) = self.submitting.clone() else { return true; };
+        let receipt = match submitting.receipt.try_lock() {
+            Ok(receipt) => receipt,
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        };
+        match receipt.try_recv() {
+            Ok(submission) => {
+                let uploads = self.submitting.take().unwrap().uploads;
+                self.in_flight.push_back((submission, uploads));
+            }
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                // The worker may have submitted before losing its receipt.
+                // Retain its slot mask and stop admission until this whole
+                // device/session is rebuilt; no fence permits slot reuse.
+                self.failed = true;
+                return false;
+            }
+        }
+        true
+    }
+
+    fn reserved_uploads(&self) -> u32 {
+        let reserved = self.batch.as_ref().map_or(0, |batch| batch.uploads);
+        let reserved = reserved | self.submitting.as_ref().map_or(0, |pending| pending.uploads);
+        self.in_flight.iter().fold(reserved, |used, (_, slots)| used | slots)
+    }
+
+    fn next_slot(&self) -> usize { self.reserved_uploads().trailing_ones() as usize }
+}
+
+#[derive(Debug)]
+struct PendingMeshSubmit<F = wgpu::SubmissionIndex> {
+    receipt: Mutex<mpsc::Receiver<F>>,
     uploads: u32,
 }
 
@@ -1261,14 +1341,24 @@ fn mesh_thread_cpu_time() -> Option<u64> {
     (ok != 0).then(|| kernel.ticks() + user.ticks())
 }
 
+impl<F> MeshSubmission<F> {
+    fn try_finish_submit(&self) -> bool {
+        let Ok(mut pending) = self.pending.try_lock() else { return false; };
+        let finished = pending.try_finish_submit();
+        if pending.failed { self.failed.store(true, Ordering::Relaxed); }
+        finished
+    }
+}
+
 impl MeshSubmission {
+    fn retire(&self, device: &wgpu::Device, wait: Duration) -> MeshPollOutcome {
+        self.retire_with(wait, |submission, wait| gpu_submission_finished(device, submission, wait))
+    }
+
     pub(in crate::gpu_raster) fn submit_with_scene(&self, queue: &wgpu::Queue,
         scene: impl IntoIterator<Item = wgpu::CommandBuffer>) -> bool {
-        let mut pending = self.pending.lock().unwrap();
-        if !pending.finish_submit() {
-            self.failed.store(true, Ordering::Relaxed);
-            return false;
-        }
+        if !self.finish_submit() { return false; }
+        let mut pending = self.lock_pending();
         if let Some(batch) = pending.batch.take() {
             let uploads = batch.uploads;
             let (fence, finish_time, submit_time) = batch.submit_followed_by(queue, scene);
@@ -1282,20 +1372,16 @@ impl MeshSubmission {
     }
 
     #[cfg(target_os = "android")]
-    pub(super) fn has_unsealed_batch(&self) -> bool {
-        self.pending.lock().unwrap().batch.is_some()
-    }
+    pub(super) fn has_unsealed_batch(&self) -> bool { self.lock_pending().batch.is_some() }
 
     pub(super) fn is_failed(&self) -> bool { self.failed.load(Ordering::Relaxed) }
     /// Interactive preflight does not wait for a worker or a GPU fence. The
     /// pending batch itself consumes a queue position, even before submission.
     pub(super) fn can_start_pose(&self, device: &wgpu::Device, upload_words: usize) -> bool {
-        let Ok(mut pending) = self.pending.try_lock() else { return false; };
-        if !pending.try_finish_submit() {
-            if pending.failed { self.failed.store(true, Ordering::Relaxed); }
-            return false;
-        }
-        pending.retire(device, Duration::ZERO);
+        if !self.try_finish_submit() { return false; }
+        self.retire(device, Duration::ZERO);
+        let Ok(pending) = self.pending.try_lock() else { return false; };
+        if pending.failed || pending.submitting.is_some() { return false; }
         let defer = batching() && !CAPTURING.get() && batch_submissions_enabled()
             && upload_words <= MAX_BATCHED_POSE_UPLOAD / size_of::<u32>();
         admits_pose(pending.in_flight.len(), pending.batch.as_ref().map(|batch| batch.poses), defer)
@@ -1305,17 +1391,16 @@ impl MeshSubmission {
     /// is finalized. A pose consumer flushes before reading those outputs.
     pub(super) fn seal(&self, queue: &wgpu::Queue, allow_background: bool) {
         if allow_background && let Some(worker) = mesh_submit_worker() {
-            let mut pending = self.pending.lock().unwrap();
-            if !pending.finish_submit() {
-                self.failed.store(true, Ordering::Relaxed);
-                return;
-            }
+            if !self.finish_submit() { return; }
+            let mut pending = self.lock_pending();
             if let Some(batch) = pending.batch.take() {
                 let uploads = batch.uploads;
                 let (send, receipt) = mpsc::channel();
                 let work = GpuSubmitWork::Mesh { batch, queue: queue.clone(), receipt: send };
                 match worker.try_send(work) {
-                    Ok(()) => pending.submitting = Some(PendingMeshSubmit { receipt, uploads }),
+                    Ok(()) => pending.submitting = Some(Arc::new(PendingMeshSubmit {
+                        receipt: Mutex::new(receipt), uploads,
+                    })),
                     Err(mpsc::TrySendError::Full(work) | mpsc::TrySendError::Disconnected(work)) => {
                         let batch = match work {
                             GpuSubmitWork::Mesh { batch, .. } => batch,
@@ -1336,11 +1421,8 @@ impl MeshSubmission {
         if !self.needs_flush.load(Ordering::Acquire) {
             return !self.failed.load(Ordering::Relaxed);
         }
-        let mut pending = self.pending.lock().unwrap();
-        if !pending.finish_submit() {
-            self.failed.store(true, Ordering::Relaxed);
-            return false;
-        }
+        if !self.finish_submit() { return false; }
+        let mut pending = self.lock_pending();
         if let Some(batch) = pending.batch.take() {
             let uploads = batch.uploads;
             pending.in_flight.push_back((batch.submit_deferred(queue), uploads));
@@ -1350,12 +1432,9 @@ impl MeshSubmission {
     }
 
     pub(super) fn can_start_batch(&self, device: &wgpu::Device) -> bool {
-        let mut pending = self.pending.lock().unwrap();
-        if !pending.try_finish_submit() {
-            if pending.failed { self.failed.store(true, Ordering::Relaxed); }
-            return false;
-        }
-        pending.retire(device, Duration::ZERO);
+        if !self.try_finish_submit() { return false; }
+        self.retire(device, Duration::ZERO);
+        let Ok(pending) = self.pending.try_lock() else { return false; };
         let reserved = pending.in_flight.len() + usize::from(pending.batch.is_some());
         let reserved = reserved + usize::from(pending.submitting.is_some());
         reserved < MAX_IN_FLIGHT_MESH_BATCHES
@@ -1363,7 +1442,7 @@ impl MeshSubmission {
 
     #[cfg(test)]
     pub(super) fn pending_poses(&self) -> usize {
-        self.pending.lock().unwrap().batch.as_ref().map_or(0, |batch| batch.poses)
+        self.lock_pending().batch.as_ref().map_or(0, |batch| batch.poses)
     }
 }
 
@@ -1371,6 +1450,10 @@ fn admits_pose(in_flight: usize, pending_poses: Option<usize>, defer: bool) -> b
     let append = defer && pending_poses.is_some_and(|poses| poses < MAX_BATCHED_POSES);
     in_flight < MAX_IN_FLIGHT_MESH_BATCHES
         && (append || in_flight + usize::from(pending_poses.is_some()) < MAX_IN_FLIGHT_MESH_BATCHES)
+}
+
+fn backpressure_wait(in_flight: usize, capturing: bool) -> Option<Duration> {
+    (in_flight >= MAX_IN_FLIGHT_MESH_BATCHES && capturing).then_some(ATLAS_UPLOAD_WINDOW)
 }
 
 struct MeshMaterial<'a> {
@@ -1876,9 +1959,7 @@ impl EmoteRaster {
         let output_us = output_started.map_or(0, |start| start.elapsed().as_micros());
         let mesh = self.mesh.as_mut().context("mesh_pipeline_unavailable")?;
         let submission = mesh.submission.clone();
-        let mut pending = submission.pending.lock().unwrap();
-        if !pending.finish_submit() {
-            submission.failed.store(true, Ordering::Relaxed);
+        if !submission.finish_submit() {
             failed.store(true, Ordering::Relaxed);
             bail!("mesh_submission_worker_failed");
         }
@@ -1889,20 +1970,25 @@ impl EmoteRaster {
         let defer_recording = defer && mesh_async_encode_enabled();
         #[cfg(not(windows))]
         let defer_recording = false;
+        let mut pending = submission.lock_pending();
         let batch_full = pending.batch.as_ref().is_some_and(|batch| batch.poses == MAX_BATCHED_POSES);
         if (!defer || batch_full) && let Some(batch) = pending.batch.take() {
             let uploads = batch.uploads;
             pending.in_flight.push_back((batch.submit_deferred(queue), uploads));
         }
+        drop(pending);
         // Offscreen batches can be produced without a swapchain acquire.
         // Reap old command buffers before the driver allocates another batch.
-        pending.retire(device, Duration::ZERO);
+        submission.retire(device, Duration::ZERO);
+        pending = submission.lock_pending();
+        if let Some(wait) = backpressure_wait(pending.in_flight.len(), CAPTURING.get()) {
+            drop(pending);
+            submission.retire(device, wait);
+            pending = submission.lock_pending();
+        }
         if pending.in_flight.len() >= MAX_IN_FLIGHT_MESH_BATCHES {
-            pending.retire(device, ATLAS_UPLOAD_WINDOW);
-            if pending.in_flight.len() >= MAX_IN_FLIGHT_MESH_BATCHES {
-                crate::perf_detail::emote_fallback("queue_busy");
-                bail!("mesh_gpu_backpressure");
-            }
+            crate::perf_detail::emote_fallback("queue_busy");
+            bail!("mesh_gpu_backpressure");
         }
         let slot = pending.next_slot();
         debug_assert!(slot < MAX_UPLOAD_SLOTS);
@@ -2081,12 +2167,11 @@ impl EmoteRaster {
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
     #[test]
     fn interactive_admission_keeps_an_unfinished_worker_receipt_without_waiting() {
         let (_sender, receipt) = mpsc::channel();
-        let mut pending = MeshSubmissions {
-            submitting: Some(PendingMeshSubmit { receipt, uploads: 7 }),
+        let mut pending = MeshSubmissions::<u64> {
+            submitting: Some(Arc::new(PendingMeshSubmit { receipt: Mutex::new(receipt), uploads: 7 })),
             ..Default::default()
         };
         assert!(!pending.try_finish_submit());
@@ -2095,24 +2180,122 @@ mod tests {
         assert!(!pending.try_finish_submit(), "retries leave the same receipt available");
     }
 
-    #[cfg(windows)]
     #[test]
     fn disconnected_submit_receipts_fail_without_releasing_unfenced_upload_slots() {
         for blocking in [false, true] {
             let (sender, receipt) = mpsc::channel();
             drop(sender);
-            let mut pending = MeshSubmissions {
-                submitting: Some(PendingMeshSubmit { receipt, uploads: 7 }),
-                ..Default::default()
-            };
-            assert!(!(if blocking { pending.finish_submit() } else { pending.try_finish_submit() }));
-            assert!(pending.failed);
-            assert_eq!(pending.submitting.as_ref().unwrap().uploads, 7);
-            assert_eq!(pending.next_slot(), 3, "unknown submissions keep all three upload slots reserved");
-            assert!(pending.in_flight.is_empty(), "a missing receipt cannot manufacture a fence");
-            assert!(!pending.try_finish_submit());
-            assert!(!pending.finish_submit());
+            let submission = MeshSubmission::<u64>::default();
+            submission.lock_pending().submitting = Some(Arc::new(PendingMeshSubmit {
+                receipt: Mutex::new(receipt), uploads: 7,
+            }));
+            assert!(!(if blocking { submission.finish_submit() } else { submission.try_finish_submit() }));
+            assert!(submission.failed.load(Ordering::Relaxed));
+            {
+                let pending = submission.lock_pending();
+                assert!(pending.failed);
+                assert_eq!(pending.submitting.as_ref().unwrap().uploads, 7);
+                assert_eq!(pending.next_slot(), 3, "unknown submissions keep all three upload slots reserved");
+                assert!(pending.in_flight.is_empty(), "a missing receipt cannot manufacture a fence");
+            }
+            assert!(!submission.try_finish_submit());
+            assert!(!submission.finish_submit());
         }
+    }
+
+    #[test]
+    fn blocking_receipt_wait_leaves_pending_state_available() {
+        let submission = Arc::new(MeshSubmission::<u64>::default());
+        let (sender, receipt) = mpsc::channel();
+        submission.lock_pending().submitting = Some(Arc::new(PendingMeshSubmit {
+            receipt: Mutex::new(receipt), uploads: 0b010,
+        }));
+        let waiter = {
+            let submission = submission.clone();
+            std::thread::spawn(move || submission.finish_submit())
+        };
+        let started = Instant::now();
+        loop {
+            if let Ok(pending) = submission.pending.try_lock() {
+                let receiving = matches!(pending.submitting.as_ref().unwrap().receipt.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock));
+                drop(pending);
+                if receiving { break; }
+            }
+            assert!(started.elapsed() < Duration::from_secs(2), "receipt waiter did not start");
+            std::thread::yield_now();
+        }
+        assert!(submission.pending.try_lock().is_ok(), "receipt recv must not retain the pending lock");
+        sender.send(41).unwrap();
+        assert!(waiter.join().unwrap());
+        let pending = submission.lock_pending();
+        assert!(pending.submitting.is_none());
+        assert_eq!(pending.in_flight.iter().map(|(fence, slots)| (*fence, *slots)).collect::<Vec<_>>(), [(41, 0b010)]);
+        assert_eq!(pending.reserved_uploads(), 0b010);
+    }
+
+    #[test]
+    fn poll_is_single_owner_and_runs_outside_the_pending_lock() {
+        let submission = Arc::new(MeshSubmission::<u64>::default());
+        submission.lock_pending().in_flight.push_back((11, 0b0101));
+        let (entered_send, entered_receive) = mpsc::channel();
+        let (release_send, release_receive) = mpsc::channel();
+        let owner = {
+            let submission = submission.clone();
+            std::thread::spawn(move || {
+                assert_eq!(submission.retire_with(Duration::from_millis(16), |fence, wait| {
+                    assert_eq!(*fence, 11);
+                    assert_eq!(wait, Duration::from_millis(16));
+                    entered_send.send(()).unwrap();
+                    release_receive.recv().unwrap();
+                    true
+                }), MeshPollOutcome::Complete);
+            })
+        };
+        entered_receive.recv().unwrap();
+        assert_eq!(submission.retire_with(Duration::ZERO, |_, _| panic!("non-owner polled the device")),
+            MeshPollOutcome::Busy);
+        let pending = submission.pending.try_lock().expect("device poll must not retain the pending lock");
+        assert_eq!(pending.reserved_uploads(), 0b0101);
+        drop(pending);
+        release_send.send(()).unwrap();
+        owner.join().unwrap();
+        assert!(submission.lock_pending().in_flight.is_empty());
+        assert!(!submission.polling.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn retirement_releases_only_completed_fence_upload_slots() {
+        let submission = MeshSubmission::<u64>::default();
+        {
+            let mut pending = submission.lock_pending();
+            pending.in_flight.extend([(10, 0b0001), (11, 0b0010), (12, 0b0100)]);
+        }
+        let mut visited = Vec::new();
+        assert_eq!(submission.retire_with(Duration::ZERO, |fence, wait| {
+            assert_eq!(wait, Duration::ZERO);
+            visited.push(*fence);
+            *fence == 10
+        }), MeshPollOutcome::Pending);
+        assert_eq!(visited, [10, 11]);
+        let pending = submission.lock_pending();
+        assert_eq!(pending.reserved_uploads(), 0b0110);
+        assert_eq!(pending.next_slot(), 0);
+        drop(pending);
+        assert_eq!(submission.retire_with(Duration::ZERO, |_, _| false), MeshPollOutcome::Pending);
+        assert_eq!(submission.lock_pending().reserved_uploads(), 0b0110);
+        assert_eq!(submission.retire_with(Duration::ZERO, |_, _| true), MeshPollOutcome::Complete);
+        assert_eq!(submission.lock_pending().reserved_uploads(), 0);
+    }
+
+    #[test]
+    fn backpressure_never_waits_interactively_but_preserves_capture_wait() {
+        assert_eq!(backpressure_wait(MAX_IN_FLIGHT_MESH_BATCHES, false), None);
+        assert_eq!(backpressure_wait(MAX_IN_FLIGHT_MESH_BATCHES + 1, false), None);
+        assert_eq!(backpressure_wait(MAX_IN_FLIGHT_MESH_BATCHES, true), Some(ATLAS_UPLOAD_WINDOW));
+        assert_eq!(backpressure_wait(MAX_IN_FLIGHT_MESH_BATCHES - 1, true), None);
+        assert!(!admits_pose(MAX_IN_FLIGHT_MESH_BATCHES, None, true),
+            "interactive admission leaves the last complete pose displayed");
     }
 
     #[test]

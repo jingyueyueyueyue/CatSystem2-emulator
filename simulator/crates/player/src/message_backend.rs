@@ -491,6 +491,7 @@ impl MessageSurface {
     fn submit_dirty(&mut self, rectangle: Rect) {
         copy_rectangle(&mut self.submitted, &self.visible, rectangle);
         if let Some(projection) = self.projection.get_mut() {
+            add_dirty(&mut projection.source_dirty, Some(rectangle));
             add_dirty(&mut projection.dirty, Some(rectangle));
         }
     }
@@ -498,6 +499,8 @@ impl MessageSurface {
 
 #[derive(Debug)]
 struct MessageProjection {
+    source: RgbaFrame,
+    source_dirty: Option<Rect>,
     tint: u32,
     shift: [i64; 2],
     frame: RgbaFrame,
@@ -903,9 +906,19 @@ impl DesktopMessageDevice {
     ) -> cs2_renderer::Result<Option<RgbaFrame>> {
         let Some(surface) = self.surfaces.get(&id) else { return Ok(None); };
         let mut projection = surface.projection.borrow_mut();
-        if let Some(cached) = projection.as_mut()
-            && cached.tint == tint && cached.shift == shift
-        {
+        if projection.is_none() {
+            let source = RgbaFrame::from_rgba8(
+                surface.submitted.width(), surface.submitted.height(), surface.submitted.pixels().to_vec(),
+            )?;
+            *projection = Some(MessageProjection {
+                source: source.clone(), source_dirty: None, tint: u32::MAX, shift: [0; 2],
+                frame: source, dirty: None,
+            });
+        }
+        let cached = projection.as_mut().ok_or_else(|| RendererError::Decode {
+            message: "message projection cache was not initialized".into(),
+        })?;
+        if cached.tint == tint && cached.shift == shift {
             if let Some(dirty) = cached.dirty {
                 if let Some((rectangle, mut rgba)) = message_projection_region(&surface.submitted, dirty, shift) {
                     if tint != u32::MAX {
@@ -917,15 +930,26 @@ impl DesktopMessageDevice {
             }
             return Ok(Some(cached.frame.clone()));
         }
-        let mut pixels = surface.submitted.pixels().to_vec();
-        if tint != u32::MAX {
-            tint_message_rgba(&mut pixels, tint);
+        if let Some(dirty) = cached.source_dirty {
+            if let Some((rectangle, rgba)) = message_projection_region(&surface.submitted, dirty, [0; 2]) {
+                cached.source = cached.source.replace_region_rgba(rectangle, &rgba)?;
+            }
+            cached.source_dirty = None;
         }
-        let mut frame = RgbaFrame::from_rgba8(surface.submitted.width(), surface.submitted.height(), pixels)?;
+        let mut frame = if tint == u32::MAX {
+            cached.source.clone()
+        } else {
+            let mut pixels = cached.source.pixels().to_vec();
+            tint_message_rgba(&mut pixels, tint);
+            RgbaFrame::from_rgba8(cached.source.width(), cached.source.height(), pixels)?
+        };
         if shift != [0; 2] {
             frame = shift_message_texture(&frame, shift)?;
         }
-        *projection = Some(MessageProjection { tint, shift, frame: frame.clone(), dirty: None });
+        cached.tint = tint;
+        cached.shift = shift;
+        cached.frame = frame.clone();
+        cached.dirty = None;
         Ok(Some(frame))
     }
 
@@ -2755,6 +2779,116 @@ pub(super) fn shift_message_texture(frame: &RgbaFrame, shift: [i64; 2]) -> cs2_r
         canvas.copy_frame(frame, &ImageDrawOptions::new(Point::new(x, y)))?;
     }
     canvas.try_into_frame()
+}
+
+#[cfg(test)]
+mod projection_cache_tests {
+    use super::*;
+
+    const ID: i32 = -91;
+
+    fn device() -> DesktopMessageDevice {
+        let pixels: Vec<_> = (0..5 * 4 * 4).map(|index| (index * 37 + 19) as u8).collect();
+        let mut device = DesktopMessageDevice::default();
+        device.surfaces.insert(ID, MessageSurface {
+            generation: 3,
+            visible: Canvas::from_rgba8(5, 4, pixels.clone()).unwrap(),
+            source: None,
+            submitted: Canvas::from_rgba8(5, 4, pixels).unwrap(),
+            projection: RefCell::default(),
+            dirty: None,
+            glyphs: BTreeMap::new(),
+            restore_pending: false,
+            rgb_sync_pending: false,
+        });
+        device
+    }
+
+    fn direct_projection(device: &DesktopMessageDevice, tint: u32, shift: [i64; 2]) -> RgbaFrame {
+        let surface = &device.surfaces[&ID];
+        let mut pixels = surface.submitted.pixels().to_vec();
+        if tint != u32::MAX {
+            tint_message_rgba(&mut pixels, tint);
+        }
+        let mut frame = RgbaFrame::from_rgba8(
+            surface.submitted.width(), surface.submitted.height(), pixels,
+        ).unwrap();
+        if shift != [0; 2] {
+            frame = shift_message_texture(&frame, shift).unwrap();
+        }
+        frame
+    }
+
+    fn project(device: &DesktopMessageDevice, tint: u32, shift: [i64; 2]) -> RgbaFrame {
+        device.projection_frame_shifted(ID, tint, shift).unwrap().unwrap()
+    }
+
+    fn dirty(device: &mut DesktopMessageDevice, rectangle: Rect, salt: Option<u8>) {
+        let surface = device.surfaces.get_mut(&ID).unwrap();
+        if let Some(salt) = salt {
+            for y in rectangle.y as u32..rectangle.y as u32 + rectangle.height {
+                for x in rectangle.x as u32..rectangle.x as u32 + rectangle.width {
+                    let at = (y as usize * surface.visible.width() as usize + x as usize) * 4;
+                    surface.visible.pixels_mut()[at..at + 4].copy_from_slice(&[
+                        salt.wrapping_add(x as u8),
+                        salt.wrapping_add(y as u8).wrapping_mul(3),
+                        salt.wrapping_add((x + y) as u8).wrapping_mul(5),
+                        salt.wrapping_add(201),
+                    ]);
+                }
+            }
+        }
+        surface.submit_dirty(rectangle);
+    }
+
+    #[test]
+    fn source_survives_tint_shift_changes_and_equal_full_submits() {
+        let mut device = device();
+        let snapshot = device.snapshot_pixels(ID).unwrap();
+        let source = project(&device, u32::MAX, [0, 0]);
+        assert_eq!(source.pixels(), direct_projection(&device, u32::MAX, [0, 0]).pixels());
+
+        let tinted = project(&device, 0x80_ff_80_40, [0, 0]);
+        assert_eq!(tinted.pixels(), direct_projection(&device, 0x80_ff_80_40, [0, 0]).pixels());
+        let shifted = project(&device, 0xff_40_80_c0, [1, -1]);
+        assert_eq!(shifted.pixels(), direct_projection(&device, 0xff_40_80_c0, [1, -1]).pixels());
+        let shifted_again = project(&device, 0xff_40_80_c0, [1, -1]);
+        assert!(shifted.pixel_identity().matches(&shifted_again));
+
+        let source_again = project(&device, u32::MAX, [0, 0]);
+        assert!(source.pixel_identity().matches(&source_again));
+        device.surfaces.get_mut(&ID).unwrap().submit_full();
+        let after_full = project(&device, u32::MAX, [0, 0]);
+        assert!(source.pixel_identity().matches(&after_full));
+        assert_eq!(device.snapshot_pixels(ID).unwrap(), snapshot);
+    }
+
+    #[test]
+    fn deferred_source_dirty_union_matches_direct_rebuild_without_changing_snapshot() {
+        let mut device = device();
+        let first = project(&device, 0x80_ff_80_40, [1, -1]);
+        dirty(&mut device, Rect::new(1, 1, 3, 2), Some(41));
+        let patched = project(&device, 0x80_ff_80_40, [1, -1]);
+        assert!(!first.pixel_identity().matches(&patched));
+        assert_eq!(patched.pixels(), direct_projection(&device, 0x80_ff_80_40, [1, -1]).pixels());
+
+        dirty(&mut device, Rect::new(0, 0, 2, 1), Some(113));
+        let switched = project(&device, 0xff_40_80_c0, [-1, 1]);
+        assert_eq!(switched.pixels(), direct_projection(&device, 0xff_40_80_c0, [-1, 1]).pixels());
+        let source = project(&device, u32::MAX, [0, 0]);
+        assert_eq!(source.pixels(), direct_projection(&device, u32::MAX, [0, 0]).pixels());
+        let snapshot = device.snapshot_pixels(ID).unwrap();
+
+        dirty(&mut device, Rect::new(0, 0, 2, 1), None);
+        let unchanged = project(&device, u32::MAX, [0, 0]);
+        assert!(source.pixel_identity().matches(&unchanged));
+        let recolored = project(&device, 0x80_ff_80_40, [1, -1]);
+        assert_eq!(recolored.pixels(), direct_projection(&device, 0x80_ff_80_40, [1, -1]).pixels());
+        let source_after_recolor = project(&device, u32::MAX, [0, 0]);
+        assert!(source.pixel_identity().matches(&source_after_recolor));
+        assert_eq!(device.snapshot_pixels(ID).unwrap(), snapshot);
+        assert_eq!(device.surfaces[&ID].dirty, None);
+    }
 }
 
 fn be16(bytes: &[u8], offset: usize) -> Option<u16> {

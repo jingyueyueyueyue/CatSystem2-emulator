@@ -15,21 +15,24 @@ const CONGESTION_RETRY: Duration = Duration::from_millis(16);
 const FALLBACK_RETRY: Duration = Duration::from_millis(250);
 const WARN_AGE: Duration = Duration::from_millis(50);
 
-static INPUT_USED: AtomicUsize = AtomicUsize::new(0);
-static GEOMETRY_USED: AtomicUsize = AtomicUsize::new(0);
-static DISPLAY_USED: AtomicUsize = AtomicUsize::new(0);
+#[derive(Default)]
+struct PoseQuotas {
+    input: Arc<AtomicUsize>,
+    geometry: Arc<AtomicUsize>,
+    display: Arc<AtomicUsize>,
+}
 
 struct Reservation {
-    used: &'static AtomicUsize,
+    used: Arc<AtomicUsize>,
     bytes: usize,
 }
 
 impl Reservation {
-    fn acquire(used: &'static AtomicUsize, limit: usize, bytes: usize) -> Option<Self> {
+    fn acquire(used: &Arc<AtomicUsize>, limit: usize, bytes: usize) -> Option<Self> {
         used.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
             used.checked_add(bytes).filter(|total| *total <= limit)
         }).ok()?;
-        Some(Self { used, bytes })
+        Some(Self { used: Arc::clone(used), bytes })
     }
 
     fn shrink(&mut self, bytes: usize) {
@@ -87,6 +90,7 @@ struct Work {
     task: u32,
     generation: u64,
     sample: Arc<Sample>,
+    geometry_used: Arc<AtomicUsize>,
     cancelled: Arc<AtomicBool>,
     cache: ActorGeometry,
     done: mpsc::Sender<Completion>,
@@ -291,7 +295,7 @@ impl Work {
         if bytes > INDEXED_PREP_GEOMETRY_BYTES {
             return WorkResult::Unsupported(Arc::clone(&sample.state));
         }
-        let Some(mut geometry) = Reservation::acquire(&GEOMETRY_USED, INDEXED_PREP_GEOMETRY_BYTES, bytes) else {
+        let Some(mut geometry) = Reservation::acquire(&self.geometry_used, INDEXED_PREP_GEOMETRY_BYTES, bytes) else {
             // Drop this actor's retained topology before a retry so a group of
             // busy actors cannot hold the quota while waiting for each other.
             self.cache = ActorGeometry::default();
@@ -407,6 +411,7 @@ impl Drop for Actor {
 
 pub(in crate) struct PoseScheduler {
     actors: BTreeMap<u32, Actor>,
+    quotas: PoseQuotas,
     next_generation: u64,
     next_job: usize,
     sender: mpsc::Sender<Completion>,
@@ -420,7 +425,8 @@ impl Default for PoseScheduler {
     fn default() -> Self {
         let (sender, receiver) = mpsc::channel();
         Self {
-            actors: BTreeMap::new(), next_generation: 0, next_job: 0, sender, receiver, gpu_has_room: true,
+            actors: BTreeMap::new(), quotas: PoseQuotas::default(), next_generation: 0, next_job: 0,
+            sender, receiver, gpu_has_room: true,
             #[cfg(test)]
             gate: None,
         }
@@ -538,7 +544,7 @@ impl PoseScheduler {
         }
         // Coalescing frees the previous input charge before requesting another.
         actor.pending = None;
-        if let Some(input) = Reservation::acquire(&INPUT_USED, INPUT_BYTES, bytes) {
+        if let Some(input) = Reservation::acquire(&self.quotas.input, INPUT_BYTES, bytes) {
             let variables = Arc::new(variables);
             actor.pending = Some(Arc::new(Sample {
                 tick, revision, scheduled: Instant::now(), player: player.snapshot_for_draw(),
@@ -593,6 +599,7 @@ impl PoseScheduler {
             let Some(sample) = actor.pending.take() else { continue; };
             let work = Work {
                 task, generation: actor.generation, sample: Arc::clone(&sample),
+                geometry_used: Arc::clone(&self.quotas.geometry),
                 cancelled: Arc::clone(&actor.cancelled), cache: std::mem::take(&mut actor.cache),
                 done: self.sender.clone(),
                 #[cfg(test)]
@@ -813,7 +820,7 @@ impl PoseScheduler {
             displayed.sample = pose.sample;
             displayed.frame = frame.clone();
             displayed.uncommitted_source = uncommitted_source;
-        } else if let Some(pixels) = Reservation::acquire(&DISPLAY_USED, DISPLAY_BYTES, bytes) {
+        } else if let Some(pixels) = Reservation::acquire(&self.quotas.display, DISPLAY_BYTES, bytes) {
             actor.displayed = Some(Displayed { sample: pose.sample, frame: frame.clone(),
                 uncommitted_source, _pixels: pixels });
         } else {
@@ -870,6 +877,129 @@ mod admission_tests {
         let transient = PoseFallback::new(None);
         assert!(!transient.may_retry(false, transient.retry_at - Duration::from_millis(1)));
         assert!(transient.may_retry(false, transient.retry_at));
+    }
+
+    #[test]
+    fn input_budgets_isolate_parallel_and_alternating_sessions() {
+        let first = PoseScheduler::default();
+        let second = PoseScheduler::default();
+        let (held_sender, held_receiver) = mpsc::channel();
+        let mut releases = Vec::new();
+        let mut workers = Vec::new();
+        for used in [Arc::clone(&first.quotas.input), Arc::clone(&second.quotas.input)] {
+            let (release_sender, release_receiver) = mpsc::channel::<()>();
+            releases.push(release_sender);
+            let held_sender = held_sender.clone();
+            workers.push(std::thread::spawn(move || {
+                let reservation = Reservation::acquire(&used, INPUT_BYTES, INPUT_BYTES);
+                held_sender.send(reservation.is_some()).unwrap();
+                let _ = release_receiver.recv();
+                drop(reservation);
+            }));
+        }
+        drop(held_sender);
+        for _ in 0..2 {
+            assert!(held_receiver.recv_timeout(Duration::from_secs(5)).unwrap());
+        }
+        assert_eq!(first.quotas.input.load(Ordering::Relaxed), INPUT_BYTES);
+        assert_eq!(second.quotas.input.load(Ordering::Relaxed), INPUT_BYTES);
+        assert!(Reservation::acquire(&first.quotas.input, INPUT_BYTES, 1).is_none());
+        assert!(Reservation::acquire(&second.quotas.input, INPUT_BYTES, 1).is_none());
+        drop(releases);
+        for worker in workers { worker.join().unwrap(); }
+        assert_eq!(first.quotas.input.load(Ordering::Relaxed), 0);
+        assert_eq!(second.quotas.input.load(Ordering::Relaxed), 0);
+
+        for (session, peer) in [(&first, &second), (&second, &first)] {
+            let reservation = Reservation::acquire(&session.quotas.input, INPUT_BYTES, INPUT_BYTES).unwrap();
+            assert_eq!(session.quotas.input.load(Ordering::Relaxed), INPUT_BYTES);
+            assert_eq!(peer.quotas.input.load(Ordering::Relaxed), 0);
+            drop(reservation);
+            assert_eq!(session.quotas.input.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn display_over_budget_resize_and_drop_are_session_local() {
+        let first = PoseScheduler::default();
+        let second = PoseScheduler::default();
+        let mut displayed = Reservation::acquire(&first.quotas.display, DISPLAY_BYTES, 64).unwrap();
+        assert!(Reservation::acquire(&first.quotas.display, DISPLAY_BYTES, DISPLAY_BYTES).is_none());
+        assert_eq!(first.quotas.display.load(Ordering::Relaxed), 64);
+
+        let peer = Reservation::acquire(&second.quotas.display, DISPLAY_BYTES, DISPLAY_BYTES).unwrap();
+        assert_eq!(second.quotas.display.load(Ordering::Relaxed), DISPLAY_BYTES);
+        assert!(!displayed.resize(DISPLAY_BYTES, DISPLAY_BYTES + 1));
+        assert_eq!(first.quotas.display.load(Ordering::Relaxed), 64);
+        assert!(displayed.resize(DISPLAY_BYTES, 128));
+        assert_eq!(first.quotas.display.load(Ordering::Relaxed), 128);
+        displayed.shrink(32);
+        assert_eq!(first.quotas.display.load(Ordering::Relaxed), 32);
+        assert_eq!(second.quotas.display.load(Ordering::Relaxed), DISPLAY_BYTES);
+        drop(displayed);
+        assert_eq!(first.quotas.display.load(Ordering::Relaxed), 0);
+        assert_eq!(second.quotas.display.load(Ordering::Relaxed), DISPLAY_BYTES);
+        drop(peer);
+        assert_eq!(second.quotas.display.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn late_worker_and_ready_clones_release_the_closed_session_after_reentry() {
+        let closed = PoseScheduler::default();
+        let old_input = Arc::clone(&closed.quotas.input);
+        let old_geometry = Arc::clone(&closed.quotas.geometry);
+        let pending = Arc::new(Reservation::acquire(&closed.quotas.input, INPUT_BYTES, 256).unwrap());
+        let retry = Arc::clone(&pending);
+        let running = Arc::clone(&pending);
+        let geometry = Arc::new(Reservation::acquire(
+            &closed.quotas.geometry, INDEXED_PREP_GEOMETRY_BYTES, 128,
+        ).unwrap());
+        let ready = Arc::clone(&geometry);
+        let cache = Arc::clone(&geometry);
+        let worker_cache = Arc::clone(&geometry);
+        let (release_sender, release_receiver) = mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let _running = running;
+            let _cache = worker_cache;
+            let _ = release_receiver.recv();
+        });
+
+        drop(pending);
+        drop(retry);
+        drop(ready);
+        drop(geometry);
+        drop(closed);
+        assert_eq!(old_input.load(Ordering::Relaxed), 256);
+        assert_eq!(old_geometry.load(Ordering::Relaxed), 128);
+        drop(cache);
+        assert_eq!(old_geometry.load(Ordering::Relaxed), 128);
+        assert!(Reservation::acquire(&old_geometry, INDEXED_PREP_GEOMETRY_BYTES,
+            INDEXED_PREP_GEOMETRY_BYTES).is_none());
+
+        let reopened = PoseScheduler::default();
+        assert!(!Arc::ptr_eq(&old_input, &reopened.quotas.input));
+        assert!(!Arc::ptr_eq(&old_geometry, &reopened.quotas.geometry));
+        let new_input = Reservation::acquire(&reopened.quotas.input, INPUT_BYTES, INPUT_BYTES).unwrap();
+        let new_geometry = Reservation::acquire(
+            &reopened.quotas.geometry, INDEXED_PREP_GEOMETRY_BYTES, INDEXED_PREP_GEOMETRY_BYTES,
+        ).unwrap();
+        let new_display = Reservation::acquire(&reopened.quotas.display, DISPLAY_BYTES, DISPLAY_BYTES).unwrap();
+        assert_eq!(old_input.load(Ordering::Relaxed), 256);
+        assert_eq!(old_geometry.load(Ordering::Relaxed), 128);
+
+        drop(release_sender);
+        worker.join().unwrap();
+        assert_eq!(old_input.load(Ordering::Relaxed), 0);
+        assert_eq!(old_geometry.load(Ordering::Relaxed), 0);
+        assert_eq!(reopened.quotas.input.load(Ordering::Relaxed), INPUT_BYTES);
+        assert_eq!(reopened.quotas.geometry.load(Ordering::Relaxed), INDEXED_PREP_GEOMETRY_BYTES);
+        assert_eq!(reopened.quotas.display.load(Ordering::Relaxed), DISPLAY_BYTES);
+        drop(new_input);
+        drop(new_geometry);
+        drop(new_display);
+        assert_eq!(reopened.quotas.input.load(Ordering::Relaxed), 0);
+        assert_eq!(reopened.quotas.geometry.load(Ordering::Relaxed), 0);
+        assert_eq!(reopened.quotas.display.load(Ordering::Relaxed), 0);
     }
 }
 

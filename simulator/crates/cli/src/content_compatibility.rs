@@ -45,7 +45,7 @@ pub struct ParticlePluginSummary {
     pub unknown_model_ratio:Option<f64>,
 }
 pub(super) fn audit_particle_plugin(bytes:&[u8],name:&str,audit:&mut ScriptAudit) {
-    let evidence=cs2_desktop::HeadlessPlayer::particle_plugin_model_evidence(bytes);
+    let evidence=cs2_player_core::HeadlessPlayer::particle_plugin_model_evidence(bytes);
     let (version,known,status)=match evidence {
         Some((version,known)) if matches!(version,0x20000..=0x20002)=>
             (Some(version),known,if known {"known_callback_model"} else {"unknown_callback_model"}),

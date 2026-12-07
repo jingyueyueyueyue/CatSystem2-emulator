@@ -29,11 +29,12 @@
   ```
   游玩时按 F11 切换无边框全屏。
 - **手动构建**：
-  - 静态维护门禁：`python -B -X utf8 scripts/build/cs2_workspace.py check`。检查共享核心的物理归属、Android 依赖、七领域借用、诊断隔离及身份登记，生成 `reports/architecture_contract.json`；不启动 Cargo、游戏或设备。Windows／Android 构建和静态快照会自动执行同一门禁。
+  - 静态维护门禁：`python -B -X utf8 scripts/build/cs2_workspace.py check`。检查共享核心的物理归属、Android 依赖、七领域借用、中性 Scene IR、会话配额、CLI 可选 desktop、诊断隔离及身份登记，生成 `reports/architecture_contract.json`；不启动 Cargo、游戏或设备。Windows／Android 构建和静态快照会自动执行同一门禁。
   - Windows：`python -B scripts/build/cs2_workspace.py build --integration`
   - Android：`python -B scripts/build/android_workspace.py build --integration`
   - 节省硬盘空间：两端构建均可加 `--no-build-cache`，禁用 Cargo 增量编译，使用独立的临时编译目录，并在成功或失败后清理本次目录；Android 同时清理本次 Gradle 暂存目录。产物、日志和 `build.json` 归档保留，已有编译目录、Cargo 下载缓存与经校验的 FFmpeg 缓存保留。下次构建会重新编译。
   - 性能验证使用优化构建：Windows 可运行 `python -B scripts/build/cs2_workspace.py build --integration --release --no-build-cache`；Android 可运行 `python -B scripts/build/android_workspace.py build --integration --profile release --no-build-cache`。Android 默认的 `android-integration` 使用 `opt-level=1`，适合开发迭代；性能对比请选择 `release`，或在前后两次都固定使用 `perf`。
+  - 无窗口 CLI 可在 `simulator/` 下运行 `cargo build -p cs2-cli --no-default-features`，直接依赖 CPU 核心，不引入 desktop、winit 或默认 GPU。默认 `desktop-host` 特性保留窗口命令和既有诊断行为；精简构建调用窗口入口会明确提示所需特性。
   - 热路径对比可运行 `python -B -X utf8 scripts/analysis/benchmark_hotpath_optimizations.py`；脚本归档样本并自动删除本次编译目录。2026-12-03 的前后数据保存在本地报告 `reports/hotpath_optimization_20261203.md`。
   - GPU 与真实游戏帧对比：`python -B -X utf8 scripts/analysis/benchmark_render_regressions.py --label after --scene-thread 0`。使用相同 `perf` 优化配置构建，测量前检查没有编译进程；游戏样本与有 GPU 完成栅栏的专项压测分别记录，日志、隔离存档及截图归档至 `archive/2026-12/20261203_render_regression_benchmark/`。实测数据保存在本地报告 `reports/render_regression_optimization_20261203.md`。
   - 正式交互宿主默认在当前帧完成场景绘制后发布画面；可用 `CS2_ASYNC_RENDER_THREAD=1` 显式选择渲染工作线程，该模式也在返回完成前安装本帧。混有 CSS／MDL／Effekseer 的场景自动使用现有精确 GPU 计算格式，常规 Plane、文字与 E-mote 随同一格式绘制。

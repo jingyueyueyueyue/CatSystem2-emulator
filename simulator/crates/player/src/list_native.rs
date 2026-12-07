@@ -266,6 +266,8 @@ impl Drop for ListFrameCharge {
     }
 }
 
+#[path = "list_readback.rs"]
+pub(crate) mod readback;
 #[path = "list_snapshot.rs"]
 mod snapshots;
 pub(crate) use snapshots::PreparedImageLists;

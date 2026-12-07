@@ -14,6 +14,8 @@ use std::{
 use cs2_formats::HgFile;
 use flate2::{Compression, write::ZlibEncoder};
 
+mod scene;
+pub use scene::{SceneAtlas, SceneDrawable, SceneImage, SceneOverflowSnapshot, ScenePlane, WipeStep};
 mod text_layout;
 mod capture;
 mod image_surface;

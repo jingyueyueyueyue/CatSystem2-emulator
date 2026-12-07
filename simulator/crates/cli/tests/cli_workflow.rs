@@ -109,6 +109,17 @@ fn help_and_scan_are_executable_workflows() {
     let help = String::from_utf8_lossy(&help.stdout);
     assert!(help.contains("cs2-player scan"));
     assert!(help.contains("cs2-player run"));
+    #[cfg(feature = "desktop-host")]
+    {
+        assert!(help.contains("cs2-player select"));
+        assert!(help.contains("cs2-player window"));
+    }
+    #[cfg(not(feature = "desktop-host"))]
+    {
+        assert!(!help.contains("cs2-player select"));
+        assert!(!help.contains("cs2-player window"));
+        assert!(help.contains("require the `desktop-host` feature"));
+    }
 
     let temp = TempDir::new();
     fs::write(temp.0.join("sample.txt"), b"fixture").expect("fixture should be written");
@@ -120,6 +131,27 @@ fn help_and_scan_are_executable_workflows() {
     let scan = String::from_utf8_lossy(&scan.stdout);
     assert!(scan.contains("files: 1"));
     assert!(scan.contains("archives: 0"));
+}
+
+#[cfg(not(feature = "desktop-host"))]
+#[test]
+fn headless_build_rejects_desktop_only_entry_points() {
+    let temp = TempDir::new();
+    let path = temp.0.to_str().expect("temporary path is UTF-8");
+    for args in [vec!["select"], vec!["window", "--json", path], vec![path]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_cs2-player"))
+            .args(&args)
+            .output()
+            .expect("desktop-only rejection should start");
+        assert_eq!(output.status.code(), Some(2), "arguments: {args:?}");
+        assert!(output.stdout.is_empty(), "arguments: {args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("requires the `desktop-host` feature"),
+            "arguments: {args:?}; stderr: {stderr}"
+        );
+        assert!(stderr.contains("--features desktop-host"), "arguments: {args:?}");
+    }
 }
 
 #[test]
@@ -400,7 +432,7 @@ fn json_workflows_use_the_stable_cli_schema() {
 
     let left_path = left.0.to_str().expect("temporary path is UTF-8");
     let right_path = right.0.to_str().expect("temporary path is UTF-8");
-    for value in [
+    let workflows = vec![
         run_json(&["scan", left_path, "--json"]),
         run_json(&["compat", left_path, "--json"]),
         run_json(&["audit", left_path]),
@@ -408,8 +440,14 @@ fn json_workflows_use_the_stable_cli_schema() {
         run_json(&["log", left_path, "--frames", "1", "--json"]),
         run_json(&["smoke", left_path, "--frames", "1", "--json"]),
         run_json(&["diff", left_path, right_path, "--frames", "1", "--json"]),
-        run_json(&["window", "--json", left_path]),
-    ] {
+    ];
+    #[cfg(feature = "desktop-host")]
+    let workflows = {
+        let mut workflows = workflows;
+        workflows.push(run_json(&["window", "--json", left_path]));
+        workflows
+    };
+    for value in workflows {
         assert_eq!(value["schema_version"], "cs2-cli-report/v1");
         assert!(value["kind"].is_string());
         assert!(value["status"].is_string());

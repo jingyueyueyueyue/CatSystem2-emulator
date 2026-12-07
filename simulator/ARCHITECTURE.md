@@ -2,11 +2,17 @@
 
 Windows、Android 与 CLI 共用 `cs2-player-core`。`crates/desktop` 负责窗口、原生菜单、输入适配与呈现；`crates/android` 负责有界 C ABI 和 JNI 会话。核心不依赖 winit。宿主通过 `HeadlessPlayer`、`HostPresentationFrame` 和公开的宿主请求接口交换数据。
 
+CLI 默认启用 `desktop-host`，保留窗口入口和诊断能力。`cs2-cli --no-default-features` 直接依赖 `cs2-player-core` 且关闭其核心默认特性，desktop 是可选依赖；此配置只提供无窗口命令，窗口入口返回明确错误。CLI 无窗口命令和 `story_replay` 使用 16 MiB 工作线程容纳深层脚本/渲染调用栈；`select`、`window` 及无参数目录窗口启动仍保留 desktop 主线程。
+
 ## 逻辑与渲染
 
 `player_tick.rs` 推进 VM、任务、音视频与逻辑时钟；`scene_render_jobs.rs` 冻结已解析的绘制描述。渲染工作线程只接收不可变像素、几何、投影以及 Arc 资源租约，不访问活动 VM 或资源索引。
 
+`renderer/src/scene.rs` 是中性 Scene IR：`WipeStep`、`SceneImage`、`SceneDrawable`、`ScenePlane` 和 `SceneOverflowSnapshot` 只含绘制值或 Arc 像素租约，`SceneAtlas` 是只读 tile 适配接口。`VramOverflow` 的可变状态仍由 Native 像素域拥有，GPU 通过该接口读取，不再引用 `canvas_native::VramOverflow` 或 `native_tasks::WipeStep`。renderer 不因此反向依赖 player 或 runtime；ScenePlane 的捕获和实际绘制算法仍留在 player。
+
 交互预览最多保留一个待执行、一个执行中和一个已完成帧。新预览可以替换待执行帧；代际编号阻止读档前的旧帧重新发布。离线回放保留同步路径，使用相同的绘制描述作为像素对照。
+
+Android 呈现邮箱默认使用 `Latest`；`debug.cs2.present_fifo=1` 显式选择最多一个未获取前驱的 `BoundedFifo1`，快进仍使用 `Latest`。尺寸、设备/内容修订、输入或呈现确认屏障会清空前驱，电影与精确回执不合并。Choreographer 以 60 Hz 目标跟踪高刷新率面板，并在初始、恢复和 Surface 重建时重新锚定相位；静止场景仍按变化提交。
 
 后处理的反馈槽和完成状态属于事务。工作线程成功完成后才提交；下一次相关逻辑访问前使用精确屏障。截图和读取前一逻辑帧像素同样等待确定的帧。普通预览轮询不等待。电影的合成凭据与实际显示确认分开，丢弃预览不会确认其视频帧已经显示。
 
@@ -15,6 +21,12 @@ Windows、Android 与 CLI 共用 `cs2-player-core`。`crates/desktop` 负责窗�
 ## GPU 与像素所有权
 
 GPU 状态归属会话实例；线程局部变量只选择当前实例。作用域恢复自己进入时的实例状态，允许逻辑、渲染、呈现线程及多个会话并存。冷创建的设备验证作用域成对串行，普通编码与提交不依赖这把冷路径锁。
+
+E-mote 的输入、索引几何和显示像素配额由每个 `PoseScheduler` 持有，不再使用进程级 `INPUT_USED/GEOMETRY_USED/DISPLAY_USED`。跨 worker 的 `Reservation` 持有所属计数器的 Arc，迟到结果和会话关闭只归还旧会话预算。worker 池可以共享执行资源，但不能共享会话准入计数。
+
+原本按位比较的渲染状态快照使用 Arc 地址快路径，不同分配仍逐位比较。引用路径通过 `push/pop` 和 `push/truncate` 复用缓冲，只有新建 owner 才分配完整路径键；`has_tick` 保持普通浮点值比较，不与渲染位语义混用。
+
+Mesh 提交将回执接收和设备 poll 移出 pending 队列锁；单一 poll owner 防止并发设备等待，其他调用走非阻塞结果。真实 fence 与上传槽位保留到完成，普通交互拥塞不再先等待一个呈现窗口，精确捕获仍保留必要等待。
 
 Windows 的场景与交换链使用同一设备。原生纹理帧直接呈现；只有需要兼容旧打包缓冲区的消费者才物化该缓冲区。`RenderSurface` 让后处理与反馈槽保留不可变 Canvas；CPU 帧在实际 CPU 消费时按需生成并共享。
 
@@ -27,6 +39,8 @@ Effekseer 的 fragment 计数先在 8×8 工作组内合并，再更新全局 64
 整数采样、覆盖与混合是兼容性契约。硬件光栅化只接收已证明精度一致的几何族；其他几何沿精确 GPU 路径执行。E-mote 自定义 stencil 的 serial、任意字节运算与 UV 覆盖信息不能用普通八位硬件 stencil 等价代替。
 
 设备读回使用 `try_pixels`、`try_into_frame` 等可失败接口。失败保留源帧和已完成画面；未完成的写入不发布。上传槽必须等真实 fence 才能复用，设备错误走冷却、限额重试和恢复。Android VMA 采样在独立线程执行，陈旧或失败样本不能当作低压恢复依据。
+
+List 的真实 CPU 像素消费者使用 `DirtyReadback` 局部协议：完整 CPU 快照与设备代际/GPU revision 绑定，只在单批、无重叠且精确覆盖 dirty regions 时下载局部像素。全画布、halo、16 位、sparse overflow、force、alias、clip、设备恢复和无法证明覆盖的情况保留通用路径。全部区域和行范围先校验，提交前再次检查 CPU 快照；失败不发布部分帧。16 位量化及 VRAM/overflow 写入仍由原 List 提交路径执行。
 
 宿主公开的 rgba、frame snapshot 和 report 接口返回 Result。renderer 为现有纯 CPU 调用保留不可失败的像素接口；其设备读回前提必须由调用者保证，新设备路径应使用 try 接口。这些兼容包装不把设备错误转换为空白成功帧。
 
@@ -46,7 +60,7 @@ Strict 与 Tolerant 都保护 VM、输入、任务生命周期、共享槽和存
 
 生产正文、换页和布局规则位于 `story_semantics.rs`。`diagnostics` 特性才编译剧情观察模块；开关日志不改变正文和任务执行语义。
 
-Android 的 `host_wire_schema.json`、Rust 导出声明与共享结构共同生成 C/Java/Rust 契约。JNI 启动校验布局、导出签名与 wire 签名；布尔值、UTF-8、数量、种类、截断和尾随字节均作有界检查。修改协议后运行：
+Android 的 `host_wire_schema.json`、Rust 导出声明与共享结构共同生成 C/Java/Rust 契约。JNI 启动校验布局、导出签名与 wire 签名；布尔值、UTF-8、数量、种类、截断和尾随字节均作有界检查。修改协议或 `source_bindings` 登记的宿主源码后运行：
 
 ```powershell
 python -B -X utf8 scripts/build/generate_android_host_contract.py --write

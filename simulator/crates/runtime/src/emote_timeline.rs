@@ -35,13 +35,14 @@ struct ReferenceClock {
 }
 
 pub(super) fn same_variable_bits(left: &BTreeMap<String, f64>, right: &BTreeMap<String, f64>) -> bool {
-    left.len() == right.len() && left.iter().zip(right).all(|((left_name, left_value), (right_name, right_value))|
-        left_name == right_name && left_value.to_bits() == right_value.to_bits())
+    std::ptr::eq(left, right)
+        || left.len() == right.len() && left.iter().zip(right).all(|((left_name, left_value), (right_name, right_value))|
+            left_name == right_name && left_value.to_bits() == right_value.to_bits())
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct CpuReferenceSample {
-    pub path: Vec<usize>,
+    pub path_index: usize,
     pub frame: f64,
     pub raw_frame: f64,
 }
@@ -66,10 +67,11 @@ impl CpuReferenceTimelines {
         self.root == other.root
             && self.visible_layers.as_ref().zip(other.visible_layers.as_ref())
                 .is_some_and(|(left, right)| Arc::ptr_eq(left, right) || left == right)
-            && self.owners.iter().filter(|(_, owner)| owner.selected.is_some())
-            .map(|(path, owner)| (path, &owner.selected))
-            .eq(other.owners.iter().filter(|(_, owner)| owner.selected.is_some())
-                .map(|(path, owner)| (path, &owner.selected)))
+            && (Arc::ptr_eq(&self.owners, &other.owners)
+                || self.owners.iter().filter(|(_, owner)| owner.selected.is_some())
+                    .map(|(path, owner)| (path, &owner.selected))
+                    .eq(other.owners.iter().filter(|(_, owner)| owner.selected.is_some())
+                        .map(|(path, owner)| (path, &owner.selected))))
     }
 
     pub(super) fn record_visible_layers(&mut self, layers: Vec<usize>) {
@@ -78,10 +80,16 @@ impl CpuReferenceTimelines {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn owner_paths(&self) -> Vec<Vec<usize>> {
+        self.owners.keys().cloned().collect()
+    }
+
     pub(super) fn same_render_state(&self, other: &Self) -> bool {
         self.root == other.root
             && self.updated_tick.map(f32::to_bits) == other.updated_tick.map(f32::to_bits)
-            && same_variable_bits(&self.updated_variables, &other.updated_variables)
+            && (Arc::ptr_eq(&self.updated_variables, &other.updated_variables)
+                || same_variable_bits(&self.updated_variables, &other.updated_variables))
             && (Arc::ptr_eq(&self.owners, &other.owners) || self.owners.len() == other.owners.len()
             && self.owners.iter().zip(other.owners.iter()).all(|((left_path, left), (right_path, right))|
                 left_path == right_path && left.selected == right.selected && left.playing == right.playing
@@ -118,7 +126,7 @@ impl CpuReferenceTimelines {
     ///player update delta, including when their caller uses a parameter clock.
     pub fn select(
         &mut self,
-        path: Vec<usize>,
+        path: &[usize],
         object: &str,
         motion: &str,
         initial: f32,
@@ -127,6 +135,7 @@ impl CpuReferenceTimelines {
         parameter_frame: Option<f32>,
         reuse_tick: bool,
     ) -> Result<CpuReferenceSample> {
+        let path_index = *path.last().ok_or_else(|| invalid("reference owner path is empty"))?;
         if ![initial, end, tick].into_iter().all(f32::is_finite)
             || parameter_frame.is_some_and(|v| !v.is_finite()) || end < 0.0
         {
@@ -136,10 +145,10 @@ impl CpuReferenceTimelines {
         if !update_delta.is_finite() {
             return Err(invalid("reference update delta overflow"));
         }
-        let changed = self.owners.get(&path).and_then(|owner| owner.selected.as_ref())
+        let changed = self.owners.get(path).and_then(|owner| owner.selected.as_ref())
             .is_none_or(|(selected_object, selected_motion)| selected_object != object || selected_motion != motion);
         if reuse_tick && !changed
-            && let Some(owner) = self.owners.get(&path)
+            && let Some(owner) = self.owners.get(path)
             && owner.observed_tick.to_bits() == tick.to_bits()
         {
             // A completed clock can be read without cloning the holder tree
@@ -150,14 +159,14 @@ impl CpuReferenceTimelines {
                     && owner.sample.to_bits() == owner.raw.min(end).to_bits()),
             };
             if unchanged {
-                return Ok(CpuReferenceSample { path, frame: f64::from(owner.sample), raw_frame: f64::from(owner.raw) });
+                return Ok(CpuReferenceSample { path_index, frame: f64::from(owner.sample), raw_frame: f64::from(owner.raw) });
             }
         }
         let owners = Arc::make_mut(&mut self.owners);
         if changed {
             //Replacing a motion destroys its physical layer subtree; sibling
             //holders and this reference's own parser-created holder survive.
-            owners.retain(|key, _| key.len() <= path.len() || !key.starts_with(&path));
+            owners.retain(|key, _| key.len() <= path.len() || !key.starts_with(path));
             let mut raw = initial.max(0.0);
             //3acc0..3acf8: a newly selected ordinary motion beginning at
             //zero starts at lastTime on a negative parent update. f9 then
@@ -165,14 +174,15 @@ impl CpuReferenceTimelines {
             if parameter_frame.is_none() && update_delta < 0.0 && raw == 0.0 {
                 raw = end;
             }
-            owners.insert(path.clone(), ReferenceClock {
+            owners.insert(path.to_vec(), ReferenceClock {
                 selected: Some((object.to_owned(), motion.to_owned())), raw, sample: raw.min(end),
                 observed_tick: tick,
                 playing: if update_delta < 0.0 { raw >= 0.0 } else { raw < end },
                 seen: false,
             });
         }
-        let owner = owners.get_mut(&path).unwrap();
+        let owner = owners.get_mut(path)
+            .ok_or_else(|| invalid("reference owner missing after selection"))?;
         owner.seen = true;
         if let Some(frame) = parameter_frame {
             //3ac12/3ac1a and3ac38/3ac40 do not clamp to lastTime.
@@ -205,7 +215,7 @@ impl CpuReferenceTimelines {
             }
         }
         owner.observed_tick = tick;
-        Ok(CpuReferenceSample { path, frame: f64::from(owner.sample), raw_frame: f64::from(owner.raw) })
+        Ok(CpuReferenceSample { path_index, frame: f64::from(owner.sample), raw_frame: f64::from(owner.raw) })
     }
 
     pub fn finish(&mut self) {
@@ -676,6 +686,124 @@ fn key_headers(layer: &PsbValue) -> Result<Vec<KeyHeader>> {
         last = header.time;
     }
     Ok(headers)
+}
+
+#[cfg(test)]
+mod reference_state_tests {
+    use super::*;
+
+    const NAN64: u64 = 0x7ff8_0000_0000_0001;
+    const NAN32: u32 = 0x7fc0_0001;
+
+    fn variables(zero: f64, nan: u64) -> Arc<BTreeMap<String, f64>> {
+        Arc::new(BTreeMap::from([
+            ("nan".into(), f64::from_bits(nan)),
+            ("zero".into(), zero),
+        ]))
+    }
+
+    fn state(tick: f32, variables: Arc<BTreeMap<String, f64>>) -> CpuReferenceTimelines {
+        CpuReferenceTimelines {
+            root: Some(("actor".into(), "idle".into())),
+            updated_tick: Some(tick),
+            updated_variables: variables,
+            visible_layers: Some(Arc::new(vec![3, 5, 8])),
+            ..CpuReferenceTimelines::default()
+        }
+    }
+
+    #[test]
+    fn distinct_variable_arcs_keep_exact_float_bit_fallbacks() {
+        let left_variables = variables(-0.0, NAN64);
+        let left = state(f32::from_bits(NAN32), left_variables.clone());
+        let shared = left.clone();
+        assert!(Arc::ptr_eq(&left.updated_variables, &shared.updated_variables));
+        assert!(left.same_render_state(&shared));
+
+        let right_variables = variables(-0.0, NAN64);
+        assert!(!Arc::ptr_eq(&left_variables, &right_variables));
+        let right = state(f32::from_bits(NAN32), right_variables.clone());
+        assert!(left.same_render_state(&right));
+
+        let positive_zero = variables(0.0, NAN64);
+        assert!(!left.same_render_state(&state(f32::from_bits(NAN32), positive_zero)));
+        let other_nan = variables(-0.0, NAN64 + 1);
+        assert!(!left.same_render_state(&state(f32::from_bits(NAN32), other_nan)));
+
+        let negative_tick = state(-0.0, left_variables.clone());
+        assert!(!negative_tick.same_render_state(&state(0.0, left_variables)));
+    }
+
+    #[test]
+    fn has_tick_retains_float_value_comparison() {
+        let negative_zero = Arc::new(BTreeMap::from([("value".into(), -0.0)]));
+        let current = state(1.0, negative_zero.clone());
+        assert!(current.has_tick(1.0, negative_zero.as_ref()));
+        let positive_zero = Arc::new(BTreeMap::from([("value".into(), 0.0)]));
+        assert!(current.has_tick(1.0, positive_zero.as_ref()));
+        assert!(!current.has_tick(2.0, negative_zero.as_ref()));
+
+        let negative_tick = state(-0.0, negative_zero.clone());
+        assert!(negative_tick.has_tick(0.0, negative_zero.as_ref()));
+        let nan_tick = state(f32::from_bits(NAN32), negative_zero.clone());
+        assert!(!nan_tick.has_tick(f32::from_bits(NAN32), negative_zero.as_ref()));
+
+        let nan_variables = variables(-0.0, NAN64);
+        let nan_state = state(1.0, nan_variables.clone());
+        assert!(!nan_state.has_tick(1.0, nan_variables.as_ref()));
+        let other_nan = variables(-0.0, NAN64 + 1);
+        assert!(!nan_state.has_tick(1.0, other_nan.as_ref()));
+    }
+
+    #[test]
+    fn selected_owner_fast_paths_still_detect_owner_and_visibility_changes() {
+        let path = vec![2, 0];
+        let clock = ReferenceClock {
+            selected: Some(("actor".into(), "leaf".into())),
+            raw: -0.0,
+            sample: f32::from_bits(NAN32),
+            observed_tick: -0.0,
+            playing: false,
+            seen: true,
+        };
+        let left = CpuReferenceTimelines {
+            root: Some(("actor".into(), "idle".into())),
+            owners: Arc::new(BTreeMap::from([(path.clone(), clock)])),
+            visible_layers: Some(Arc::new(vec![4, 8])),
+            ..CpuReferenceTimelines::default()
+        };
+        let shared = left.clone();
+        assert!(Arc::ptr_eq(&left.owners, &shared.owners));
+        assert!(left.same_selected_owners(&shared));
+        assert!(left.same_render_state(&shared));
+
+        let equivalent = CpuReferenceTimelines {
+            owners: Arc::new(left.owners.as_ref().clone()),
+            visible_layers: Some(Arc::new(vec![4, 8])),
+            ..left.clone()
+        };
+        assert!(!Arc::ptr_eq(&left.owners, &equivalent.owners));
+        assert!(!Arc::ptr_eq(
+            left.visible_layers.as_ref().unwrap(), equivalent.visible_layers.as_ref().unwrap(),
+        ));
+        assert!(left.same_selected_owners(&equivalent));
+        assert!(left.same_render_state(&equivalent));
+
+        let mut changed_owner = equivalent.clone();
+        Arc::make_mut(&mut changed_owner.owners).get_mut(&path).unwrap().selected =
+            Some(("actor".into(), "other".into()));
+        assert!(!left.same_selected_owners(&changed_owner));
+        assert!(!left.same_render_state(&changed_owner));
+
+        let mut changed_clock = equivalent.clone();
+        Arc::make_mut(&mut changed_clock.owners).get_mut(&path).unwrap().raw = 0.0;
+        assert!(left.same_selected_owners(&changed_clock));
+        assert!(!left.same_render_state(&changed_clock));
+
+        let mut changed_visibility = equivalent;
+        changed_visibility.visible_layers = Some(Arc::new(vec![4]));
+        assert!(!left.same_selected_owners(&changed_visibility));
+    }
 }
 
 #[cfg(test)]

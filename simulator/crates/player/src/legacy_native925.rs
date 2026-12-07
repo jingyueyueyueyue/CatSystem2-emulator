@@ -58,7 +58,12 @@ mod tests {
         let mut companion = std::fs::read(game.join("cs2_crack.exe"))?;
         let mut primary = companion.clone();
         let slot_925 = TABLE_OFFSET + 925 * 4;
-        primary.copy_within(slot_925..slot_925 + 4, TABLE_OFFSET + 439 * 4);
+        let slot_439 = TABLE_OFFSET + 439 * 4;
+        let mut veto = companion.clone();
+        veto.copy_within(TABLE_OFFSET + 438 * 4..TABLE_OFFSET + 439 * 4, slot_925);
+        let veto = cs2_runtime::native_table::OrdinaryNativeTable::from_pe(&veto).unwrap();
+        assert_eq!(veto.feature_constant(925), None);
+        primary.copy_within(slot_925..slot_925 + 4, slot_439);
         let primary = cs2_runtime::native_table::OrdinaryNativeTable::from_pe(&primary).unwrap();
         player.load_startup()?;
         player.with_host(|host| {
@@ -66,6 +71,7 @@ mod tests {
             host.data_services.particle_message_pe_sha256 = None;
             let mut vm = Vm::new();
             assert_eq!(host.call(925, &[], &mut vm)?, NativeReturn::Value(0));
+            assert_eq!(host.call(925, &[0; 4], &mut vm)?, NativeReturn::Value(0));
             let inspector = host.create_task_object(47, 0, b"message list", b"")?;
             let binding = [inspector, 0].map(u32::to_le_bytes).concat();
             assert_eq!(host.call(571, &binding, &mut vm)?, NativeReturn::Continue);
@@ -90,12 +96,16 @@ mod tests {
             }
             let bad_flag = [17u32, 2].map(u32::to_le_bytes).concat();
             for (index, arguments) in [
-                (925, &[0; 4][..]), (924, &[][..]), (439, &[0; 4][..]), (439, bad_flag.as_slice()),
+                (924, &[][..]), (439, &[0; 4][..]), (439, bad_flag.as_slice()),
             ] {
                 assert!(matches!(host.call(index, arguments, &mut vm),
                     Err(ScriptError::UnimplementedNativeCall { index: reported }) if reported == index));
             }
+            host.data_services.ordinary_native_table = Some(veto);
+            assert!(matches!(host.call(925, &[], &mut vm),
+                Err(ScriptError::UnimplementedNativeCall { index: 925 })));
             host.data_services.ordinary_native_table = Some(primary);
+            assert_eq!(host.call(925, &[], &mut vm)?, NativeReturn::Value(0));
             assert_eq!(host.call(439, &[0; 8], &mut vm)?, NativeReturn::Value(0));
             host.data_services.ordinary_native_table = None;
             host.data_services.startup_companion_natives = None;

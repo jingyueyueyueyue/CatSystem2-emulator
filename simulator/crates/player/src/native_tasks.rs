@@ -31,8 +31,6 @@ mod scene_tool_tasks;
 pub(super) use task_commands2::{OwnedTaskBuffers, TaskBufferReceiver};
 pub(crate) use task_commands2::PreparedBufferedCommands;
 pub(super) use render_tasks::RenderTaskStore;
-#[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
-pub(super) use render_tasks::WipeStep;
 pub(super) use export_tasks::ExportTaskStore;
 pub(crate) use export_tasks::{ExportSoundPrompt, ExportSoundQuestion};
 pub(crate) use render_tasks::RenderTaskOperation;

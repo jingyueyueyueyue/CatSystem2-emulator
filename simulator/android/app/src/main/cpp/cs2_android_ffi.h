@@ -3,7 +3,7 @@
 #define CS2_ANDROID_FFI_H
 #include "cs2_host_abi.h"
 #define CS2_ANDROID_EXPORTS_SIGNATURE UINT64_C(0x7a004173005d08e9)
-#define CS2_ANDROID_WIRE_SIGNATURE UINT64_C(0x1fc8d983fb62f0f0)
+#define CS2_ANDROID_WIRE_SIGNATURE UINT64_C(0x3107b72cf1fc50c7)
 extern uint64_t cs2_android_abi_signature(void);
 extern uint64_t cs2_android_wire_signature(void);
 extern char const * cs2_android_diagnostic(uint64_t id);

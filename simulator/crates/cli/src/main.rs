@@ -1,8 +1,9 @@
 use anyhow::{Context, Result, bail};
-use cs2_desktop::{
+use cs2_player_core::{
     CompatibilityReport, HeadlessPlayer, HeadlessReport, LogicEvent, ScriptTextEncoding,
-    run_windowed, select_game_directory,
 };
+#[cfg(feature = "desktop-host")]
+use cs2_desktop::{run_windowed, select_game_directory};
 use cs2_runtime::{
     ArchiveStatus, ConfigCandidate, GameRoot, GameScan, ResourceLocation, ScanDiagnosticLevel,
 };
@@ -18,6 +19,7 @@ use std::time::Instant;
 mod content_audit;
 mod report;
 
+#[cfg(feature = "desktop-host")]
 const USAGE: &str = "\
 CatSystem2 player and diagnostics
 
@@ -54,6 +56,40 @@ headless API.
 Set CS2_LOG_PROGRESS=1 to show `log` stages on stderr as they begin.
 ";
 
+#[cfg(not(feature = "desktop-host"))]
+const USAGE: &str = "\
+CatSystem2 headless player and diagnostics
+
+USAGE:
+  cs2-player help
+  cs2-player <game-directory> [run options]
+  cs2-player scan <game-directory> [--json]
+  cs2-player list <game-directory> [--archives|--resources]
+  cs2-player load <game-directory> <entry>
+  cs2-player run <game-directory> [run options]
+  cs2-player log <game-directory> [run options]
+  cs2-player trace <game-directory> [run options]
+  cs2-player diff <left-game-directory> <right-game-directory> [run options]
+  cs2-player smoke <sample>... [run options]
+  cs2-player compat <game-directory> [--json]
+  cs2-player profile <game-directory> [--json]
+  cs2-player compat-batch [--json] [--output <json-path>] <game-directory>...
+  cs2-player report <game-directory> [--output <json-path>]
+  cs2-player report-batch [--output <json-path>] <game-directory>...
+  cs2-player audit <game-directory>
+  cs2-player audit-batch [--output <json-path>] <game-directory>...
+
+The player reads game files and INT archives directly. It never starts the
+original game executable. Run options use the headless diagnostic host.
+Windowed playback and `select` require the `desktop-host` feature, which is
+enabled by default.
+Run options: --entry <name>, --frames <n>, --budget <n>, --message <a,b,c,d>,
+             --encoding <cp932|gbk|utf-8>, --compatibility <strict|tolerant>, --json.
+`trace` reports static KCS opcodes plus runtime
+native/VM events; dynamic opcode callbacks are not exposed by the headless API.
+Set CS2_LOG_PROGRESS=1 to show `log` stages on stderr as they begin.
+";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RunOptions {
     entry: Option<String>,
@@ -66,10 +102,42 @@ struct RunOptions {
 }
 
 fn main() {
-    if let Err(error) = run_cli() {
+    let result = if requires_desktop_main_thread() {
+        run_cli()
+    } else {
+        run_cli_with_large_stack()
+    };
+    if let Err(error) = result {
         eprintln!("error: {error:#}");
         process::exit(2);
     }
+}
+
+#[cfg(feature = "desktop-host")]
+fn requires_desktop_main_thread() -> bool {
+    let mut args = env::args_os().skip(1);
+    let Some(command) = args.next() else {
+        return false;
+    };
+    if command == OsStr::new("select") || command == OsStr::new("window") {
+        return true;
+    }
+    args.next().is_none() && Path::new(&command).is_dir()
+}
+
+#[cfg(not(feature = "desktop-host"))]
+fn requires_desktop_main_thread() -> bool {
+    false
+}
+
+fn run_cli_with_large_stack() -> Result<()> {
+    std::thread::Builder::new()
+        .name("cs2-cli-headless".to_string())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(run_cli)
+        .context("spawn headless CLI worker")?
+        .join()
+        .map_err(|_| anyhow::anyhow!("headless CLI worker panicked"))?
 }
 
 fn run_cli() -> Result<()> {
@@ -207,6 +275,7 @@ fn run_cli() -> Result<()> {
             let (paths, options) = parse_smoke_args(args.collect())?;
             run_smoke(paths, &options)
         }
+        #[cfg(feature = "desktop-host")]
         "select" => {
             let launch_window = match args.next() {
                 None => false,
@@ -230,6 +299,7 @@ fn run_cli() -> Result<()> {
             }
             Ok(())
         }
+        #[cfg(feature = "desktop-host")]
         "window" => {
             let mut json = false;
             let first = args.next();
@@ -262,11 +332,16 @@ fn run_cli() -> Result<()> {
                 Ok(())
             }
         }
+        #[cfg(not(feature = "desktop-host"))]
+        "select" | "window" => desktop_host_required(&command),
         _ if Path::new(&command_arg).is_dir() => {
             let path = PathBuf::from(command_arg);
             let args = args.collect::<Vec<_>>();
             if args.is_empty() {
+                #[cfg(feature = "desktop-host")]
                 return run_windowed(path);
+                #[cfg(not(feature = "desktop-host"))]
+                return desktop_host_required("windowed playback");
             }
             let options = parse_run_options(args, 1)?;
             let report = run_path(path, &options)?;
@@ -279,6 +354,13 @@ fn run_cli() -> Result<()> {
         }
         _ => bail!("unknown command {command}\n\n{USAGE}"),
     }
+}
+
+#[cfg(not(feature = "desktop-host"))]
+fn desktop_host_required(command: &str) -> Result<()> {
+    bail!(
+        "{command} requires the `desktop-host` feature; rebuild with default features or `--features desktop-host`"
+    )
 }
 
 fn run_content_audit_batch(args: Vec<OsString>) -> Result<()> {
@@ -1440,6 +1522,19 @@ mod tests {
         assert!(USAGE.contains("trace"));
         assert!(USAGE.contains("diff"));
         assert!(USAGE.contains("smoke"));
+        #[cfg(feature = "desktop-host")]
+        {
+            assert!(USAGE.contains("cs2-player select"));
+            assert!(USAGE.contains("cs2-player window"));
+            assert!(USAGE.contains("A directory without options opens the game window"));
+        }
+        #[cfg(not(feature = "desktop-host"))]
+        {
+            assert!(!USAGE.contains("cs2-player select"));
+            assert!(!USAGE.contains("cs2-player window"));
+            assert!(!USAGE.contains("A directory without options opens the game window"));
+            assert!(USAGE.contains("require the `desktop-host` feature"));
+        }
     }
 
     #[test]

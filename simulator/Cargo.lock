@@ -493,6 +493,7 @@ dependencies = [
  "anyhow",
  "cs2-desktop",
  "cs2-formats",
+ "cs2-player-core",
  "cs2-runtime",
  "cs2-script",
  "serde",

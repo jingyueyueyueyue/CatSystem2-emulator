@@ -4,7 +4,7 @@ use super::movie_plane::PlaneCamera;
 use super::{LoggingHost, MoviePlaneProjection, native_state_error, read_u32};
 use anyhow::{Context, Result, bail};
 use cs2_formats::ConfigXml;
-use cs2_renderer::{Canvas, Color, Rect, RgbaFrame};
+use cs2_renderer::{Canvas, Color, Rect, RgbaFrame, SceneOverflowSnapshot};
 use cs2_script::{NativeReturn, Vm};
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::sync::Arc;
@@ -75,26 +75,6 @@ pub(super) struct VramOverflow {
     texture_updates: std::cell::RefCell<AtlasUpdates>,
 }
 
-/// A read-only logical VRAM lease. The map contains small tile indices and
-/// Arc pointers; a subsequent writer copies only a tile whose bytes it changes.
-#[derive(Clone, Debug)]
-pub(crate) struct VramOverflowSnapshot {
-    tile: [u32; 2], grid: [u32; 2], pixels: BTreeMap<u32, Arc<Vec<u8>>>,
-    #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
-    gpu: (u64, u64, BTreeMap<u32, u64>),
-}
-impl VramOverflowSnapshot {
-    pub(crate) fn dimensions(&self) -> [u32; 2] { [self.tile[0] * self.grid[0], self.tile[1] * self.grid[1]] }
-    pub(crate) fn pixel(&self, x: u32, y: u32) -> Option<Color> {
-        let column = x / self.tile[0]; let row = y / self.tile[1];
-        if column >= self.grid[0] || row >= self.grid[1] { return None; }
-        Some(self.pixels.get(&(row * self.grid[0] + column)).map_or(Color::TRANSPARENT, |bytes| {
-            let at = tile_byte_offset(self.tile, x, y);
-            Color::rgba(bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3])
-        }))
-    }
-}
-
 mod tile_pixels_wire {
     use std::collections::BTreeMap;
     use std::sync::Arc;
@@ -160,22 +140,23 @@ struct PackedRegion {
 }
 
 impl VramOverflow {
-    pub(crate) fn snapshot(&self) -> VramOverflowSnapshot {
+    pub(crate) fn snapshot(&self) -> SceneOverflowSnapshot {
         #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
         let gpu = { let (id, version) = self.gpu_version();
             (id, version, self.texture_updates.borrow().versions.clone()) };
-        VramOverflowSnapshot { tile: self.tile, grid: self.grid, pixels: self.pixels.clone(),
-            #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))] gpu }
+        SceneOverflowSnapshot::new(self.tile, self.grid, self.pixels.clone(),
+            #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))] gpu)
     }
     /// Per-render adapter uses the existing CPU/GPU samplers without sharing
     /// their RefCell caches across threads. Encoded tile storage stays leased.
-    pub(crate) fn from_snapshot(source: &VramOverflowSnapshot) -> Self {
-        Self { tile: source.tile, grid: source.grid, pixels: source.pixels.clone(),
+    pub(crate) fn from_snapshot(source: &SceneOverflowSnapshot) -> Self {
+        let (tile, grid) = source.layout();
+        Self { tile, grid, pixels: source.pixels().clone(),
             #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
             packed: Default::default(),
             #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
-            texture_updates: std::cell::RefCell::new(AtlasUpdates { id: source.gpu.0, version: source.gpu.1,
-                dirty: Default::default(), versions: source.gpu.2.clone() }),
+            texture_updates: std::cell::RefCell::new(AtlasUpdates { id: source.gpu().0, version: source.gpu().1,
+                dirty: Default::default(), versions: source.gpu().2.clone() }),
         }
     }
     fn new(tile: [u32; 2], grid: [u32; 2]) -> Self {
@@ -398,6 +379,25 @@ impl VramOverflow {
                 &pixels[offset..offset + count as usize * 4]
             });
         (count, bytes)
+    }
+}
+
+#[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
+impl cs2_renderer::SceneAtlas for VramOverflow {
+    fn dimensions(&self) -> [u32; 2] {
+        VramOverflow::dimensions(self)
+    }
+
+    fn version(&self) -> (u64, u64) {
+        self.gpu_version()
+    }
+
+    fn visit_tiles(&self, after: Option<u64>, visitor: &mut dyn FnMut([u32; 2], [u32; 2])) {
+        self.visit_gpu_tiles(after, |origin, size, _| visitor(origin, size));
+    }
+
+    fn row_span(&self, x: u32, y: u32, width: u32) -> (u32, Option<&[u8]>) {
+        VramOverflow::row_span(self, x, y, width)
     }
 }
 
@@ -1248,6 +1248,36 @@ fn zero_tile(canvas: &mut Canvas, x: u32, y: u32, size: [u32; 2]) -> Result<()> 
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
+    #[test]
+    fn scene_atlas_adapter_preserves_versions_tiles_and_rows() -> Result<()> {
+        use cs2_renderer::SceneAtlas;
+
+        let mut atlas = VramOverflow::new([2, 2], [2, 1]);
+        let (id, initial_version) = SceneAtlas::version(&atlas);
+        assert_ne!(id, 0);
+        assert_eq!(initial_version, 0);
+        atlas.set(1, 2, 0, Color::rgba(40, 50, 60, 70), ImageListMemory::default())?;
+
+        let view: &dyn SceneAtlas = &atlas;
+        assert_eq!(view.dimensions(), [4, 2]);
+        assert_eq!(view.version(), (id, 1));
+        assert_eq!(view.row_span(2, 0, 2), (2, Some(&[40, 50, 60, 70, 0, 0, 0, 0][..])));
+        let mut visited = Vec::new();
+        view.visit_tiles(Some(0), &mut |origin, size| visited.push((origin, size)));
+        assert_eq!(visited, [([2, 0], [2, 2])]);
+        visited.clear();
+        view.visit_tiles(Some(1), &mut |origin, size| visited.push((origin, size)));
+        assert!(visited.is_empty());
+
+        let frozen = atlas.snapshot();
+        let gpu = frozen.gpu().clone();
+        let restored = VramOverflow::from_snapshot(&frozen);
+        assert_eq!(restored.gpu_version(), (gpu.0, gpu.1));
+        assert_eq!(restored.texture_updates.borrow().versions, gpu.2);
+        Ok(())
+    }
+
     #[test]
     fn immutable_overflow_tiles_use_cow_and_survive_live_tile_removal() -> Result<()> {
         let mut atlas = VramOverflow::new([2, 2], [2, 1]);
@@ -1255,15 +1285,41 @@ mod tests {
         atlas.set(0, 0, 0, Color::rgb(10, 20, 30), memory)?;
         atlas.set(1, 2, 0, Color::rgb(40, 50, 60), memory)?;
         let frozen = atlas.snapshot();
-        assert!(Arc::ptr_eq(&frozen.pixels[&0], &atlas.pixels[&0]));
+        assert!(Arc::ptr_eq(&frozen.pixels()[&0], &atlas.pixels[&0]));
         atlas.set(0, 0, 0, Color::rgb(10, 20, 30), memory)?;
-        assert!(Arc::ptr_eq(&frozen.pixels[&0], &atlas.pixels[&0]));
+        assert!(Arc::ptr_eq(&frozen.pixels()[&0], &atlas.pixels[&0]));
         atlas.set(0, 0, 0, Color::rgb(70, 80, 90), memory)?;
-        assert!(!Arc::ptr_eq(&frozen.pixels[&0], &atlas.pixels[&0]));
-        assert!(Arc::ptr_eq(&frozen.pixels[&1], &atlas.pixels[&1]));
+        assert!(!Arc::ptr_eq(&frozen.pixels()[&0], &atlas.pixels[&0]));
+        assert!(Arc::ptr_eq(&frozen.pixels()[&1], &atlas.pixels[&1]));
         atlas.remove_tile(1); drop(atlas);
         let observed = std::thread::spawn(move || [frozen.pixel(0, 0), frozen.pixel(2, 0)]).join().unwrap();
         assert_eq!(observed, [Some(Color::rgb(10, 20, 30)), Some(Color::rgb(40, 50, 60))]);
+        Ok(())
+    }
+
+    #[test]
+    fn scene_overflow_snapshot_preserves_16bit_quantization_and_offsets() -> Result<()> {
+        let mut target = Canvas::new(1, 1)?;
+        let mut overflow = None;
+        let mut state = CanvasNativeState {
+            initialized: true,
+            enabled: true,
+            active: true,
+            size: [1, 1],
+            tile: [2, 2],
+            grid: [2, 2],
+            tiles: vec![Some(Tile { depth: 16, dirty: false }); 4],
+            ..CanvasNativeState::default()
+        };
+        state.write_pixel(&mut target, &mut overflow, 2, 3, Color::rgba(0x1f, 0x2f, 0x3f, 0x4f))?;
+        state.write_pixel(&mut target, &mut overflow, 3, 3, Color::rgba(0xaf, 0xbf, 0xcf, 0xdf))?;
+
+        let frozen = overflow.as_ref().unwrap().snapshot();
+        assert_eq!(frozen.pixel(2, 3), Some(Color::rgba(0x11, 0x22, 0x33, 0x44)));
+        assert_eq!(frozen.pixel(3, 3), Some(Color::rgba(0xaa, 0xbb, 0xcc, 0xdd)));
+        assert_eq!(frozen.pixel(2, 2), Some(Color::TRANSPARENT));
+        assert_eq!(frozen.pixel(4, 3), None);
+        assert_eq!(VramOverflow::from_snapshot(&frozen).pixel(3, 3), frozen.pixel(3, 3));
         Ok(())
     }
 

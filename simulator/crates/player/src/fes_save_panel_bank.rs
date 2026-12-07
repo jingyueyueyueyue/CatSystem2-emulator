@@ -151,18 +151,19 @@ impl FesSavePanelStore {
             let field = cursor % fields;
             let column = init.columns[field].as_slice();
             let value = init.values[field].as_slice();
-            let layer = self.banks[key].layer.clone();
+            let panel = self.banks.get_mut(key).context("SAVEPANEL initializer bank is absent")?;
+            let layer = panel.layer.clone();
             if !crate::fes_driver::main_flow::initialize_field(runtime, driver, shared,
                 host.execution.text_encoding, &layer, b"SAVEPANEL", column, value)?
                 && !crate::fes_motion::initialize_field(host, view, runtime, driver, shared,
                     name, key.2, init.offset, field, column, value)? {
                 match column {
                     b"FILE" => {
-                        let filename = value.split(|&b| b == 0).next().unwrap();
+                        let filename = value.split(|&b| b == 0).next().unwrap_or_default();
                         if !filename.is_empty() {
                             ensure!(filename.len() <= 255, "SAVEPANEL FILE exceeds original capacity");
-                            self.banks.get_mut(key).unwrap().file = filename.to_vec();
-                            self.banks.get_mut(key).unwrap().dirty = true;
+                            panel.file = filename.to_vec();
+                            panel.dirty = true;
                         }
                     }
                     b"PL" => runtime.media.get_mut(&layer).context("SAVEPANEL IMAGE is absent")?
@@ -217,16 +218,16 @@ impl FesSavePanelStore {
             event.parameter()
         } else { target.clone() };
         let (name, raw_bank) = split_target(&target)?;
-        if !driver.adapter.object(name).is_some_and(|v| v.definition.kind_name == b"SAVEPANEL") {
-            return Ok(false);
-        }
+        let Some(bank_count) = driver.adapter.object(name)
+            .filter(|v| v.definition.kind_name == b"SAVEPANEL")
+            .map(|v| v.definition.bank_count) else { return Ok(false) };
         let Some(verb) = command.parameters.get(1).map(Vec::as_slice) else { return Ok(true) };
         if verb.eq_ignore_ascii_case(b"delete") {
             return Ok(false); // The shared graphics release also detaches list and motion state.
         }
         let mut bank = raw_bank.map(|text| driver.evaluate_parameter(text, command.context.current, shared)).transpose()?;
         if bank.is_none_or(|index| index == -1)
-            && driver.adapter.object(name).unwrap().definition.bank_count <= 1 { bank = Some(0); }
+            && bank_count <= 1 { bank = Some(0); }
         if verb == b"getsavestr" {
             let Some(bank) = bank.filter(|&bank| bank != -1) else { return Ok(true) };
             let Some(destination) = number(command, 2, driver, shared)? else { return Ok(true) };
@@ -296,7 +297,7 @@ impl FesSavePanelStore {
             let definition = cell::parse(command, driver, shared)?;
             if let Some((id, definition)) = definition {
                 for key in self.keys(view.id, name, bank) {
-                    let panel = self.banks.get_mut(&key).unwrap();
+                    let panel = self.banks.get_mut(&key).context("SAVEPANEL bank is absent")?;
                     ensure!(panel.cells.contains_key(&id) || panel.cells.len() < MAX_CELLS, "SAVEPANEL cell capacity exceeded");
                     panel.cells.insert(id, definition.clone());
                 }
@@ -307,7 +308,7 @@ impl FesSavePanelStore {
             let Some(id) = number(command, 2, driver, shared)? else { return Ok(true) };
             let Some(value) = number(command, 3, driver, shared)? else { return Ok(true) };
             for key in self.keys(view.id, name, bank) {
-                let panel = self.banks.get_mut(&key).unwrap();
+                let panel = self.banks.get_mut(&key).context("SAVEPANEL bank is absent")?;
                 if let Some(definition) = panel.cells.get_mut(&id) {
                     definition.put(0x60, value as u32);
                     if let Some(content) = panel.contents.get_mut(&id) { content.record.put(0x40, value as u32); }
@@ -325,7 +326,7 @@ impl FesSavePanelStore {
                     if first > last { continue; }
                     ensure!(last != i32::MAX && i64::from(last) - i64::from(first) < 1_000_000,
                         "SAVEPANEL dispid range exceeds original finite scan");
-                    let panel = self.banks.get_mut(key).unwrap();
+                    let panel = self.banks.get_mut(key).context("SAVEPANEL bank is absent")?;
                     for id in first..=last {
                         if enabled {
                             ensure!(panel.enabled.contains(&id) || panel.enabled.len() < MAX_CELLS, "SAVEPANEL enabled-cell capacity exceeded");
@@ -346,7 +347,7 @@ impl FesSavePanelStore {
             let Some(frame) = number(command, 5, driver, shared)? else { return Ok(true) };
             ensure!(command.parameters.len() <= 6, "SAVEPANEL cropped userfont rectangle needs its confirmed pixel consumer");
             for key in keys {
-                let panel = self.banks.get_mut(&key).unwrap();
+                let panel = self.banks.get_mut(&key).context("SAVEPANEL bank is absent")?;
                 ensure!(panel.cells.contains_key(&(id as u16 as i32)) || panel.cells.len() < MAX_CELLS,
                     "SAVEPANEL userfont cell capacity exceeded");
                 panel.cells.entry(id as u16 as i32).or_default();
@@ -361,7 +362,7 @@ impl FesSavePanelStore {
             let file = command.parameters.get(2).cloned().unwrap_or_default();
             ensure!(file.len() <= 255, "SAVEPANEL FILE exceeds original capacity");
             for key in keys {
-                let panel = self.banks.get_mut(&key).unwrap();
+                let panel = self.banks.get_mut(&key).context("SAVEPANEL bank is absent")?;
                 if !file.is_empty() { panel.file.clone_from(&file); panel.dirty = true; }
                 // IMAGE load evaluates its optional frame per bank. Panel
                 // composition reads its cell ids, not this inherited selector.
@@ -372,8 +373,9 @@ impl FesSavePanelStore {
         if matches!(verb, b"pos2" | b"size2") {
             if let Some(source) = command.parameters.get(2) {
                 for key in keys {
+                    let panel = self.banks.get(&key).context("SAVEPANEL bank is absent")?;
                     crate::fes_driver::main_flow::initialize_field(runtime, driver, shared,
-                        host.execution.text_encoding, &self.banks[&key].layer, b"SAVEPANEL",
+                        host.execution.text_encoding, &panel.layer, b"SAVEPANEL",
                         if verb == b"pos2" { b"POS2" } else { b"SIZE2" }, source)?;
                 }
             }
@@ -383,7 +385,8 @@ impl FesSavePanelStore {
             driver.evaluate_parameter(text, command.context.current, shared)).collect::<Result<Vec<_>>>()?;
         let values = if values.is_empty() && verb == b"disp" { vec![1] } else { values };
         for key in keys {
-            Self::property(runtime.media.get_mut(&self.banks[&key].layer)
+            let panel = self.banks.get(&key).context("SAVEPANEL bank is absent")?;
+            Self::property(runtime.media.get_mut(&panel.layer)
                 .context("SAVEPANEL property IMAGE is absent")?, verb, &values)?;
         }
         Ok(true)
@@ -405,7 +408,7 @@ impl FesSavePanelStore {
         runtime: &mut FesRuntime) -> Result<()> {
         let keys: Vec<_> = self.banks.keys().filter(|(owner, _, _)| *owner == view.id).cloned().collect();
         for key in keys {
-            let panel = self.banks.get_mut(&key).unwrap();
+            let panel = self.banks.get_mut(&key).context("SAVEPANEL bank is absent")?;
             pixels::update(panel, &mut self.sources, host, runtime)?;
         }
         Ok(())

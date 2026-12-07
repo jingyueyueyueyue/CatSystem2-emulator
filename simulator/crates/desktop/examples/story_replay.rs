@@ -91,6 +91,16 @@ impl OrdinaryExecutionProgress {
 }
 
 fn main() -> Result<()> {
+    std::thread::Builder::new()
+        .name("cs2-story-replay".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(replay_main)
+        .context("spawn story replay worker")?
+        .join()
+        .map_err(|_| anyhow::anyhow!("story replay worker panicked"))?
+}
+
+fn replay_main() -> Result<()> {
     let mut error_status = "scenario_error";
     let result = replay_command(&mut error_status);
     #[cfg(windows)]

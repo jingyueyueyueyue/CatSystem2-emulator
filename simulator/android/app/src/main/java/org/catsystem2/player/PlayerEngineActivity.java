@@ -1034,6 +1034,18 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
 
     private final Choreographer.FrameCallback presentVsync = this::onPresentVsync;
 
+    private static boolean isPresentVsyncDue(long nextVsyncNs, long vsyncNs) {
+        return nextVsyncNs <= 0 || vsyncNs >= nextVsyncNs - FRAME_PHASE_TOLERANCE_NS;
+    }
+
+    private static long advancePresentVsync(long nextVsyncNs, long vsyncNs) {
+        if (nextVsyncNs <= 0 || vsyncNs >= nextVsyncNs
+                && vsyncNs - nextVsyncNs >= FRAME_PERIOD_NS) {
+            return vsyncNs + FRAME_PERIOD_NS;
+        }
+        return nextVsyncNs + FRAME_PERIOD_NS;
+    }
+
     private void onPresentVsync(long vsyncNs) {
         long generation = queuedPresentGeneration;
         long handle = queuedPresentSession;
@@ -1043,14 +1055,13 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
             worker.post(() -> finishPresentation(generation, handle, target, -2, null));
             return;
         }
-        // Track the 60 Hz phase at faster refresh rates. Skip missed slots
-        // when there was no frame to present or the display was inactive.
-        if (vsyncNs + FRAME_PHASE_TOLERANCE_NS < nextPresentVsyncNs) {
+        // Track 60 Hz on faster panels and re-anchor initial or stale phases.
+        long nextVsyncNs = nextPresentVsyncNs;
+        if (!isPresentVsyncDue(nextVsyncNs, vsyncNs)) {
             Choreographer.getInstance().postFrameCallback(presentVsync);
             return;
         }
-        if (vsyncNs - nextPresentVsyncNs > FRAME_PERIOD_NS) nextPresentVsyncNs = vsyncNs;
-        nextPresentVsyncNs += FRAME_PERIOD_NS;
+        nextPresentVsyncNs = advancePresentVsync(nextVsyncNs, vsyncNs);
         queuedPresentSurface = null;
         presentFrame(generation, handle, target);
     }
@@ -3097,6 +3108,7 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
         generalStopped = false;
         applyGeneralCamouflage();
         paused = false;
+        if (presenter != null) presenter.post(() -> nextPresentVsyncNs = 0);
         restorePlaybackFocus();
         if (tweetHost != null) tweetHost.resumed();
         if (audioManager != null && audioFocus != null) {
@@ -3180,6 +3192,7 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
             renderSurface = !destroyed && width > 0 && height > 0
                 ? new RenderSurface(holder.getSurface()) : null;
         }
+        presenter.post(() -> nextPresentVsyncNs = 0);
         worker.post(this::scheduleFrame);
     }
 

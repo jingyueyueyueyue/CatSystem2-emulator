@@ -1,6 +1,7 @@
 //! Image-list history and ordered dirty tiles. Tile rectangles deliberately
 //! use the horizontal extent for their height, retaining overlapping rows.
 use super::{Layer, LoggingHost};
+use super::readback::{RenderRevision, VersionedFrame};
 use crate::fes_task_platform::ImageList;
 use anyhow::{Context, Result, bail};
 use cs2_renderer::{Canvas, FrameMetadata, ImageDrawOptions, Point, Rect, RgbaFrame};
@@ -44,6 +45,7 @@ pub(super) struct ListSurface {
     tiles: Vec<Tile>,
     history: BTreeMap<Key, History>,
     intermediate: BTreeMap<Key, Option<Rect>>,
+    readback: Option<VersionedFrame>,
 }
 
 impl ListSurface {
@@ -83,7 +85,7 @@ impl ListSurface {
             options: unoptions(&h.options)?, priority: h.priority, affine: h.options.affine,
         }))).collect::<Result<_>>()?;
         Ok(Self { size: s.size, tiles, history, intermediate: s.intermediate.iter()
-            .map(|(key, area)| (key.clone(), area.as_ref().map(unrect))).collect() })
+            .map(|(key, area)| (key.clone(), area.as_ref().map(unrect))).collect(), readback: None })
     }
 
     fn new(size: [u32; 2], tile: [u32; 2]) -> Result<Self> {
@@ -92,7 +94,7 @@ impl ListSurface {
         }
         if size.contains(&0) {
             return Ok(Self { size, tiles: Vec::new(), history: BTreeMap::new(),
-                intermediate: BTreeMap::new() });
+                intermediate: BTreeMap::new(), readback: None });
         }
         let columns = size[0].div_ceil(tile[0]);
         let rows = size[1].div_ceil(tile[1]);
@@ -121,6 +123,7 @@ impl ListSurface {
             tiles,
             history: BTreeMap::new(),
             intermediate: BTreeMap::new(),
+            readback: None,
         })
     }
 
@@ -134,6 +137,7 @@ impl ListSurface {
         let replacement = Self::new(size, tile)?;
         self.size = replacement.size;
         self.tiles = replacement.tiles;
+        self.readback = None;
         Ok(())
     }
 
@@ -432,6 +436,9 @@ fn compose_inner(
         }
         return Ok(());
     }
+    let previous_readback = surface.readback.as_ref().and_then(|snapshot| snapshot.revision(old));
+    #[cfg(not(all(feature = "gpu-raster", any(windows, target_os = "android"))))]
+    let _ = previous_readback;
     let list_detail = crate::perf_detail::ListRaster::begin(id, surface.size, areas.len());
     if areas.is_empty() && canonical {
         // A forced submit may need existing pixels even when there is nothing to draw.
@@ -442,84 +449,131 @@ fn compose_inner(
         list_detail.end_stage(1);
         list_detail.end_stage(2);
     } else {
+        surface.readback = None;
         // Keep the authoritative list allocation in place for partial redraws
         // when no other wrapper or retained projection can observe it.
         let dirty_pixels: u64 = areas.iter().map(|r| u64::from(r.width) * u64::from(r.height)).sum();
         let pixels = u64::from(surface.size[0]) * u64::from(surface.size[1]);
         let cleared = covers_surface(&areas, surface.size);
         let clear_only = cleared && list.layers.is_empty();
-        let reused = if canonical && unaliased && (clear_only || (!cleared && dirty_pixels <= pixels / 4)) {
-            match host.scene.image_handles.remove(&handle).context("image-list output disappeared")?.try_into_canvas() {
-                Ok(canvas) => Some(canvas),
-                Err(frame) => {
-                    host.scene.image_handles.insert(handle, frame);
-                    None
-                }
-            }
+        let mut rendered_revision = None;
+        #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
+        let local_previous = {
+            let exact_submit = !submit || host.scene.canvas.as_deref().is_some_and(|target| {
+                let tile = host.data_services.canvas_native.tile_size();
+                local_submit_is_32_bit(
+                    [target.width(), target.height()], tile, offset, &areas,
+                    |index| host.data_services.canvas_native.tile_bit_depth(index),
+                )
+            });
+            previous_readback.filter(|_| {
+                !cleared && !forced && clip.is_none() && canonical && unaliased && exact_submit
+                    && host.data_services.planes.vram_overflow.is_none()
+            })
+        };
+        #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
+        let local_completed = if let Some(previous) = local_previous {
+            list_detail.end_stage(0);
+            let rendered = draw_list_layers_local(host, id, list, &areas, old, previous);
+            list_detail.end_stage(1);
+            rendered?
         } else {
             None
         };
-        let reused_storage = reused.is_some();
-        let mut canvas = match reused {
-            Some(mut canvas) => {
-                if clear_only {
-                    canvas.try_pixels_mut()?.fill(0);
+        #[cfg(not(all(feature = "gpu-raster", any(windows, target_os = "android"))))]
+        let local_completed: Option<(RgbaFrame, RenderRevision)> = None;
+        if local_completed.is_none() {
+            let reused = if canonical && unaliased && (clear_only || (!cleared && dirty_pixels <= pixels / 4)) {
+                match host.scene.image_handles.remove(&handle).context("image-list output disappeared")?.try_into_canvas() {
+                    Ok(canvas) => Some(canvas),
+                    Err(frame) => {
+                        host.scene.image_handles.insert(handle, frame);
+                        None
+                    }
                 }
-                canvas
-            }
-            None if cleared => Canvas::new(surface.size[0], surface.size[1])?,
-            None => {
-                let old = &host.scene.image_handles[&handle];
-                if same_size {
-                    let source = old.pixels();
-                    let mut pixels = Vec::new();
-                    pixels.try_reserve_exact(source.len()).context("allocate image-list redraw buffer")?;
-                    pixels.extend_from_slice(source);
-                    Canvas::from_rgba8(surface.size[0], surface.size[1], pixels)?
-                } else {
-                    let mut canvas = Canvas::new(surface.size[0], surface.size[1])?;
-                    canvas.copy_frame(old, &ImageDrawOptions::new(Point::new(0, 0)))?;
+            } else {
+                None
+            };
+            let reused_storage = reused.is_some();
+            let mut canvas = match reused {
+                Some(mut canvas) => {
+                    if clear_only {
+                        canvas.try_pixels_mut()?.fill(0);
+                    }
                     canvas
                 }
-            }
-        };
-        let previous = (reused_storage && !clear_only).then(|| save_dirty_pixels(&canvas, &areas)).transpose()?;
-        if !cleared {
-            for area in &areas {
-                for range in pixel_rows(canvas.width(), *area) {
-                    canvas.try_pixels_mut()?[range].fill(0);
+                None if cleared => Canvas::new(surface.size[0], surface.size[1])?,
+                None => {
+                    let old = &host.scene.image_handles[&handle];
+                    if same_size {
+                        let source = old.pixels();
+                        let mut pixels = Vec::new();
+                        pixels.try_reserve_exact(source.len()).context("allocate image-list redraw buffer")?;
+                        pixels.extend_from_slice(source);
+                        Canvas::from_rgba8(surface.size[0], surface.size[1], pixels)?
+                    } else {
+                        let mut canvas = Canvas::new(surface.size[0], surface.size[1])?;
+                        canvas.copy_frame(old, &ImageDrawOptions::new(Point::new(0, 0)))?;
+                        canvas
+                    }
+                }
+            };
+            let previous = (reused_storage && !clear_only).then(|| save_dirty_pixels(&canvas, &areas)).transpose()?;
+            if !cleared {
+                for area in &areas {
+                    for range in pixel_rows(canvas.width(), *area) {
+                        canvas.try_pixels_mut()?[range].fill(0);
+                    }
                 }
             }
-        }
-        list_detail.end_stage(0);
-        // A fully covered empty list has no draw that could fail after
-        // clearing the reclaimed buffer, so it needs no rollback copy.
-        let rendered = if clear_only { Ok(false) } else {
-            draw_list_layers(host, id, list, &areas, &mut canvas, cleared)
-        };
-        list_detail.end_stage(1);
-        if reused_storage {
-            if rendered.is_err() && let Some(previous) = previous {
-                restore_dirty_pixels(&mut canvas, &areas, &previous)?;
+            list_detail.end_stage(0);
+            // A fully covered empty list has no draw that could fail after
+            // clearing the reclaimed buffer, so it needs no rollback copy.
+            let rendered = if clear_only { Ok(false) } else {
+                draw_list_layers(host, id, list, &areas, &mut canvas, cleared, &mut rendered_revision)
+            };
+            list_detail.end_stage(1);
+            if reused_storage {
+                if rendered.is_err() && let Some(previous) = previous {
+                    restore_dirty_pixels(&mut canvas, &areas, &previous)?;
+                }
+                // List GPU groups explicitly request CpuPixels and complete their
+                // readback before committing to this canvas. Reclaimed list data
+                // therefore keeps the CPU-only ownership/rollback contract here.
+                let frame = canvas.try_into_frame()?;
+                let snapshot = if matches!(&rendered, Ok(true)) {
+                    rendered_revision.map(|revision| VersionedFrame::new(&frame, revision))
+                } else {
+                    None
+                };
+                #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
+                if matches!(rendered, Ok(true)) { crate::gpu_raster::retain_rasterized_frame(&frame); }
+                host.scene.image_handles.insert(handle, frame);
+                surface.readback = snapshot;
+                rendered?;
+            } else {
+                let gpu = rendered?;
+                let frame = canvas.try_into_frame()?;
+                let snapshot = if gpu {
+                    rendered_revision.map(|revision| VersionedFrame::new(&frame, revision))
+                } else {
+                    None
+                };
+                #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
+                if gpu { crate::gpu_raster::retain_rasterized_frame(&frame); }
+                #[cfg(not(all(feature = "gpu-raster", any(windows, target_os = "android"))))]
+                let _ = gpu;
+                host.replace_image_wrapper_pixels(handle, frame)?;
+                surface.readback = snapshot;
             }
-            // List GPU groups explicitly request CpuPixels and complete their
-            // readback before committing to this canvas. Reclaimed list data
-            // therefore keeps the CPU-only ownership/rollback contract here.
-            let frame = canvas.try_into_frame()?;
-            #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
-            if matches!(rendered, Ok(true)) { crate::gpu_raster::retain_rasterized_frame(&frame); }
-            host.scene.image_handles.insert(handle, frame);
-            rendered?;
-        } else {
-            let gpu = rendered?;
-            let frame = canvas.try_into_frame()?;
-            #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
-            if gpu { crate::gpu_raster::retain_rasterized_frame(&frame); }
-            #[cfg(not(all(feature = "gpu-raster", any(windows, target_os = "android"))))]
-            let _ = gpu;
-            host.replace_image_wrapper_pixels(handle, frame)?;
+            list_detail.end_stage(2);
         }
-        list_detail.end_stage(2);
+        if let Some((frame, revision)) = local_completed {
+            let snapshot = VersionedFrame::new(&frame, revision);
+            host.replace_image_wrapper_pixels(handle, frame)?;
+            surface.readback = Some(snapshot);
+            list_detail.end_stage(2);
+        }
     }
     if submit {
         let output = &host.scene.image_handles[&handle];
@@ -565,6 +619,34 @@ fn compose_inner(
             .force = false;
     }
     Ok(())
+}
+
+fn local_submit_is_32_bit(
+    target: [u32; 2], tile: Option<[u32; 2]>, offset: [i32; 2], areas: &[Rect],
+    mut tile_depth: impl FnMut(usize) -> Option<u32>,
+) -> bool {
+    for area in areas {
+        if area.width == 0 || area.height == 0 { return false; }
+        let left = i64::from(area.x) + i64::from(offset[0]);
+        let top = i64::from(area.y) + i64::from(offset[1]);
+        let right = left + i64::from(area.width);
+        let bottom = top + i64::from(area.height);
+        if left < 0 || top < 0 || right > i64::from(target[0]) || bottom > i64::from(target[1]) {
+            return false;
+        }
+        let Some(tile) = tile else { continue };
+        if tile.contains(&0) { return false; }
+        let grid = [target[0].div_ceil(tile[0]), target[1].div_ceil(tile[1])];
+        for row in top as u32 / tile[1]..=(bottom - 1) as u32 / tile[1] {
+            for column in left as u32 / tile[0]..=(right - 1) as u32 / tile[0] {
+                if row >= grid[1] || column >= grid[0] { return false; }
+                let flat = u64::from(row) * u64::from(grid[0]) + u64::from(column);
+                let Some(index) = usize::try_from(flat).ok() else { return false };
+                if tile_depth(index) != Some(32) { return false; }
+            }
+        }
+    }
+    true
 }
 
 /// Consecutive tile rows may overlap vertically. The current clips must
@@ -621,14 +703,14 @@ fn restore_dirty_pixels(canvas: &mut Canvas, areas: &[Rect], mut saved: &[u8]) -
     Ok(())
 }
 
-fn draw_list_layers(
-    host: &LoggingHost<'_>, id: u32, list: &ImageList, areas: &[Rect], canvas: &mut Canvas, cleared: bool,
-) -> Result<bool> {
+type OrderedLayers<'a> = Vec<(&'a Key, &'a Layer, Vec<Rect>)>;
+
+fn ordered_layers<'a>(list: &'a ImageList, areas: &[Rect]) -> OrderedLayers<'a> {
     let mut layers: Vec<_> = list.layers.iter().collect();
     layers.sort_by(|(ak, a), (bk, b)| {
         a.priority.cmp(&b.priority).then_with(|| super::compare_keys(ak, bk))
     });
-    let layers: Vec<_> = layers.into_iter().map(|(key, layer)| {
+    layers.into_iter().map(|(key, layer)| {
         let clips: Vec<_> = areas.iter().filter_map(|area| {
             match layer.options.clip {
                 Some(clip) => intersection(*area, clip),
@@ -636,16 +718,28 @@ fn draw_list_layers(
             }
         }).collect();
         (key, layer, clips)
-    }).collect();
+    }).collect()
+}
+
+fn draw_list_layers(
+    host: &LoggingHost<'_>, id: u32, list: &ImageList, areas: &[Rect], canvas: &mut Canvas,
+    cleared: bool, completed_revision: &mut Option<RenderRevision>,
+) -> Result<bool> {
+    let layers = ordered_layers(list, areas);
+    *completed_revision = None;
     #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
     if crate::gpu_raster::available() {
         let mut jobs = Vec::new();
         let mut start = 0;
+        let mut last_revision = None;
         for (index, (key, layer, clips)) in layers.iter().enumerate() {
             let previous_jobs = jobs.len();
             if !super::append_layer_jobs(host, id, key, layer, clips, &mut jobs) {
                 jobs.truncate(previous_jobs);
-                if !draw_list_group(canvas, &jobs, cleared && start == 0) {
+                let (gpu, revision) = draw_list_group(canvas, &jobs, cleared && start == 0);
+                if gpu {
+                    last_revision = revision;
+                } else {
                     draw_list_layers_fallback(host, id, &layers[start..index], canvas)?;
                 }
                 draw_list_layers_fallback(host, id, &layers[index..=index], canvas)?;
@@ -653,10 +747,13 @@ fn draw_list_layers(
                 start = index + 1;
             }
         }
-        let gpu = draw_list_group(canvas, &jobs, cleared && start == 0);
-        if !gpu {
+        let (gpu, revision) = draw_list_group(canvas, &jobs, cleared && start == 0);
+        if gpu {
+            last_revision = revision;
+        } else {
             draw_list_layers_fallback(host, id, &layers[start..], canvas)?;
         }
+        if gpu && start == 0 { *completed_revision = last_revision; }
         return Ok(gpu && start == 0);
     }
     let _ = cleared;
@@ -665,11 +762,41 @@ fn draw_list_layers(
 }
 
 #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
-fn draw_list_group(canvas: &mut Canvas, jobs: &[crate::gpu_raster::RasterJob<'_>], cleared: bool) -> bool {
+fn draw_list_group(
+    canvas: &mut Canvas, jobs: &[crate::gpu_raster::RasterJob<'_>], cleared: bool,
+) -> (bool, Option<RenderRevision>) {
     // A list of bare copies already has a contiguous CPU read/write path.
     // Keep copies in a GPU batch only when it also does actual pixel blending.
-    jobs.iter().any(|job| !matches!(job.operation, crate::gpu_raster::Draw::Copy { .. }))
-        && crate::gpu_raster::draw_list_group(canvas, jobs, cleared)
+    if jobs.iter().any(|job| !matches!(job.operation, crate::gpu_raster::Draw::Copy { .. })) {
+        crate::gpu_raster::draw_list_group(canvas, jobs, cleared)
+    } else {
+        (false, None)
+    }
+}
+
+#[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
+fn draw_list_layers_local(
+    host: &LoggingHost<'_>, id: u32, list: &ImageList, areas: &[Rect], old: &RgbaFrame,
+    previous: RenderRevision,
+) -> Result<Option<(RgbaFrame, RenderRevision)>> {
+    let layers = ordered_layers(list, areas);
+    let mut jobs = Vec::new();
+    for (key, layer, clips) in &layers {
+        if !super::append_layer_jobs(host, id, key, layer, clips, &mut jobs) {
+            return Ok(None);
+        }
+    }
+    if jobs.is_empty() || jobs.iter().all(|job| matches!(job.operation, crate::gpu_raster::Draw::Copy { .. })) {
+        return Ok(None);
+    }
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(old.pixels().len()).context("allocate local image-list snapshot")?;
+    pixels.extend_from_slice(old.pixels());
+    let mut canvas = Canvas::from_rgba8(old.width(), old.height(), pixels)?;
+    let Some(revision) = crate::gpu_raster::draw_list_group_local(&mut canvas, areas, &jobs, previous)? else {
+        return Ok(None);
+    };
+    Ok(Some((canvas.try_into_frame()?, revision)))
 }
 
 fn draw_list_layers_fallback(
@@ -689,6 +816,24 @@ fn draw_list_layers_fallback(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_submit_rejects_16_bit_missing_and_sparse_overflow_tiles() {
+        let depths = [Some(32), Some(16), None, Some(32)];
+        let allowed = |area, tile| local_submit_is_32_bit(
+            [8, 4], tile, [0; 2], &[area], |index| depths[index],
+        );
+        assert!(allowed(Rect::new(0, 0, 4, 2), Some([4, 2])));
+        assert!(!allowed(Rect::new(4, 0, 4, 2), Some([4, 2])), "16-bit quantization stays on the general path");
+        assert!(!allowed(Rect::new(0, 2, 4, 2), Some([4, 2])), "missing storage is not provably local");
+        assert!(allowed(Rect::new(4, 2, 4, 2), Some([4, 2])));
+        assert!(!allowed(Rect::new(7, 3, 2, 1), Some([4, 2])), "outside pixels may allocate sparse overflow");
+        assert!(!allowed(Rect::new(0, 0, 1, 1), Some([0, 2])));
+        assert!(allowed(Rect::new(0, 0, 8, 4), None));
+        assert!(!local_submit_is_32_bit(
+            [8, 4], None, [-1, 0], &[Rect::new(0, 0, 1, 1)], |_| Some(32),
+        ));
+    }
 
     #[test]
     fn overlapping_tile_rows_cover_the_list_without_gaps() -> Result<()> {

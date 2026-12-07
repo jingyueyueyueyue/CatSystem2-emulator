@@ -8,12 +8,12 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result as HostResult, bail};
-use cs2_renderer::{BlendMode, Canvas, Color, Rect, RgbaFrame};
+use cs2_renderer::{BlendMode, Canvas, Color, Rect, RgbaFrame, ScenePlane};
 use cs2_runtime::TaskCommand;
 use cs2_runtime::engine_identity_quirks::ReviewedEngine;
 use cs2_script::{NativeReturn, Result, ScriptError, Vm};
 
-use super::canvas_native::{VramOverflow, VramOverflowSnapshot};
+use super::canvas_native::VramOverflow;
 #[cfg(test)]
 use super::css_model::SHA as TSUNABAN_SHA;
 use super::movie_plane::PlaneCamera;
@@ -2212,85 +2212,81 @@ pub(super) fn draw_plane_with_view(
     Ok(true)
 }
 
-/// Geometry and immutable source retained at the logic/render boundary. No
-/// task table, mutable plane service, camera or VM is consulted when drawing.
-pub(super) struct ScenePlane {
-    overflow: Option<VramOverflowSnapshot>,
-    vertices: [[f64; 6]; 4],
-    source: Option<RgbaFrame>,
-    argb: u32,
-    clip: Option<Rect>,
-    blend: BlendMode,
-}
-
 pub(super) fn capture_scene_plane(
     node: &SceneNode, services: &PlaneServices, canvas_source: Option<&RgbaFrame>,
     cameras: &BTreeMap<u32, PlaneCamera>, projection: &MoviePlaneProjection,
 ) -> HostResult<Option<ScenePlane>> {
     Ok(prepare_plane_geometry(node, services, canvas_source, cameras, projection)?
-        .map(|plane| ScenePlane { overflow: plane.source.and(services.vram_overflow.as_ref()).map(VramOverflow::snapshot),
-            vertices: plane.vertices, source: plane.source.cloned(),
-            argb: plane.argb, clip: plane.clip, blend: plane.blend }))
+        .map(|plane| {
+            let overflow = plane.source.and(services.vram_overflow.as_ref()).map(VramOverflow::snapshot);
+            ScenePlane::new(plane.vertices, plane.source.cloned(), plane.argb, plane.clip, plane.blend, overflow)
+        }))
 }
 
-impl ScenePlane {
-    fn draw(&self, canvas: &mut Canvas) -> HostResult<()> {
-        let overflow = self.overflow.as_ref().map(VramOverflow::from_snapshot);
-        let overflow = overflow.as_ref();
-        if let Some(source) = &self.source
-            && self.argb & 0x00ff_ffff == 0x00ff_ffff
-            && draw_unit_canvas_plane(canvas, source, overflow, self.vertices, self.clip,
-                (self.argb >> 24) as u8, self.blend)?
-        { return Ok(()); }
-        let polygons = plane_polygons(self.vertices);
-        #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
-        if draw_gpu_triangles(canvas, self.source.as_ref(), overflow, plane_triangles(&polygons),
-            self.argb, self.clip, self.blend)
-        { return Ok(()); }
-        canvas.try_pixels()?;
-        for triangle in plane_triangles(&polygons) {
-            raster_triangle(canvas, triangle, self.argb, self.source.as_ref(), overflow,
-                self.clip, self.blend)?;
-        }
-        Ok(())
+fn draw_scene_plane(plane: &ScenePlane, canvas: &mut Canvas) -> HostResult<()> {
+    let overflow = plane.overflow().map(VramOverflow::from_snapshot);
+    let overflow = overflow.as_ref();
+    let vertices = *plane.vertices();
+    let argb = plane.argb();
+    let clip = plane.clip();
+    let blend = plane.blend();
+    if let Some(source) = plane.source()
+        && argb & 0x00ff_ffff == 0x00ff_ffff
+        && draw_unit_canvas_plane(canvas, source, overflow, vertices, clip,
+            (argb >> 24) as u8, blend)?
+    { return Ok(()); }
+    let polygons = plane_polygons(vertices);
+    #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
+    if draw_gpu_triangles(canvas, plane.source(), overflow, plane_triangles(&polygons),
+        argb, clip, blend)
+    { return Ok(()); }
+    canvas.try_pixels()?;
+    for triangle in plane_triangles(&polygons) {
+        raster_triangle(canvas, triangle, argb, plane.source(), overflow, clip, blend)?;
     }
+    Ok(())
 }
 
 /// Preserve contiguous plane batching after ownership moves to the renderer.
 pub(super) fn draw_scene_planes(canvas: &mut Canvas, planes: &[ScenePlane]) -> HostResult<()> {
     #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
     if gpu_scene_planes(canvas, planes) { return Ok(()); }
-    for plane in planes { plane.draw(canvas)?; }
+    for plane in planes { draw_scene_plane(plane, canvas)?; }
     Ok(())
 }
 
 #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
 fn gpu_scene_planes(canvas: &mut Canvas, planes: &[ScenePlane]) -> bool {
     if !super::gpu_raster::available() { return false; }
-    let overflow: Vec<_> = planes.iter().map(|plane| plane.overflow.as_ref().map(VramOverflow::from_snapshot)).collect();
+    let overflow: Vec<_> = planes.iter().map(|plane| plane.overflow().map(VramOverflow::from_snapshot)).collect();
     let mut prepared = Vec::new();
     for (plane, overflow) in planes.iter().zip(&overflow) {
         let overflow = overflow.as_ref();
-        if let Some(source) = &plane.source
-            && plane.argb & 0x00ff_ffff == 0x00ff_ffff
+        let source = plane.source();
+        let argb = plane.argb();
+        let clip = plane.clip();
+        let blend = plane.blend();
+        let vertices = *plane.vertices();
+        if let Some(source) = source
+            && argb & 0x00ff_ffff == 0x00ff_ffff
             && let Some(span) = unit_plane_span([canvas.width(), canvas.height()], source,
-                overflow.is_some(), plane.vertices, plane.clip, (plane.argb >> 24) as u8)
+                overflow.is_some(), vertices, clip, (argb >> 24) as u8)
         {
             if let Some(span) = span {
                 let Some(job) = GpuPlane::from_span(source, overflow, &span,
-                    (plane.argb >> 24) as u8, plane.blend) else { return false; };
+                    (argb >> 24) as u8, blend) else { return false; };
                 prepared.push(job);
             }
             continue;
         }
-        if plane.source.is_some() && !super::gpu_raster::textured_planes_requested() { return false; }
-        let polygons = plane_polygons(plane.vertices);
-        let prepared_plane = if plane.source.is_some() {
-            prepare_gpu_plane([canvas.width(), canvas.height()], plane.source.as_ref(), overflow,
-                plane_triangles(&polygons), plane.argb, plane.clip, plane.blend)
+        if source.is_some() && !super::gpu_raster::textured_planes_requested() { return false; }
+        let polygons = plane_polygons(vertices);
+        let prepared_plane = if source.is_some() {
+            prepare_gpu_plane([canvas.width(), canvas.height()], source, overflow,
+                plane_triangles(&polygons), argb, clip, blend)
         } else {
             prepare_gpu_triangles([canvas.width(), canvas.height()], plane_triangles(&polygons),
-                plane.argb, plane.clip, plane.blend)
+                argb, clip, blend)
         };
         match prepared_plane {
             Some(Some(job)) => prepared.push(job),
@@ -2945,7 +2941,7 @@ fn multiply_unit_plane_span(input: &[u8], output: &mut [u8], opacity: u8) {
 struct GpuPlane<'a> {
     rect: super::gpu_raster::RasterRect,
     source: Option<RgbaFrame>,
-    atlas: Option<Option<&'a VramOverflow>>,
+    atlas: Option<Option<&'a dyn cs2_renderer::SceneAtlas>>,
     kind: GpuPlaneKind,
 }
 
@@ -2966,7 +2962,8 @@ impl<'a> GpuPlane<'a> {
         let viewport_only = span.in_frame
             && source.width().max(source.height()) <= wgpu::Limits::downlevel_defaults().max_texture_dimension_2d
             && !std::env::var_os("CS2_GPU_VIEWPORT_PLANES").is_some_and(|value| value == "0");
-        let atlas = (!viewport_only && super::gpu_raster::can_use_atlas(source, overflow)).then_some(overflow);
+        let atlas = (!viewport_only && super::gpu_raster::can_use_atlas(source, overflow.map(|atlas| atlas as &dyn cs2_renderer::SceneAtlas)))
+            .then_some(overflow.map(|atlas| atlas as &dyn cs2_renderer::SceneAtlas));
         let (frame, source_origin) = if span.in_frame || atlas.is_some() {
             (source.clone(), span.sample)
         } else {
@@ -3039,8 +3036,8 @@ fn prepare_gpu_plane<'a>(
     };
     if let Some(source) = source {
         if overflow.is_some() {
-            if !super::gpu_raster::can_use_atlas(source, overflow) { return None; }
-            plane.atlas = Some(overflow);
+            if !super::gpu_raster::can_use_atlas(source, overflow.map(|atlas| atlas as &dyn cs2_renderer::SceneAtlas)) { return None; }
+            plane.atlas = Some(overflow.map(|atlas| atlas as &dyn cs2_renderer::SceneAtlas));
         }
         plane.source = Some(source.clone());
     }
@@ -3280,6 +3277,30 @@ fn raster_triangle_region(
 #[cfg(test)]
 mod unit_canvas_plane_tests {
     use super::*;
+
+    #[test]
+    fn scene_plane_draws_renderer_owned_overflow_pixels() -> HostResult<()> {
+        let source = RgbaFrame::from_rgba8(1, 1, vec![10, 20, 30, 255])?;
+        let overflow = cs2_renderer::SceneOverflowSnapshot::new(
+            [1, 1],
+            [2, 1],
+            [(1, std::sync::Arc::new(vec![40, 50, 60, 255]))].into(),
+            #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
+            (91, 7, [(1, 7)].into()),
+        );
+        let vertices = [
+            [0., 0., 0., 1., 0., 0.],
+            [2., 0., 0., 1., 2., 0.],
+            [0., 1., 0., 1., 0., 1.],
+            [2., 1., 0., 1., 2., 1.],
+        ];
+        let plane = ScenePlane::new(vertices, Some(source), 0xffff_ffff, None,
+            BlendMode::SourceOver, Some(overflow));
+        let mut canvas = Canvas::new(2, 1)?;
+        draw_scene_planes(&mut canvas, &[plane])?;
+        assert_eq!(canvas.pixels(), [10, 20, 30, 255, 40, 50, 60, 255]);
+        Ok(())
+    }
 
     #[test]
     fn large_textured_triangle_matches_serial_strips() -> HostResult<()> {

@@ -5,7 +5,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result};
-use cs2_renderer::{Canvas, Color, RgbaFrame};
+use cs2_renderer::{Canvas, Color, RgbaFrame, ScenePlane};
 
 use super::{HeadlessPlayer, emote_native, fes_text, message_backend, particle_native,
     particle_render, particle_vm, plane_native, scene_compositor, scene_snapshot::SceneSnapshot};
@@ -13,7 +13,7 @@ use super::{HeadlessPlayer, emote_native, fes_text, message_backend, particle_na
 struct SceneDraw { depth: f32, command: SceneCommand }
 
 enum SceneCommand {
-    Planes(Vec<plane_native::ScenePlane>),
+    Planes(Vec<ScenePlane>),
     Text(fes_text::FesTextProjection),
     Message(message_backend::MessagePlaneSnapshot),
     Particle { snapshot: particle_vm::ParticleRenderSnapshot, texture: Option<RgbaFrame>,

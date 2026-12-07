@@ -2112,7 +2112,7 @@ pub(super) fn prepare_projection(
         None,
         None,
     )?;
-    let frame = RgbaFrame::from_rgba8(list.size[0], list.size[1], canvas.pixels().to_vec())?;
+    let frame = canvas.try_into_frame()?;
     let mut projected = ImageDrawOptions::new(Point::new(0, 0));
     projected.opacity = list_opacity;
     Ok((frame, projected))

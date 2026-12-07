@@ -1228,7 +1228,7 @@ def concrete_service_dispatches(source: RustSource, blobs: dict[str, bytes]) -> 
                 require(module, "draw", ("raster(canvas, &self.quads)",))
             else:
                 require(module, "draw_scene_task", ("self.sync", ".draw_task", "raster", "submitted_pixels"))
-            require(module, "raster", ("q.resource", ".textures", "sample(texture", "canvas.pixels_mut", "blend(dest", "q.zwrite", "depth[pixel]"))
+            require(module, "raster", ("q.resource", ".textures", "sample(texture", "canvas.try_pixels()", "canvas.try_pixels_mut()", "blend(dest", "q.zwrite", "depth[pixel]"))
             require(runtime, "draw_task", ("self.advance_frame", "self.plays.values", "project", "quads.push"))
             parse_body, _ = require(format_source, "parse", ("r.paths", "textures"))
             if "r.node" in rust_mask(parse_body):

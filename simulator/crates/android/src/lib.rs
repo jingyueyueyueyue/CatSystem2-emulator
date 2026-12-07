@@ -117,8 +117,17 @@ impl PresentationFrame {
     }
 }
 
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum PresentationPolicy {
+    #[default]
+    Latest,
+    BoundedFifo1,
+}
+
 #[derive(Default)]
 struct FrameOutput {
+    // The latest frame remains available for retry and Surface reconstruction.
+    // In FIFO mode, older is its single earlier, unacquired predecessor.
     latest: Option<Arc<PresentationFrame>>,
     older: Option<Arc<PresentationFrame>>,
     acquired_revision: u64,
@@ -126,13 +135,28 @@ struct FrameOutput {
 }
 
 impl FrameOutput {
-    fn publish(&mut self, frame: Arc<PresentationFrame>, allow_fifo: bool) -> [Option<Arc<PresentationFrame>>; 2] {
+    fn fifo_compatible(previous: &PresentationFrame, next: &PresentationFrame) -> bool {
+        !previous.frame.needs_presentation_acknowledgement()
+            && !next.frame.needs_presentation_acknowledgement()
+            && previous.frame.size() == next.frame.size()
+            && previous.device_revision.is_some() == next.device_revision.is_some()
+            && match (previous.device_revision, next.device_revision) {
+                (Some(old), Some(new)) => old != new,
+                _ => previous.frame.content_revision() != next.frame.content_revision(),
+            }
+            && previous.matches_current_device()
+    }
+
+    fn publish(&mut self, frame: Arc<PresentationFrame>, policy: PresentationPolicy) -> [Option<Arc<PresentationFrame>>; 2] {
+        let preserve_order = policy == PresentationPolicy::BoundedFifo1
+            && self.inputs.is_empty()
+            && self.latest.as_ref().is_some_and(|previous| Self::fifo_compatible(previous, frame.as_ref()));
         let previous = self.latest.replace(frame);
-        if !allow_fifo {
+        if !preserve_order {
             return [self.older.take(), previous];
         }
-        // Keep one unpublished successor between a producer burst and the
-        // next display callback. Resize/retry can still replay the latest.
+        // Retain one unacquired predecessor and the newest successor. Once
+        // both slots are occupied, only the successor is coalesced.
         if self.older.is_none() && previous.as_ref().is_some_and(|frame| frame.revision > self.acquired_revision) {
             self.older = previous;
             return [None, None];
@@ -162,6 +186,14 @@ fn presentation_fifo_enabled() -> bool {
     }
     #[cfg(not(target_os = "android"))]
     { false }
+}
+
+fn requested_presentation_policy(fast_forward: bool) -> PresentationPolicy {
+    if presentation_fifo_enabled() && !fast_forward {
+        PresentationPolicy::BoundedFifo1
+    } else {
+        PresentationPolicy::Latest
+    }
 }
 
 fn discard_older_presentation(id: u64) {
@@ -1257,20 +1289,7 @@ pub extern "C" fn cs2_android_publish_frame(id: u64, revision: u64) -> i32 {
         let player = sessions.players.get_mut(&id).ok_or("Android session is absent")?;
         let frame = player.host_presentation_frame();
         let device_revision = player.host_device_frame_revision();
-        let previous = sessions.published_frames.get(&id);
-        let allow_fifo = presentation_fifo_enabled()
-            && !player.host_fast_forward_active()
-            && !frame.needs_presentation_acknowledgement()
-            && previous.is_some_and(|previous| {
-                !previous.frame.needs_presentation_acknowledgement()
-                    && previous.frame.size() == frame.size()
-                    && previous.device_revision.is_some() == device_revision.is_some()
-                    && match (previous.device_revision, device_revision) {
-                        (Some(old), Some(new)) => old != new,
-                        _ => previous.frame.content_revision() != frame.content_revision(),
-                    }
-                    && previous.matches_current_device()
-            });
+        let policy = requested_presentation_policy(player.host_fast_forward_active());
         let [width, height] = frame.size();
         if u64::from(width) * u64::from(height) * 4 > 512 * 1024 * 1024 {
             return Err("Android frame exceeds its size limit".into());
@@ -1285,7 +1304,7 @@ pub extern "C" fn cs2_android_publish_frame(id: u64, revision: u64) -> i32 {
             let mut output = FRAME_OUTPUT.lock().map_err(|_| "Android frame mailbox is poisoned")?;
             let output = output.entry(id).or_default();
             let overflow = append_presentation_inputs(&mut output.inputs, inputs);
-            let old = output.publish(published, allow_fifo && output.inputs.is_empty());
+            let old = output.publish(published, policy);
             (old, overflow)
         };
         drop(old);
@@ -1433,28 +1452,66 @@ pub extern "C" fn cs2_android_last_error() -> *const c_char {
 mod frame_tests {
     use super::*;
 
-    #[test]
-    fn presentation_fifo_keeps_one_unacquired_frame_and_latest_replay() -> Result<(), Box<dyn std::error::Error>> {
-        let root = std::env::temp_dir().join(format!("cs2-presentation-fifo-{}", std::process::id()));
+    fn player(name: &str) -> Result<HeadlessPlayer, Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("cs2-presentation-{name}-{}", std::process::id()));
         std::fs::create_dir(&root)?;
         let player = HeadlessPlayer::open_with_save_root(&root, root.join("profile"));
         std::fs::remove_dir(&root)?;
-        let mut player = player?;
+        Ok(player?)
+    }
+
+    fn publish(
+        player: &mut HeadlessPlayer, output: &mut FrameOutput, revision: u64,
+        device_revision: Option<u64>, policy: PresentationPolicy,
+    ) -> [Option<Arc<PresentationFrame>>; 2] {
+        output.publish(Arc::new(PresentationFrame {
+            id: 1, revision, device_revision, frame: player.host_presentation_frame(),
+        }), policy)
+    }
+
+    fn revisions(frames: [Option<Arc<PresentationFrame>>; 2]) -> [Option<u64>; 2] {
+        frames.map(|frame| frame.map(|frame| frame.revision))
+    }
+
+    #[test]
+    fn presentation_fifo_keeps_one_unacquired_frame_and_latest_replay() -> Result<(), Box<dyn std::error::Error>> {
+        let mut player = player("fifo")?;
         let mut output = FrameOutput::default();
-        let mut publish = |output: &mut FrameOutput, revision, eligible| {
-            output.publish(Arc::new(PresentationFrame {
-                id: 1, revision, device_revision: None, frame: player.host_presentation_frame(),
-            }), eligible);
-        };
-        publish(&mut output, 1, false);
-        publish(&mut output, 2, true);
-        publish(&mut output, 3, true);
+        assert_eq!(revisions(publish(&mut player, &mut output, 1, Some(1), PresentationPolicy::Latest)), [None, None]);
+        assert_eq!(revisions(publish(&mut player, &mut output, 2, Some(2), PresentationPolicy::BoundedFifo1)), [None, None]);
+        assert_eq!(revisions(publish(&mut player, &mut output, 3, Some(3), PresentationPolicy::BoundedFifo1)), [None, Some(2)]);
+        assert_eq!(output.older.as_ref().map(|frame| frame.revision), Some(1));
+        assert_eq!(output.latest.as_ref().map(|frame| frame.revision), Some(3));
         assert_eq!(output.acquire().unwrap().revision, 1);
         assert_eq!(output.acquire().unwrap().revision, 3);
         assert_eq!(output.acquire().unwrap().revision, 3);
-        publish(&mut output, 4, true);
-        publish(&mut output, 5, true);
-        publish(&mut output, 6, false);
+        assert_eq!(revisions(publish(&mut player, &mut output, 4, Some(4), PresentationPolicy::BoundedFifo1)), [None, Some(3)]);
+        assert!(output.older.is_none());
+        assert_eq!(revisions(publish(&mut player, &mut output, 5, Some(5), PresentationPolicy::BoundedFifo1)), [None, None]);
+        assert_eq!(revisions(publish(&mut player, &mut output, 6, Some(6), PresentationPolicy::Latest)), [Some(4), Some(5)]);
+        assert_eq!(output.acquire().unwrap().revision, 6);
+        Ok(())
+    }
+
+    #[test]
+    fn presentation_revision_and_input_barriers_force_latest() -> Result<(), Box<dyn std::error::Error>> {
+        let mut player = player("barriers")?;
+        let mut output = FrameOutput::default();
+        assert_eq!(revisions(publish(&mut player, &mut output, 1, Some(10), PresentationPolicy::BoundedFifo1)), [None, None]);
+        assert_eq!(revisions(publish(&mut player, &mut output, 2, Some(10), PresentationPolicy::BoundedFifo1)), [None, Some(1)]);
+        assert!(output.older.is_none());
+        assert_eq!(output.acquire().unwrap().revision, 2);
+
+        assert_eq!(revisions(publish(&mut player, &mut output, 3, Some(11), PresentationPolicy::BoundedFifo1)), [None, Some(2)]);
+        output.inputs.push_back((9, 90));
+        assert_eq!(revisions(publish(&mut player, &mut output, 4, Some(12), PresentationPolicy::BoundedFifo1)), [None, Some(3)]);
+        assert!(output.older.is_none());
+        assert_eq!(output.acquire().unwrap().revision, 4);
+        assert_eq!(std::mem::take(&mut output.inputs), VecDeque::from([(9, 90)]));
+
+        assert_eq!(revisions(publish(&mut player, &mut output, 5, None, PresentationPolicy::BoundedFifo1)), [None, Some(4)]);
+        assert_eq!(revisions(publish(&mut player, &mut output, 6, Some(6), PresentationPolicy::BoundedFifo1)), [None, Some(5)]);
+        assert!(output.older.is_none());
         assert_eq!(output.acquire().unwrap().revision, 6);
         Ok(())
     }

@@ -1435,11 +1435,12 @@ impl<'a, T: EmoteDrawTarget> RenderContext<'a, T> {
                 self.warnings.insert(
                     "ordinary reference owner requires update_reference_timelines after each player tick".into());
             }
-            let mut path = self.reference_path.clone();
-            path.push(index);
             let initial = (draw.time as f32 - draw.frame_begin) + offset;
-            draw.reference = Some(self.references.select(path, object, name, initial, end,
-                self.player.frame as f32, parameter, self.reference_tick_current)?);
+            self.reference_path.push(index);
+            let selected = self.references.select(&self.reference_path, object, name, initial, end,
+                self.player.frame as f32, parameter, self.reference_tick_current);
+            self.reference_path.pop();
+            draw.reference = Some(selected?);
         }
         Ok(())
     }
@@ -1708,13 +1709,14 @@ impl<'a, T: EmoteDrawTarget> RenderContext<'a, T> {
         let Some(reference) = &draw.reference else { return Ok(Vec::new()); };
         let object = draw.content.text("src").expect("selected reference has an object");
         let motion = draw.content.text("icon").expect("selected reference has a motion");
-        let previous = std::mem::replace(&mut self.reference_path, reference.path.clone());
+        let path_len = self.reference_path.len();
+        self.reference_path.push(reference.path_index);
         let caller_raw = std::mem::replace(&mut self.reference_raw_time, reference.raw_frame);
         let result = self.collect_motion(
             object, motion, reference.frame, draw.transform,
             &draw.motion_parent_warps, draw.depth + 1, stencils, primitives, capture,
         );
-        self.reference_path = previous;
+        self.reference_path.truncate(path_len);
         self.reference_raw_time = caller_raw;
         result
     }
@@ -4987,6 +4989,99 @@ mod tests {
     }
 
     #[test]
+    fn reference_path_reuse_preserves_nested_siblings_and_error_rollback() -> Result<()> {
+        fn reference(name: &str) -> PsbValue {
+            object([
+                ("type", PsbValue::Integer(3)),
+                ("transformOrder", PsbValue::Integers(vec![0, 1, 2, 3])),
+                ("children", PsbValue::List(Vec::new())),
+                ("parameterize", PsbValue::Null),
+                ("frameList", PsbValue::List(vec![object([("content", object([
+                    ("src", PsbValue::String("actor".into())),
+                    ("icon", PsbValue::String(name.into())),
+                ]))])])),
+            ])
+        }
+
+        fn motion(layers: Vec<PsbValue>) -> PsbValue {
+            object([("layer", PsbValue::List(layers))])
+        }
+
+        fn player_with_motions(motions: PsbValue) -> CpuPlayer {
+            let root = object([("object", object([("actor", object([("motion", motions)]))]))]);
+            CpuPlayer::new(CpuMotionModel {
+                document: Arc::new(PsbDocument::from_test_root(root)),
+                layer_timelines: None,
+                parameter_slots: Arc::default(),
+                node_cache: Arc::default(),
+                textures: BTreeMap::new(),
+                base_object: "actor".into(),
+                base_motion: "idle".into(),
+            })
+        }
+
+        fn assert_error_restores_path(player: &CpuPlayer, expected_owners: &[Vec<usize>]) {
+            let variables = BTreeMap::new();
+            let mut target = CpuDrawTarget::default();
+            let mut context = RenderContext {
+                player,
+                variables: &variables,
+                viewport: CpuViewport { width: 1, height: 1, origin_x: 0.0,
+                    origin_y: 0.0, scale: 1.0, time_units_per_frame: 1.0 },
+                target: &mut target,
+                warnings: BTreeSet::new(),
+                layers: 0,
+                triangles: 0,
+                active: [0; 65],
+                active_len: 0,
+                references: player.reference_timelines.clone(),
+                reference_path: Vec::new(),
+                reference_update: true,
+                reference_tick_current: false,
+                visible_layers: Vec::new(),
+                parameter_values: Vec::new(),
+                parameter_cursors: Vec::new(),
+                reference_raw_time: player.frame,
+            };
+            assert!(context.collect_motion("actor", "idle", 0.0, Transform::identity(),
+                &[], 0, &[], &mut Vec::new(), false).is_err());
+            assert!(context.reference_path.is_empty());
+            assert_eq!(context.reference_raw_time, player.frame);
+            assert_eq!(context.references.owner_paths(), expected_owners);
+        }
+
+        let mut player = player_with_motions(object([
+            ("idle", motion(vec![reference("branch"), reference("leaf")])),
+            ("branch", motion(vec![reference("leaf")])),
+            ("leaf", motion(Vec::new())),
+        ]));
+        player.update_reference_timelines()?;
+        let expected = vec![vec![0], vec![0, 0], vec![1]];
+        assert_eq!(player.reference_timelines.owner_paths(), expected);
+        player.render_strict(CpuViewport { width: 1, height: 1, origin_x: 0.0,
+            origin_y: 0.0, scale: 1.0, time_units_per_frame: 1.0 })?;
+        assert_eq!(player.reference_timelines.owner_paths(), expected);
+
+        let bind_error = player_with_motions(object([
+            ("idle", motion(vec![reference("leaf"), reference("invalid")])),
+            ("leaf", motion(Vec::new())),
+            ("invalid", object([
+                ("layer", PsbValue::List(Vec::new())),
+                ("lastTime", PsbValue::Integer(-1)),
+            ])),
+        ]));
+        assert_error_restores_path(&bind_error, &[vec![0]]);
+
+        let nested_error = player_with_motions(object([
+            ("idle", motion(vec![reference("parent"), reference("leaf")])),
+            ("parent", motion(vec![reference("missing")])),
+            ("leaf", motion(Vec::new())),
+        ]));
+        assert_error_restores_path(&nested_error, &[vec![0], vec![1]]);
+        Ok(())
+    }
+
+    #[test]
     fn held_key_affine_survives_ticks_but_parent_transform_still_moves_pixels() -> Result<()> {
         let backend = backend()?;
         let mut player = backend.player(1)?.clone();
@@ -5054,6 +5149,45 @@ mod tests {
         player.update_reference_timelines()?;
         let hidden = player.effective_variables()?;
         assert!(!visible.same_display_context(&player, viewport, &hidden));
+        Ok(())
+    }
+
+    #[test]
+    fn render_state_distinct_variable_arcs_keep_bitwise_matching() -> Result<()> {
+        const NAN: u64 = 0x7ff8_0000_0000_0001;
+        let backend = backend()?;
+        let viewport = backend.viewport;
+        let mut player = backend.player(1)?.clone();
+        let variables = Arc::new(BTreeMap::from([
+            ("nan".into(), f64::from_bits(NAN)),
+            ("zero".into(), -0.0),
+        ]));
+        player.reference_timelines.begin(&player.object, &player.motion, false);
+        player.reference_timelines.record_visible_layers(Vec::new());
+        player.reference_timelines.mark_tick(player.frame as f32, variables.as_ref().clone());
+        let state = player.render_state_snapshot_shared(viewport, variables.clone());
+        let equivalent = Arc::new(variables.as_ref().clone());
+        assert!(!Arc::ptr_eq(&variables, &equivalent));
+        assert!(state.matches(&player, viewport, variables.as_ref()));
+        assert!(state.matches(&player, viewport, equivalent.as_ref()));
+
+        let positive_zero = Arc::new(BTreeMap::from([
+            ("nan".into(), f64::from_bits(NAN)),
+            ("zero".into(), 0.0),
+        ]));
+        assert!(!state.matches(&player, viewport, positive_zero.as_ref()));
+        let other_nan = Arc::new(BTreeMap::from([
+            ("nan".into(), f64::from_bits(NAN + 1)),
+            ("zero".into(), -0.0),
+        ]));
+        assert!(!state.matches(&player, viewport, other_nan.as_ref()));
+
+        player.frame = 1.0;
+        player.reference_timelines.mark_tick(player.frame as f32, variables.as_ref().clone());
+        assert!(!state.matches(&player, viewport, equivalent.as_ref()));
+        assert!(state.same_display_context(&player, viewport, equivalent.as_ref()));
+        assert!(!state.same_display_context(&player, viewport, positive_zero.as_ref()));
+        assert!(!state.same_display_context(&player, viewport, other_nan.as_ref()));
         Ok(())
     }
 

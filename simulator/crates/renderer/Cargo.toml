@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 license = "LGPL-2.1-only"
 
+[features]
+gpu-raster = []
+
 [dependencies]
 cs2-formats = { path = "../formats" }
 flate2 = "1"

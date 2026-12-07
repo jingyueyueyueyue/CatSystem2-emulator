@@ -282,6 +282,44 @@ def check(root: Path, baseline: str = "HEAD", *, allow_transitional: bool = Fals
         for match in re.finditer(r"\b(?:winit|cs2_desktop)\s*::", code):
             platform_refs.append({"path": path.relative_to(root).as_posix(), "line": code[:match.start()].count("\n") + 1})
     require("player-no-window-platform-imports", not platform_refs, platform_refs)
+    scene = root / "simulator/crates/renderer/src/scene.rs"
+    require("neutral-scene-ir-exists", scene.is_file(), str(scene))
+    if scene.is_file():
+        scene_code = production(scene.read_text(encoding="utf-8"))[1]
+        scene_refs = [{"path": scene.relative_to(root).as_posix(), "line": scene_code[:match.start()].count("\n") + 1}
+                      for match in re.finditer(r"\bcs2_(?:player_core|runtime|desktop)\s*::", scene_code)]
+        require("neutral-scene-ir-no-player-runtime-imports", not scene_refs, scene_refs)
+    gpu_raster = main.parent / "gpu_raster.rs"
+    if gpu_raster.is_file():
+        gpu_code = production(gpu_raster.read_text(encoding="utf-8"))[1]
+        private_scene_refs = [{"path": gpu_raster.relative_to(root).as_posix(),
+                               "line": gpu_code[:match.start()].count("\n") + 1}
+                              for match in re.finditer(
+                                  r"\b(?:super|crate)::(?:canvas_native::VramOverflow|native_tasks::WipeStep)\b",
+                                  gpu_code)]
+        require("gpu-neutral-scene-contract", not private_scene_refs, private_scene_refs)
+    pose_jobs = main.parent / "emote_pose_jobs.rs"
+    if pose_jobs.is_file():
+        pose_code = production(pose_jobs.read_text(encoding="utf-8"))[1]
+        process_quotas = [match[0] for match in re.finditer(
+            r"\bstatic\s+(?:INPUT_USED|GEOMETRY_USED|DISPLAY_USED)\b", pose_code)]
+        session_owned = "struct PoseQuotas" in pose_code and "quotas: PoseQuotas" in pose_code
+        require("emote-pose-quotas-session-owned", not process_quotas and session_owned,
+                {"process_static_counters": process_quotas, "pose_scheduler_owns_quotas": session_owned})
+    cli_manifest = tomllib.loads((root / "simulator/crates/cli/Cargo.toml").read_text(encoding="utf-8"))
+    cli_dependencies = {}
+    for section in [cli_manifest, *cli_manifest.get("target", {}).values()]:
+        for group in ("dependencies", "build-dependencies"):
+            cli_dependencies.update(section.get(group, {}))
+    cli_desktop = cli_dependencies.get("cs2-desktop")
+    cli_core = cli_dependencies.get("cs2-player-core")
+    cli_features = cli_manifest.get("features", {})
+    require("cli-desktop-host-optional", isinstance(cli_desktop, dict) and cli_desktop.get("optional") is True,
+            cli_desktop)
+    require("cli-core-default-features-disabled", isinstance(cli_core, dict)
+            and cli_core.get("default-features") is False, cli_core)
+    require("cli-default-preserves-desktop-host", "desktop-host" in cli_features.get("default", [])
+            and "dep:cs2-desktop" in cli_features.get("desktop-host", []), cli_features)
     services = main.parent / "host_services.rs"
     service_code = production(services.read_text(encoding="utf-8"))[1]
     host = re.search(r"\bstruct\s+LoggingHost\s*<[^>]+>\s*\{(?P<body>[^}]+)\}", service_code)

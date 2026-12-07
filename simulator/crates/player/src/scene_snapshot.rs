@@ -2,19 +2,12 @@ use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 use anyhow::Result;
 use cs2_renderer::{Canvas, ImageDrawOptions, Point, Rect, RenderCommand, RenderNode, RenderQueue};
+pub(super) use cs2_renderer::SceneDrawable;
 
 use super::{
     HeadlessPlayer, HostPhase, ScriptTextEncoding, fes_text, image_priority,
     measure_host_operation, plane_native, text::{LoadedFont, draw_message_text},
 };
-
-pub(super) struct SceneDrawable {
-    pub(super) id: u32,
-    pub(super) kind: u32,
-    pub(super) depth: f32,
-    #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
-    pub(super) foreign_depth: bool,
-}
 
 /// Stable draw inputs shared by all depth ranges of one same-thread composition.
 /// The scene and its renderer services stay with the player until composition ends.

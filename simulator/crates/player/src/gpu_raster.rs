@@ -4,14 +4,13 @@
 //! requests it. The packed path keeps recovery pixels until readback succeeds.
 
 use anyhow::{Context, Result, bail};
-use cs2_renderer::{BlendMode, Canvas, CanvasReadback, FrameAsset, FramePixelIdentity, ImageDrawOptions, Rect, RgbaFrame, ScaleFilter};
+use cs2_renderer::{BlendMode, Canvas, CanvasReadback, FrameAsset, FramePixelIdentity, ImageDrawOptions, Rect, RgbaFrame, ScaleFilter, SceneAtlas, WipeStep};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}, mpsc};
 use std::time::{Duration, Instant};
 use super::perf_detail::{GpuDecision, ReadbackKind, ReadbackTimer, list_gpu_decision};
-use super::canvas_native::VramOverflow;
-use super::native_tasks::WipeStep;
+use super::list_native::readback::{CompletedReadback, DirtyReadback, RenderRevision};
 
 #[cfg(all(test, windows))]
 #[path = "gpu_regression_benchmark.rs"]
@@ -606,7 +605,7 @@ pub(super) fn seed_scene_prefix(cpu: &mut Canvas, cached: Option<&Canvas>) -> Op
     })
 }
 
-pub(super) fn can_use_atlas(frame: &RgbaFrame, atlas: Option<&VramOverflow>) -> bool {
+pub(super) fn can_use_atlas(frame: &RgbaFrame, atlas: Option<&dyn SceneAtlas>) -> bool {
     RASTER.with_borrow_mut(|slot| {
         let Some(raster) = slot.as_mut() else { return false };
         let accepted = raster.accepts_atlas(frame, atlas);
@@ -704,13 +703,20 @@ pub(super) struct RasterJob<'a> {
     pub(super) rect: RasterRect,
     pub(super) source: Option<&'a RgbaFrame>,
     /// Some(None) is the viewport with no overflow tiles.
-    pub(super) atlas: Option<Option<&'a VramOverflow>>,
+    pub(super) atlas: Option<Option<&'a dyn SceneAtlas>>,
     pub(super) operation: Draw<'a>,
 }
 
+#[derive(Clone, Copy)]
+struct DirtyListOutput {
+    previous: RenderRevision,
+    revision: RenderRevision,
+}
+
+#[derive(Clone, Copy)]
 enum RasterOutput {
     Canvas,
-    CpuPixels { cleared: bool },
+    CpuPixels { cleared: bool, dirty: Option<DirtyListOutput> },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1061,52 +1067,129 @@ pub(super) fn draw_image_with_tint(canvas: &mut Canvas, frame: &RgbaFrame,
 }
 
 /// Draw a complete ordered image-list pass using a shared device target.
-pub(super) fn draw_list_group(canvas: &mut Canvas, draws: &[RasterJob<'_>], cleared: bool) -> bool {
+pub(super) fn draw_list_group(
+    canvas: &mut Canvas, draws: &[RasterJob<'_>], cleared: bool,
+) -> (bool, Option<RenderRevision>) {
     let mode = list_raster_mode();
-    if mode == ListRasterMode::Cpu { return false; }
+    if mode == ListRasterMode::Cpu { return (false, None); }
     let continuation = device_frame(canvas).is_some();
     #[cfg(target_os = "android")]
     let continuation = continuation
         && !android_property(c"debug.cs2.single_barrier", |value| value == b"0").unwrap_or(false);
     if draws.is_empty() || draws.len() > 1024 || (!continuation && draws.len() < 2) {
-        return false;
+        return (false, None);
     }
     let (area, pixels) = group_bounds(draws);
-    if pixels < 192 * 1024 && !continuation { return false; }
+    if pixels < 192 * 1024 && !continuation { return (false, None); }
     let packed;
     let regions = if area.pixels() > 2 * pixels {
         packed = pack_dirty_regions(draws);
-        if packed.iter().map(|region| region.pixels()).sum::<u64>() > 3 * pixels { return false; }
+        if packed.iter().map(|region| region.pixels()).sum::<u64>() > 3 * pixels { return (false, None); }
         packed.as_slice()
     } else {
         std::slice::from_ref(&area)
     };
     RASTER.with_borrow_mut(|slot| {
-        let Some(raster) = slot.as_mut() else { return false };
-        // The list store immediately commits CPU pixels and copies dirty areas to VRAM.
-        let output = RasterOutput::CpuPixels { cleared: cleared && mode == ListRasterMode::Batched };
-        match raster.draw_jobs(canvas, regions, draws, output, false) {
-            Ok(true) => {
-                for RasterJob { rect, operation, .. } in draws {
-                    let decision = match operation {
-                        Draw::Copy { .. } => GpuDecision::CopyGpu,
-                        _ => GpuDecision::SpanGpu,
-                    };
-                    list_gpu_decision(decision, u64::from(rect.size[0]) * u64::from(rect.size[1]));
-                }
-                if !raster.reported_batch {
-                    report(&format!("draw=list_span_batch backend={} draws={} targets={}", raster.backend, draws.len(), regions.len()));
-                    raster.reported_batch = true;
-                }
-                true
-            }
-            Ok(false) => false,
+        let Some(raster) = slot.as_mut() else { return (false, None) };
+        let revision = match raster.next_list_revision() {
+            Ok(revision) => revision,
             Err(error) => {
                 report(&format!("draw=list_span_batch backend=cpu reason={error:#}"));
-                false
+                return (false, None);
+            }
+        };
+        // The list store immediately commits CPU pixels and copies dirty areas to VRAM.
+        let output = RasterOutput::CpuPixels {
+            cleared: cleared && mode == ListRasterMode::Batched, dirty: None,
+        };
+        match raster.draw_jobs(canvas, regions, draws, output, false) {
+            Ok(true) => {
+                record_list_gpu_draws(raster, draws, regions.len());
+                (true, Some(revision))
+            }
+            Ok(false) => (false, None),
+            Err(error) => {
+                report(&format!("draw=list_span_batch backend=cpu reason={error:#}"));
+                (false, None)
             }
         }
     })
+}
+
+pub(super) fn draw_list_group_local(
+    canvas: &mut Canvas, areas: &[Rect], draws: &[RasterJob<'_>], previous: RenderRevision,
+) -> Result<Option<RenderRevision>> {
+    if list_raster_mode() != ListRasterMode::Batched { return Ok(None); }
+    let Some(regions) = local_list_regions(canvas, areas, draws) else { return Ok(None) };
+    RASTER.with_borrow_mut(|slot| {
+        let Some(raster) = slot.as_mut() else { return Ok(None) };
+        if previous.device != raster.device_generation || raster.failed.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let revision = raster.next_list_revision()?;
+        let output = RasterOutput::CpuPixels {
+            cleared: true, dirty: Some(DirtyListOutput { previous, revision }),
+        };
+        match raster.draw_jobs(canvas, &regions, draws, output, false) {
+            Ok(true) => {
+                record_list_gpu_draws(raster, draws, regions.len());
+                Ok(Some(revision))
+            }
+            Ok(false) => Ok(None),
+            Err(error) => Err(error).context("commit local image-list readback"),
+        }
+    })
+}
+
+fn record_list_gpu_draws(raster: &mut Raster, draws: &[RasterJob<'_>], regions: usize) {
+    for RasterJob { rect, operation, .. } in draws {
+        let decision = match operation {
+            Draw::Copy { .. } => GpuDecision::CopyGpu,
+            _ => GpuDecision::SpanGpu,
+        };
+        list_gpu_decision(decision, u64::from(rect.size[0]) * u64::from(rect.size[1]));
+    }
+    if !raster.reported_batch {
+        report(&format!("draw=list_span_batch backend={} draws={} targets={regions}", raster.backend, draws.len()));
+        raster.reported_batch = true;
+    }
+}
+
+fn local_list_regions(canvas: &Canvas, areas: &[Rect], draws: &[RasterJob<'_>]) -> Option<Vec<RasterRect>> {
+    if canvas.device_pixels().is_some() || draws.is_empty() || draws.len() > 1024 || areas.is_empty() {
+        return None;
+    }
+    let mut regions: Vec<RasterRect> = Vec::with_capacity(areas.len());
+    let mut pixels = 0u64;
+    for &area in areas {
+        if area.width == 0 || area.height == 0
+            || i64::from(area.x) + i64::from(area.width) > i64::from(canvas.width())
+            || i64::from(area.y) + i64::from(area.height) > i64::from(canvas.height())
+        {
+            return None;
+        }
+        let region = RasterRect {
+            origin: [u32::try_from(area.x).ok()?, u32::try_from(area.y).ok()?],
+            size: [area.width, area.height],
+        };
+        if regions.iter().any(|previous| previous.overlaps(region)) { return None; }
+        pixels = pixels.checked_add(region.pixels())?;
+        regions.push(region);
+    }
+    let full = u64::from(canvas.width()).checked_mul(u64::from(canvas.height()))?;
+    if pixels >= full { return None; }
+    for job in draws {
+        if job.atlas.is_some()
+            || job.source.is_some_and(|source| source.metadata().bit_depth == 16)
+            || !matches!(job.operation, Draw::Copy { .. } | Draw::ListSpan { .. })
+            || matches!(job.operation, Draw::ListSpan { width, left_halo, .. }
+                if left_halo || job.rect.size[0] != width)
+            || !regions.iter().any(|region| region.contains(job.rect))
+        {
+            return None;
+        }
+    }
+    Some(regions)
 }
 
 fn pack_dirty_regions(draws: &[RasterJob<'_>]) -> Vec<RasterRect> {
@@ -1211,6 +1294,7 @@ struct Raster {
     emote_initialization_failed: bool,
     scratch: Vec<u8>,
     previous_planes: Option<CompletedPlanes>,
+    device_generation: u64,
     failed: Arc<AtomicBool>,
     backend: wgpu::Backend,
     reported: [bool; 12],
@@ -1621,6 +1705,9 @@ impl Raster {
             pollster::block_on(adapter.request_device(&request))
         }).context("open GPU raster device")?;
         let required_features = device.features();
+        static NEXT_DEVICE_GENERATION: AtomicU64 = AtomicU64::new(1);
+        let device_generation = NEXT_DEVICE_GENERATION.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+            |value| value.checked_add(1)).map_err(|_| anyhow::anyhow!("raster device generation exhausted"))?;
         let failed = Arc::new(AtomicBool::new(false));
         let error_flag = Arc::clone(&failed);
         device.on_uncaptured_error(Arc::new(move |error| {
@@ -1687,7 +1774,7 @@ impl Raster {
             readback_buffers: Arc::default(),
             target, args_buffer, bindings: HashMap::new(), readback, timing, atlas: None, full_target: None,
             emote: None, scene_triangles: None, effekseer: None, model_mesh: None, reported_emote_result: None, emote_initialization_failed: false,
-            scratch: Vec::new(), previous_planes: None, failed, backend: info.backend, reported: [false; 12],
+            scratch: Vec::new(), previous_planes: None, device_generation, failed, backend: info.backend, reported: [false; 12],
             spares: Vec::new(), reported_atlas_fallback: false,
             #[cfg(all(test, windows))]
             test_direct_output: false,
@@ -1697,6 +1784,13 @@ impl Raster {
             memory: memory::MemoryMaintenance::default(),
             reported_batch: false, reported_plane_group: false,
         })
+    }
+
+    fn next_list_revision(&self) -> Result<RenderRevision> {
+        static NEXT_LIST_REVISION: AtomicU64 = AtomicU64::new(1);
+        let gpu = NEXT_LIST_REVISION.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+            |value| value.checked_add(1)).map_err(|_| anyhow::anyhow!("list GPU revision exhausted"))?;
+        Ok(RenderRevision { gpu, device: self.device_generation })
     }
 
     fn direct_output_enabled(&self) -> bool {
@@ -1803,7 +1897,7 @@ impl Raster {
         self.device.limits().max_texture_array_layers.min(ATLAS_MAX_PAGES)
     }
 
-    fn accepts_atlas(&self, frame: &RgbaFrame, overflow: Option<&VramOverflow>) -> bool {
+    fn accepts_atlas(&self, frame: &RgbaFrame, overflow: Option<&dyn SceneAtlas>) -> bool {
         if frame.is_empty() { return false; }
         let dimensions = atlas_dimensions(frame, overflow);
         let grid = dimensions.map(|size| size.div_ceil(ATLAS_TILE));
@@ -1817,7 +1911,7 @@ impl Raster {
             })
     }
 
-    fn atlas_texture(&mut self, viewport: &RgbaFrame, overflow: Option<&VramOverflow>) -> (wgpu::TextureView, wgpu::Buffer) {
+    fn atlas_texture(&mut self, viewport: &RgbaFrame, overflow: Option<&dyn SceneAtlas>) -> (wgpu::TextureView, wgpu::Buffer) {
         let (id, revision) = atlas_version(overflow);
         let dimensions = atlas_dimensions(viewport, overflow);
         let grid = dimensions.map(|size| size.div_ceil(ATLAS_TILE));
@@ -1913,7 +2007,11 @@ impl Raster {
         if self.failed.load(Ordering::Relaxed) {
             bail!("raster device is unavailable");
         }
-        let cleared = matches!(output, RasterOutput::CpuPixels { cleared: true });
+        let cleared = matches!(output, RasterOutput::CpuPixels { cleared: true, .. });
+        let dirty_output = match output {
+            RasterOutput::CpuPixels { dirty, .. } => dirty,
+            RasterOutput::Canvas => None,
+        };
         if !direct && self.packed_readback_retry_at.is_some_and(|at| Instant::now() < at) {
             return Ok(false);
         }
@@ -1926,6 +2024,20 @@ impl Raster {
             offsets.push(target_size);
             target_size += region.pixels() * 4;
         }
+        let mut dirty_readback = if let Some(dirty) = dirty_output {
+            if !cleared || retain_result || dirty.previous.device != self.device_generation
+                || dirty.revision.device != self.device_generation
+            {
+                return Ok(false);
+            }
+            let dirty_regions = regions.iter().map(|region| Ok(Rect::new(
+                i32::try_from(region.origin[0])?, i32::try_from(region.origin[1])?,
+                region.size[0], region.size[1],
+            ))).collect::<Result<Vec<_>>>()?;
+            Some(DirtyReadback::new(canvas, &dirty_regions, dirty.previous, dirty.revision)?)
+        } else {
+            None
+        };
         let limits = self.device.limits();
         let storage_limit = u64::from(limits.max_storage_buffer_binding_size);
         if draws.is_empty() || target_size == 0 || target_size > storage_limit {
@@ -2262,6 +2374,7 @@ impl Raster {
             self.packed_readback_retry_at = Some(Instant::now() + Duration::from_millis(100));
             return Err(error);
         }
+        let mut completed = None;
         let written: Result<()> = (|| {
             let output = slice.get_mapped_range();
             if let Some(timing) = &mut self.timing {
@@ -2273,10 +2386,15 @@ impl Raster {
                     timing.latest = Some((timing.latest.map_or(1, |(sequence, _)| sequence + 1), ns));
                 }
             }
-            for (&region, offset) in regions.iter().zip(offsets) {
-                let [first, row_size] = byte_range(region, stride);
-                let at = offset as usize;
-                replace_rows(canvas, first, stride, row_size, &output[at..at + region.pixels() as usize * 4])?;
+            if let Some(transaction) = dirty_readback.take() {
+                let revision = dirty_output.context("dirty transaction has no revision")?.revision;
+                completed = Some(transaction.commit(canvas, revision, &output[..target_size as usize])?);
+            } else {
+                for (&region, offset) in regions.iter().zip(offsets) {
+                    let [first, row_size] = byte_range(region, stride);
+                    let at = offset as usize;
+                    replace_rows(canvas, first, stride, row_size, &output[at..at + region.pixels() as usize * 4])?;
+                }
             }
             if let Some((before, seed)) = seed {
                 self.previous_planes = Some(CompletedPlanes {
@@ -2289,6 +2407,15 @@ impl Raster {
         })();
         self.readback.unmap();
         written?;
+        if let Some(CompletedReadback { revision, stats }) = completed
+            && crate::perf_detail::gpu_profiling_active()
+        {
+            report(&format!(
+                "list_readback scope=dirty device={} revision={} rects={} pixels={} bytes={} full_pixels={} full_bytes={}",
+                revision.device, revision.gpu, stats.rectangles, stats.pixels, stats.bytes,
+                stats.full_pixels, stats.full_bytes,
+            ));
+        }
         if let Some(measurement) = measurement { measurement.complete(); }
         if regions == [bounds] {
             self.full_target = Some((bounds.size, canvas.try_pixels()?.as_ptr() as usize));
@@ -2430,13 +2557,13 @@ impl Raster {
     }
 }
 
-fn atlas_dimensions(frame: &RgbaFrame, overflow: Option<&VramOverflow>) -> [u32; 2] {
-    let [width, height] = overflow.map_or([0; 2], VramOverflow::dimensions);
+fn atlas_dimensions(frame: &RgbaFrame, overflow: Option<&dyn SceneAtlas>) -> [u32; 2] {
+    let [width, height] = overflow.map_or([0; 2], SceneAtlas::dimensions);
     [width.max(frame.width()), height.max(frame.height())]
 }
 
-fn atlas_version(overflow: Option<&VramOverflow>) -> (u64, u64) {
-    overflow.map_or((0, 0), VramOverflow::gpu_version)
+fn atlas_version(overflow: Option<&dyn SceneAtlas>) -> (u64, u64) {
+    overflow.map_or((0, 0), SceneAtlas::version)
 }
 
 fn atlas_array(device: &wgpu::Device, pages: u32) -> wgpu::Texture {
@@ -2460,14 +2587,14 @@ fn mark_pages(pages: &mut BTreeSet<u32>, columns: u32, [x, y]: [u32; 2], [w, h]:
 }
 
 fn atlas_pages(
-    frame: &RgbaFrame, overflow: Option<&VramOverflow>, columns: u32, after: Option<u64>,
+    frame: &RgbaFrame, overflow: Option<&dyn SceneAtlas>, columns: u32, after: Option<u64>,
 ) -> BTreeSet<u32> {
     let mut pages = BTreeSet::new();
     if after.is_none() {
         mark_pages(&mut pages, columns, [0; 2], [frame.width(), frame.height()]);
     }
     if let Some(overflow) = overflow {
-        overflow.visit_gpu_tiles(after, |[x, y], [w, h], _| {
+        overflow.visit_tiles(after, &mut |[x, y], [w, h]| {
             let viewport_width = frame.width().saturating_sub(x).min(w);
             let viewport_height = frame.height().saturating_sub(y).min(h);
             mark_pages(&mut pages, columns, [x + viewport_width, y], [w - viewport_width, h]);
@@ -2477,7 +2604,7 @@ fn atlas_pages(
     pages
 }
 
-fn read_atlas_page(frame: &RgbaFrame, overflow: Option<&VramOverflow>, [x, y]: [u32; 2], pixels: &mut [u8]) {
+fn read_atlas_page(frame: &RgbaFrame, overflow: Option<&dyn SceneAtlas>, [x, y]: [u32; 2], pixels: &mut [u8]) {
     pixels.fill(0);
     let stride = frame.width() as usize * 4;
     for (dy, row) in pixels.chunks_exact_mut((ATLAS_TILE * 4) as usize).enumerate() {
@@ -2578,6 +2705,41 @@ fn replace_rows(canvas: &mut Canvas, first: usize, stride: usize, row_size: usiz
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_list_regions_require_disjoint_exact_coverage() -> Result<()> {
+        let canvas = Canvas::new(12, 8)?;
+        let source = RgbaFrame::from_rgba8(2, 2, [71, 31, 129, 173].repeat(4))?;
+        let areas = [Rect::new(0, 0, 4, 4), Rect::new(8, 0, 4, 4)];
+        let jobs = [
+            RasterJob { rect: RasterRect { origin: [1, 1], size: [2, 2] }, source: Some(&source),
+                atlas: None, operation: Draw::Copy { source_origin: [0; 2] } },
+            RasterJob { rect: RasterRect { origin: [9, 1], size: [2, 2] }, source: Some(&source),
+                atlas: None, operation: Draw::Copy { source_origin: [0; 2] } },
+        ];
+        let regions = local_list_regions(&canvas, &areas, &jobs).context("disjoint tiles must be local")?;
+        assert_eq!(regions.iter().map(|region| region.pixels()).sum::<u64>(), 32);
+        assert_eq!(regions.iter().map(|region| region.pixels() * 4).sum::<u64>(), 128);
+        assert!(local_list_regions(&canvas, &[Rect::new(0, 0, 12, 8)], &jobs).is_none());
+        assert!(local_list_regions(&canvas,
+            &[Rect::new(0, 0, 4, 4), Rect::new(3, 0, 4, 4)], &jobs).is_none());
+
+        let mut halo = jobs[0];
+        halo.rect = RasterRect { origin: [1, 1], size: [3, 2] };
+        halo.operation = Draw::ListSpan { source_origin: [0; 2], width: 2, left_halo: true, opacity: 173 };
+        assert!(local_list_regions(&canvas, &areas[..1], &[halo]).is_none());
+        let mut overflow = jobs[0];
+        overflow.atlas = Some(None);
+        assert!(local_list_regions(&canvas, &areas[..1], &[overflow]).is_none());
+
+        let mut metadata = cs2_renderer::FrameMetadata::raster([2, 2]);
+        metadata.bit_depth = 16;
+        let source16 = RgbaFrame::from_native_rgba8(2, 2, source.pixels().to_vec(), metadata)?;
+        let mut quantized = jobs[0];
+        quantized.source = Some(&source16);
+        assert!(local_list_regions(&canvas, &areas[..1], &[quantized]).is_none());
+        Ok(())
+    }
 
     #[test]
     fn source_budget_counts_shared_pixels_once_and_includes_the_limit() -> Result<()> {
@@ -3094,15 +3256,65 @@ mod tests {
         let mut expected = Canvas::new(8, 2)?;
         for job in &jobs {
             assert!(raster.draw_jobs(&mut expected, &[full], std::slice::from_ref(job),
-                RasterOutput::CpuPixels { cleared: false }, false)?);
+                RasterOutput::CpuPixels { cleared: false, dirty: None }, false)?);
         }
         let mut actual = Canvas::new(8, 2)?;
         let (rendered, details) = crate::perf_detail::HostPerfDetails::capture(false, ||
-            raster.draw_jobs(&mut actual, &[full], &jobs, RasterOutput::CpuPixels { cleared: true }, false));
+            raster.draw_jobs(&mut actual, &[full], &jobs, RasterOutput::CpuPixels { cleared: true, dirty: None }, false));
         assert!(rendered?);
         assert_eq!(actual.try_pixels()?, expected.try_pixels()?);
         let rows = details.rows(0, 0, 0);
         assert!(rows.contains("list_compute_passes=2 list_seed_bytes_avoided=64"), "{rows}");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a DX12 adapter"]
+    fn packed_list_dirty_readback_matches_full_cpu_reference() -> Result<()> {
+        let mut raster = Raster::new()?;
+        let full = RasterRect { origin: [0; 2], size: [16, 8] };
+        let background = RgbaFrame::from_rgba8(16, 8, (0..16 * 8).flat_map(|pixel| {
+            [pixel as u8, (pixel * 3) as u8, (pixel * 7) as u8, 191]
+        }).collect())?;
+        let previous = raster.next_list_revision()?;
+        let mut actual = Canvas::new(16, 8)?;
+        assert!(raster.draw_jobs(&mut actual, &[full], &[RasterJob {
+            rect: full, source: Some(&background), atlas: None,
+            operation: Draw::Copy { source_origin: [0; 2] },
+        }], RasterOutput::CpuPixels { cleared: true, dirty: None }, false)?);
+
+        let areas = [Rect::new(2, 2, 2, 2), Rect::new(10, 4, 2, 2)];
+        let source = RgbaFrame::from_rgba8(2, 2, vec![
+            19, 81, 173, 97, 201, 43, 91, 156,
+            47, 229, 63, 128, 131, 27, 215, 211,
+        ])?;
+        let jobs = areas.map(|area| RasterJob {
+            rect: RasterRect { origin: [area.x as u32, area.y as u32], size: [area.width, area.height] },
+            source: Some(&source), atlas: None,
+            operation: Draw::ListSpan { source_origin: [0; 2], width: 2, left_halo: false, opacity: 173 },
+        });
+        let mut expected = actual.clone();
+        for area in areas {
+            for y in area.y..area.y + area.height as i32 {
+                for x in area.x..area.x + area.width as i32 {
+                    let source_at = ((y - area.y) * 2 + (x - area.x)) as usize * 4;
+                    let mut pixel = [0; 4];
+                    crate::list_native::blend_list_pixel(
+                        &mut pixel, source.pixels()[source_at..source_at + 4].try_into().unwrap(), 173,
+                    );
+                    expected.set_pixel(x, y, cs2_renderer::Color::rgba(pixel[0], pixel[1], pixel[2], pixel[3]))?;
+                }
+            }
+        }
+        let mut patched = actual.clone();
+        RASTER.with_borrow_mut(|slot| *slot = Some(raster));
+        let completed = draw_list_group_local(&mut patched, &areas, &jobs, previous);
+        raster = RASTER.with_borrow_mut(Option::take).unwrap();
+        let revision = completed?.context("dirty readback did not use the local path")?;
+        assert_ne!(revision, previous);
+        assert_eq!(patched.try_pixels()?, expected.try_pixels()?);
+        assert_eq!(actual.try_pixels()?, background.pixels());
+        drop(raster);
         Ok(())
     }
 
@@ -3127,9 +3339,9 @@ mod tests {
             operation: Draw::PlaneSpan { source_origin: [0; 2], opacity: 173, blend: BlendMode::SourceOver },
         };
         let mut expected_prior = Canvas::from_rgba8(8, 8, background.clone())?;
-        assert!(raster.draw_jobs(&mut expected_prior, &[full], &[seed], RasterOutput::CpuPixels { cleared: false }, false)?);
+        assert!(raster.draw_jobs(&mut expected_prior, &[full], &[seed], RasterOutput::CpuPixels { cleared: false, dirty: None }, false)?);
         let mut expected = expected_prior.clone();
-        assert!(raster.draw_jobs(&mut expected, &[full], &[overlay], RasterOutput::CpuPixels { cleared: false }, false)?);
+        assert!(raster.draw_jobs(&mut expected, &[full], &[overlay], RasterOutput::CpuPixels { cleared: false, dirty: None }, false)?);
         for cached in [false, true] {
             let mut canvas = Canvas::from_rgba8(8, 8, background.clone())?;
             let (drawn, details) = crate::perf_detail::HostPerfDetails::capture(false, ||
@@ -3168,7 +3380,7 @@ mod tests {
             let jobs = [RasterJob { rect, source: Some(&source), atlas: None,
                 operation: Draw::DiffuseFrame { alpha } }];
             raster.test_direct_output = false;
-            assert!(raster.draw_jobs(&mut packed, &[rect], &jobs, RasterOutput::CpuPixels { cleared: false }, false)?);
+            assert!(raster.draw_jobs(&mut packed, &[rect], &jobs, RasterOutput::CpuPixels { cleared: false, dirty: None }, false)?);
             raster.test_direct_output = true;
             assert!(raster.draw_jobs(&mut direct, &[rect], &jobs, RasterOutput::Canvas, false)?);
             assert_eq!(packed.pixels(), direct.pixels());

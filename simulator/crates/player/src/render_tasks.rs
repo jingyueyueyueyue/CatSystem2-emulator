@@ -86,11 +86,7 @@ struct RenderTask {
     warmup_frames: Option<u32>,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum WipeStep {
-    Hard(u32),
-    Soft(i32),
-}
+pub(crate) use cs2_renderer::WipeStep;
 
 impl RenderTaskStore {
     /// This software backend's largest positive axis at its existing RGBA

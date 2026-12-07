@@ -136,7 +136,9 @@ pub(super) fn compose_scene(&mut self) -> Result<()> {
             let static_prefix = prefix_cached
                 && self.scene_nodes.is_empty()
                 && (self.cst.is_none() || self.font.is_empty())
-                && fes_text::scene_projections(&self.data_services, f32::NEG_INFINITY, f32::INFINITY).is_empty();
+                && !fes_text::has_visible_scene_projection(
+                    &self.data_services, f32::NEG_INFINITY, f32::INFINITY,
+                );
             let unchanged = if prefix_cached {
                 let _timing = measure_host_phase(HostPhase::ComposeLayers);
                 let layers = self.scene_image_prefix();

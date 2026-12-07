@@ -5,39 +5,32 @@ const TILE_WIDTH: u32 = 128;
 const TILE_HEIGHT: u32 = 64;
 const CLEAR: Color = Color::rgba(0, 0, 0, 255);
 
-#[derive(Clone)]
-pub(super) struct SceneImage {
-    pub(super) frame: RgbaFrame,
-    pub(super) position: Point,
-    pub(super) opacity: u8,
+pub(super) use cs2_renderer::SceneImage;
+
+fn same_image(first: &SceneImage, second: &SceneImage) -> bool {
+    first.position == second.position
+        && first.opacity == second.opacity
+        && image_bounds(first) == image_bounds(second)
+        && first.frame.pixel_identity().matches(&second.frame)
 }
 
-impl SceneImage {
-    fn same_layer(&self, other: &Self) -> bool {
-        self.position == other.position
-            && self.opacity == other.opacity
-            && self.bounds() == other.bounds()
-            && self.frame.pixel_identity().matches(&other.frame)
-    }
+fn image_bounds(image: &SceneImage) -> Rect {
+    Rect::new(image.position.x, image.position.y, image.frame.width(), image.frame.height())
+}
 
-    fn bounds(&self) -> Rect {
-        Rect::new(self.position.x, self.position.y, self.frame.width(), self.frame.height())
-    }
+fn draw_image(image: &SceneImage, target: &mut Canvas, clip: Option<Rect>) -> Result<()> {
+    let mut options = ImageDrawOptions::new(image.position);
+    options.opacity = image.opacity;
+    options.clip = clip;
+    target.draw_frame(&image.frame, &options)?;
+    Ok(())
+}
 
-    fn draw(&self, target: &mut Canvas, clip: Option<Rect>) -> Result<()> {
-        let mut options = ImageDrawOptions::new(self.position);
-        options.opacity = self.opacity;
-        options.clip = clip;
-        target.draw_frame(&self.frame, &options)?;
-        Ok(())
-    }
-
-    fn opaque_full_surface(&self, size: [u32; 2]) -> bool {
-        self.opacity == 255
-            && self.position == Point::new(0, 0)
-            && [self.frame.width(), self.frame.height()] == size
-            && !self.frame.has_alpha()
-    }
+fn opaque_full_surface(image: &SceneImage, size: [u32; 2]) -> bool {
+    image.opacity == 255
+        && image.position == Point::new(0, 0)
+        && [image.frame.width(), image.frame.height()] == size
+        && !image.frame.has_alpha()
 }
 
 #[derive(Default)]
@@ -177,11 +170,11 @@ impl SceneCompositor {
         for index in 0..cached.layers.len().max(layers.len()) {
             let before = cached.layers.get(index);
             let after = layers.get(index);
-            if before.zip(after).is_some_and(|(before, after)| before.same_layer(after)) {
+            if before.zip(after).is_some_and(|(before, after)| same_image(before, after)) {
                 continue;
             }
             for layer in before.into_iter().chain(after) {
-                mark_tiles(&mut dirty, columns, size, layer.bounds());
+                mark_tiles(&mut dirty, columns, size, image_bounds(layer));
             }
         }
 
@@ -198,7 +191,7 @@ impl SceneCompositor {
                     TILE_WIDTH.min(size[0] - left), TILE_HEIGHT.min(size[1] - top));
                 cached.pixels.fill_rect(tile, CLEAR)?;
                 for layer in &layers {
-                    layer.draw(&mut cached.pixels, Some(tile))?;
+                    draw_image(layer, &mut cached.pixels, Some(tile))?;
                 }
             }
         }
@@ -215,7 +208,7 @@ impl SceneCompositor {
 }
 
 fn draw_full(target: &mut Canvas, layers: &[SceneImage], size: [u32; 2]) -> Result<()> {
-    let layers = if let Some(first) = layers.first().filter(|layer| layer.opaque_full_surface(size)) {
+    let layers = if let Some(first) = layers.first().filter(|layer| opaque_full_surface(layer, size)) {
         target.try_pixels_mut()?.copy_from_slice(first.frame.pixels());
         &layers[1..]
     } else {
@@ -223,7 +216,7 @@ fn draw_full(target: &mut Canvas, layers: &[SceneImage], size: [u32; 2]) -> Resu
         layers
     };
     for layer in layers {
-        layer.draw(target, None)?;
+        draw_image(layer, target, None)?;
     }
     Ok(())
 }
@@ -267,6 +260,18 @@ mod tests {
     }
 
     #[test]
+    fn scene_ir_has_no_reverse_native_type_dependencies() {
+        let gpu = include_str!("gpu_raster.rs");
+        assert!(!gpu.contains(concat!("canvas_native", "::VramOverflow")));
+        assert!(!gpu.contains(concat!("native_tasks", "::WipeStep")));
+
+        let scene = include_str!("../../renderer/src/scene.rs");
+        for dependency in ["cs2_runtime::", "cs2_player_core::", "canvas_native::", "native_tasks::"] {
+            assert!(!scene.contains(dependency), "scene IR unexpectedly references {dependency}");
+        }
+    }
+
+    #[test]
     fn report_perf_prefix_pixels_match_full_redraw_across_tile_boundaries() {
         let size = [401, 201];
         let mut target = Canvas::new(size[0], size[1]).unwrap();
@@ -289,7 +294,7 @@ mod tests {
         for layers in steps {
             baseline.clear(CLEAR);
             for layer in &layers {
-                layer.draw(&mut baseline, None).unwrap();
+                draw_image(layer, &mut baseline, None).unwrap();
             }
             assert!(!compositor.compose_prefix(&mut target, layers.clone(), true, PrefixStorage::Cpu).unwrap());
             assert_eq!(target.pixels(), baseline.pixels());

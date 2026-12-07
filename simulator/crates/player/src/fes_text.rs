@@ -2630,8 +2630,29 @@ pub(super) fn projections(data: &super::data_services::DataServices, owner: u32)
             for row in &log.rows { submit(&row.projection); }
         } else { submit(&bank.projection); }
     }
-    result.sort_by_key(|projection| (projection.priority, projection.name.clone(), projection.bank));
+    result.sort_by(|left, right| {
+        (left.priority, left.name.as_slice(), left.bank)
+            .cmp(&(right.priority, right.name.as_slice(), right.bank))
+    });
     result
+}
+
+fn scene_projection_visible_in_range(
+    projection: &FesTextProjection, lower: f32, upper: f32,
+) -> bool {
+    let depth = projection.priority as f32;
+    projection.options.visible && lower <= depth && depth < upper
+}
+
+pub(super) fn has_visible_scene_projection(
+    data: &super::data_services::DataServices, lower: f32, upper: f32,
+) -> bool {
+    data.fes_text.banks.values().any(|bank| {
+        has_scene_projection(bank)
+            && bank.projection.as_ref().is_some_and(|projection| {
+                scene_projection_visible_in_range(projection, lower, upper)
+            })
+    })
 }
 
 pub(super) fn scene_projections(
@@ -2640,10 +2661,7 @@ pub(super) fn scene_projections(
     let mut projections: Vec<_> = data.fes_text.banks.values()
         .filter(|bank| has_scene_projection(bank))
         .filter_map(|bank| bank.projection.as_ref())
-        .filter(|projection| {
-            let depth = projection.priority as f32;
-            projection.options.visible && lower <= depth && depth < upper
-        })
+        .filter(|projection| scene_projection_visible_in_range(projection, lower, upper))
         .cloned()
         .collect();
     projections.sort_by_key(|projection| projection.priority);
@@ -3267,4 +3285,117 @@ fn accumulate_characters(
     *old_index = index;
     bytes.extend_from_slice(characters);
     Ok(())
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+
+    fn add_banks(
+        data: &mut super::super::data_services::DataServices,
+        device: &mut DesktopMessageDevice,
+        offset: usize,
+        owner: u32,
+        name: &[u8],
+        count: i32,
+        scene: bool,
+    ) {
+        data.fes_text.create(owner, &FesObjectDefinition {
+            offset,
+            name: name.to_vec(),
+            kind: b"STRING".to_vec(),
+            bank_expression: None,
+            banks: count,
+        }, &defaults(), device).unwrap();
+        for index in 0..count {
+            data.fes_text.banks.get_mut(&(owner, name.to_vec(), index)).unwrap().vram =
+                if scene { [1, 0] } else { [0, 0] };
+        }
+    }
+
+    fn set_projection(
+        data: &mut super::super::data_services::DataServices,
+        owner: u32,
+        name: &[u8],
+        bank: i32,
+        priority: i32,
+        visible: bool,
+    ) {
+        data.fes_text.banks.get_mut(&(owner, name.to_vec(), bank)).unwrap().projection =
+            Some(FesTextProjection {
+                owner,
+                name: name.to_vec(),
+                bank,
+                frame: RgbaFrame::from_rgba8(1, 1, vec![20, 40, 60, 80]).unwrap(),
+                options: ImageDrawOptions { visible, ..ImageDrawOptions::default() },
+                priority,
+            });
+    }
+
+    #[test]
+    fn scene_projection_probe_matches_full_and_bounded_materialization() {
+        let mut data = super::super::data_services::DataServices::default();
+        let mut device = DesktopMessageDevice::default();
+        assert!(!has_visible_scene_projection(&data, f32::NEG_INFINITY, f32::INFINITY));
+        add_banks(&mut data, &mut device, 0, 9, b"minimum", 1, true);
+        add_banks(&mut data, &mut device, 1, 9, b"maximum", 1, true);
+        add_banks(&mut data, &mut device, 2, 9, b"hidden", 1, true);
+        add_banks(&mut data, &mut device, 3, 9, b"missing", 1, true);
+        add_banks(&mut data, &mut device, 4, 9, b"list-only", 1, false);
+        set_projection(&mut data, 9, b"minimum", 0, i32::MIN, true);
+        set_projection(&mut data, 9, b"maximum", 0, i32::MAX, true);
+        set_projection(&mut data, 9, b"hidden", 0, 0, false);
+        set_projection(&mut data, 9, b"list-only", 0, 0, true);
+        data.fes_text.banks.get_mut(&(9, b"maximum".to_vec(), 0)).unwrap()
+            .projection.as_mut().unwrap().options.opacity = 0;
+
+        let minimum = i32::MIN as f32;
+        let maximum = i32::MAX as f32;
+        for (lower, upper) in [
+            (f32::NEG_INFINITY, f32::INFINITY),
+            (f32::NEG_INFINITY, minimum),
+            (minimum, minimum + 1.0),
+            (maximum, f32::INFINITY),
+            (f32::NEG_INFINITY, maximum),
+            (0.0, 1.0),
+            (f32::NAN, f32::INFINITY),
+            (f32::NEG_INFINITY, f32::NAN),
+        ] {
+            assert_eq!(
+                has_visible_scene_projection(&data, lower, upper),
+                !scene_projections(&data, lower, upper).is_empty(),
+                "range {lower}..{upper}",
+            );
+        }
+        assert_eq!(scene_projections(&data, f32::NEG_INFINITY, f32::INFINITY).len(), 2);
+    }
+
+    #[test]
+    fn list_projection_order_uses_priority_then_raw_name_then_bank() {
+        let mut data = super::super::data_services::DataServices::default();
+        let mut device = DesktopMessageDevice::default();
+        add_banks(&mut data, &mut device, 0, 7, b"a", 3, false);
+        add_banks(&mut data, &mut device, 1, 7, b"z", 1, false);
+        add_banks(&mut data, &mut device, 2, 7, b"\x82", 1, false);
+        add_banks(&mut data, &mut device, 3, 8, b"a", 1, false);
+        add_banks(&mut data, &mut device, 4, 7, b"scene", 1, true);
+        for bank in 0..3 {
+            set_projection(&mut data, 7, b"a", bank, if bank == 0 { 7 } else { -2 }, true);
+        }
+        set_projection(&mut data, 7, b"z", 0, -2, true);
+        set_projection(&mut data, 7, b"\x82", 0, -2, true);
+        set_projection(&mut data, 8, b"a", 0, -3, true);
+        set_projection(&mut data, 7, b"scene", 0, -4, true);
+
+        let actual: Vec<_> = projections(&data, 7).into_iter()
+            .map(|projection| (projection.priority, projection.name, projection.bank))
+            .collect();
+        assert_eq!(actual, [
+            (-2, b"a".to_vec(), 1),
+            (-2, b"a".to_vec(), 2),
+            (-2, b"z".to_vec(), 0),
+            (-2, b"\x82".to_vec(), 0),
+            (7, b"a".to_vec(), 0),
+        ]);
+    }
 }

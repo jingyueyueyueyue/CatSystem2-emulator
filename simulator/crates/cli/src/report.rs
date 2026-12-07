@@ -1,6 +1,6 @@
 use crate::content_audit::{self, AuditDiagnostic, GameAudit, WorkspaceAudit};
 use anyhow::{Context, Result};
-use cs2_desktop::{CompatibilityReport, HeadlessReport, LogicEvent};
+use cs2_player_core::{CompatibilityReport, HeadlessReport, LogicEvent};
 use cs2_runtime::{ArchiveIndex, ArchiveStatus, GameScan, ScanDiagnostic, ScanDiagnosticLevel};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -270,6 +270,7 @@ pub fn smoke_json(results: &[Value], failure_count: usize, frames: u64) -> Value
     })
 }
 
+#[cfg(feature = "desktop-host")]
 pub fn window_preflight_json(scan: &GameScan) -> Result<Value> {
     Ok(json!({
         "schema_version": SCHEMA_VERSION,
@@ -462,7 +463,7 @@ fn audit_diagnostic_json(diagnostic: &AuditDiagnostic) -> Value {
     })
 }
 
-fn capability_json(capability: &cs2_desktop::HostCapability) -> Value {
+fn capability_json(capability: &cs2_player_core::HostCapability) -> Value {
     json!({
         "status": capability.status,
         "detail": capability.detail,
@@ -477,7 +478,7 @@ fn event_json(event: &LogicEvent) -> Value {
     })
 }
 
-fn scene_node_json(node: &cs2_desktop::SceneNode) -> Value {
+fn scene_node_json(node: &cs2_player_core::SceneNode) -> Value {
     json!({
         "id": node.id,
         "kind": node.kind,
@@ -493,7 +494,7 @@ fn scene_node_json(node: &cs2_desktop::SceneNode) -> Value {
     })
 }
 
-fn particle_snapshot_json(snapshot: &cs2_desktop::ParticleSnapshot) -> Value {
+fn particle_snapshot_json(snapshot: &cs2_player_core::ParticleSnapshot) -> Value {
     json!({
         "frame": snapshot.frame,
         "objects": snapshot.objects,

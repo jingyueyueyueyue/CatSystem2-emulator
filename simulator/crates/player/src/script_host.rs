@@ -194,9 +194,6 @@ impl LoggingHost<'_> {
             return Ok(result.native_return());
         }
         if index == 925 && arguments.is_empty() {
-            if self.data_services.startup_companion_natives.as_ref().is_some_and(|companion| companion.native925_zero) {
-                return Ok(NativeReturn::Value(0));
-            }
             const KANMI_SSCRIPT_SHA256: &str =
                 cs2_runtime::engine_identity_quirks::KanmiParticleProducer::SSCRIPT;
             let verified = match self.data_services.kanmi_native925_verified {

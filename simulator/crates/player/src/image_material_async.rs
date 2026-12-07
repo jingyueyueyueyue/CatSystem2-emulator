@@ -235,41 +235,31 @@ impl Builder<'_> {
         for name in names { let anm = with_extension(&name, Some("anm")); if self.probe(&anm)? { return Ok(Some(anm)); } }
         Ok(None)
     }
-    fn decode(&mut self, name: &str, id: u32, animated: bool) -> Result<bool> {
+    fn decode(&mut self, name: &str, id: u32) -> Result<bool> {
         let Some(bytes) = self.read(name, false)? else { return Ok(false); };
         if bytes.is_empty() { return Ok(false); }
-        let mut any_frame = false;
-        let mut all_frames_valid = true;
-        let ids = if animated && bytes.starts_with(b"HG-3") {
-            HgFile::parse(&bytes).map(|file| file.frames.iter().map(|frame| frame.id).collect::<std::collections::BTreeSet<_>>().into_iter().collect())
-                .unwrap_or_else(|_| vec![id])
-        } else { vec![id] };
-        // Resolve a predecoded source once per encoded asset, before walking
-        // its animation directory. Each warm entry carries an immutable lease
-        // and a fixed-size digest; no multi-megabyte equality per frame.
-        let warm = if ids.contains(&0) && self.warm.iter().any(|entry| entry.source.len() == bytes.len()) {
+        // Resolve a predecoded source once per encoded asset. Each warm entry
+        // carries an immutable lease and a fixed-size digest; no multi-megabyte
+        // equality per frame.
+        let warm = if id == 0 && self.warm.iter().any(|entry| entry.source.len() == bytes.len()) {
             self.warm.iter().find(|entry| std::ptr::eq(entry.source.as_ref(), bytes.as_slice()))
                 .or_else(|| {
                     let digest = cs2_script::sha256(&bytes);
                     self.warm.iter().find(|entry| entry.source.len() == bytes.len() && entry.digest == digest)
                 }).map(|entry| entry.frame.clone())
         } else { None };
-        for id in ids {
-            if self.owner.strong_count() == 0 { return Err(native_state_error("image material cancelled")); }
-            let started = Instant::now();
-            let warm = (id == 0).then(|| warm.clone()).flatten();
-            let result = if let Some(frame) = warm { self.ready.warm_hits += 1; Ok(Some(frame)) }
-                else { check_decode_budget(&bytes, id, MAX_DECODED.saturating_sub(self.ready.decoded_bytes))?; decode_image_frame(&bytes, id) };
-            all_frames_valid &= result.is_ok();
-            if let Ok(Some(frame)) = &result {
-                any_frame = true;
-                self.ready.decoded_bytes = self.ready.decoded_bytes.checked_add(frame.pixels().len()).filter(|&bytes| bytes <= MAX_DECODED)
-                    .ok_or_else(|| native_state_error("image material decoded frames exceed 256 MiB"))?;
-            }
-            self.ready.decode_us += started.elapsed().as_micros();
-            self.ready.assets.iter_mut().find(|asset| asset.name.eq_ignore_ascii_case(name)).unwrap().frames.insert(id, result);
+        if self.owner.strong_count() == 0 { return Err(native_state_error("image material cancelled")); }
+        let started = Instant::now();
+        let result = if let Some(frame) = warm { self.ready.warm_hits += 1; Ok(Some(frame)) }
+            else { check_decode_budget(&bytes, id, MAX_DECODED.saturating_sub(self.ready.decoded_bytes))?; decode_image_frame(&bytes, id) };
+        let has_frame = matches!(&result, Ok(Some(_)));
+        if let Ok(Some(frame)) = &result {
+            self.ready.decoded_bytes = self.ready.decoded_bytes.checked_add(frame.pixels().len()).filter(|&bytes| bytes <= MAX_DECODED)
+                .ok_or_else(|| native_state_error("image material decoded frames exceed 256 MiB"))?;
         }
-        Ok(any_frame && all_frames_valid)
+        self.ready.decode_us += started.elapsed().as_micros();
+        self.ready.assets.iter_mut().find(|asset| asset.name.eq_ignore_ascii_case(name)).unwrap().frames.insert(id, result);
+        Ok(has_frame)
     }
     fn configuration(&mut self, save_root: &std::path::Path) -> Result<()> {
         self.aliases()?;
@@ -325,7 +315,7 @@ fn prepare(resources: &ResourceIndex, request: Request, charge: Charge, owner: &
             let animated = animation.is_some();
             if !animated && !request.initialized && builder.ready.configuration.is_none() { builder.configuration(&request.save_root)?; }
             if animated || !request.cached.contains(&ImageManager::key(&physical, id)) {
-                let has_frame = builder.decode(&physical, id, animated)?;
+                let has_frame = builder.decode(&physical, id)?;
                 if has_frame && let Some(animation) = animation { builder.read(&animation, false)?; }
             }
         }
@@ -363,6 +353,115 @@ fn check_decode_budget(bytes: &[u8], id: u32, remaining: usize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+
+    fn hg3_frame() -> Vec<u8> {
+        let mut bytes = b"HG-3".to_vec();
+        bytes.extend([12u32, 0x300, 0, 0].into_iter().flat_map(u32::to_le_bytes));
+        bytes.extend_from_slice(b"stdinfo\0");
+        bytes.extend([56u32, 40, 1, 1, 32, 0, 0, 1, 1, 1, 0, 0]
+            .into_iter().flat_map(u32::to_le_bytes));
+        bytes.extend_from_slice(b"img_al\0\0");
+        bytes.extend([0u32, 17, 9, 1].into_iter().flat_map(u32::to_le_bytes));
+        bytes.extend([120, 156, 83, 5, 0, 0, 38, 0, 38]);
+        bytes
+    }
+
+    fn hg3_animation() -> Vec<u8> {
+        let ids = [0u32, 7, 3];
+        let mut bytes = b"HG-3".to_vec();
+        bytes.extend([12u32, 0x300].into_iter().flat_map(u32::to_le_bytes));
+        for (index, id) in ids.into_iter().enumerate() {
+            let mut frame = hg3_frame().split_off(12);
+            let next = if index + 1 == ids.len() { 0 } else { frame.len() as u32 };
+            frame[..4].copy_from_slice(&next.to_le_bytes());
+            frame[4..8].copy_from_slice(&id.to_le_bytes());
+            bytes.extend(frame);
+        }
+        bytes
+    }
+
+    fn decode_animated_hg3(id: u32, warm: bool) -> Result<(Ready, bool)> {
+        let scratch = Scratch(std::env::temp_dir().join(format!("cs2-image-demand-{}-{}",
+            std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos())));
+        let image = scratch.0.join("image");
+        std::fs::create_dir_all(&image).map_err(|_| native_state_error("test directory"))?;
+        std::fs::write(scratch.0.join("startup.xml"), b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><document><INT><int00><name>image</name><int>image.int</int><ext>hg3</ext><dir>image</dir></int00></INT></document>")
+            .map_err(|_| native_state_error("test startup fixture"))?;
+        let bytes = hg3_animation();
+        std::fs::write(image.join("sample.hg3"), &bytes).map_err(|_| native_state_error("test HG3 fixture"))?;
+        let mut anm = vec![0; 32];
+        anm[..4].copy_from_slice(b"ANM\0");
+        std::fs::write(image.join("sample.anm"), anm).map_err(|_| native_state_error("test ANM fixture"))?;
+        let resources = ResourceIndex::scan(&scratch.0).map_err(|_| native_state_error("test resource scan"))?;
+        let owner: Arc<Slot> = Default::default();
+        let warm = if warm {
+            let source: Arc<[u8]> = Arc::from(bytes.as_slice());
+            let frame = RgbaFrame::from_rgba8(1, 1, vec![90, 80, 70, 255])
+                .map_err(|_| native_state_error("test warm frame"))?;
+            vec![WarmFrame { digest: cs2_script::sha256(&source), source, frame }]
+        } else { vec![] };
+        let mut builder = Builder { versions: Versions::default(), resources: &resources,
+            owner: &Arc::downgrade(&owner), warm, ready: Ready { name: None, assets: vec![], aliases: Some(Default::default()),
+                configuration: None, setup: None, read_us: 0, decode_us: 0, wall_us: 0, source_bytes: 0,
+                decoded_bytes: 0, warm_hits: 0, _charge: Charge(0) } };
+        let animation = builder.animation("image.int/sample.hg3")?.expect("test companion ANM");
+        let has_frame = builder.decode("image.int/sample.hg3", id)?;
+        if has_frame { builder.read(&animation, false)?; }
+        builder.ready.validate(&resources)?;
+        Ok((builder.ready, has_frame))
+    }
+
+    #[test]
+    fn animated_hg3_decodes_only_the_requested_frame() -> Result<()> {
+        let (ready, has_frame) = decode_animated_hg3(7, false)?;
+        assert!(has_frame);
+        let asset = ready.assets.iter().find(|asset| asset.name == "image.int/sample.hg3").unwrap();
+        assert_eq!(asset.frames.keys().copied().collect::<Vec<_>>(), [7]);
+        let bytes = asset.bytes.clone().unwrap();
+        let actual = ready.frame(&bytes, 7).expect("requested frame result")?.expect("requested frame");
+        let expected = decode_image_frame(&bytes, 7)?.expect("normal requested frame");
+        assert_eq!(actual.pixels(), expected.pixels());
+        assert_eq!(actual.metadata(), expected.metadata());
+        assert_eq!(actual.hg_attributes(), expected.hg_attributes());
+        assert_eq!(ready.decoded_bytes, actual.pixels().len());
+        assert!(ready.frame(&bytes, 0).is_none());
+        assert!(ready.frame(&bytes, 3).is_none());
+        assert!(decode_image_frame(&bytes, 0)?.is_some());
+        assert!(ready.asset("image.int/sample.anm", false).flatten().is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn animated_hg3_missing_id_retains_the_normal_empty_result() -> Result<()> {
+        let (ready, has_frame) = decode_animated_hg3(99, false)?;
+        assert!(!has_frame);
+        let asset = ready.assets.iter().find(|asset| asset.name == "image.int/sample.hg3").unwrap();
+        assert_eq!(asset.frames.keys().copied().collect::<Vec<_>>(), [99]);
+        let bytes = asset.bytes.clone().unwrap();
+        assert!(ready.frame(&bytes, 99).expect("missing id result")?.is_none());
+        assert!(ready.frame(&bytes, 0).is_none());
+        assert!(decode_image_frame(&bytes, 99)?.is_none());
+        assert_eq!(ready.decoded_bytes, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn animated_hg3_requested_zero_still_uses_its_warm_frame() -> Result<()> {
+        let (ready, has_frame) = decode_animated_hg3(0, true)?;
+        assert!(has_frame);
+        assert_eq!(ready.warm_hits, 1);
+        let asset = ready.assets.iter().find(|asset| asset.name == "image.int/sample.hg3").unwrap();
+        assert_eq!(asset.frames.keys().copied().collect::<Vec<_>>(), [0]);
+        let bytes = asset.bytes.clone().unwrap();
+        let actual = ready.frame(&bytes, 0).expect("warm frame result")?.expect("warm frame");
+        assert_eq!(actual.pixels(), [90, 80, 70, 255]);
+        assert_eq!(ready.decoded_bytes, actual.pixels().len());
+        assert!(ready.frame(&bytes, 7).is_none());
+        Ok(())
+    }
 
     #[test]
     fn prepared_frames_accept_only_the_retained_immutable_allocation() -> Result<()> {

@@ -4,12 +4,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use cs2_renderer::{BlendMode, Canvas, Color, Rect, RgbaFrame};
+use cs2_renderer::{BlendMode, Canvas, Color, Rect, RgbaFrame, SceneOverflowSnapshot};
 use cs2_runtime::message_object::kx::KxMesh;
 use cs2_script::{NativeReturn, Result, ScriptError, Vm};
 
 use crate::{HeadlessPlayer, LoggingHost, SceneNode, expand_kcs_format};
-use crate::canvas_native::{VramOverflow, VramOverflowSnapshot};
+use crate::canvas_native::VramOverflow;
 
 const IDENTITY: [f32; 16] = [
     1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
@@ -44,7 +44,7 @@ mod shared_mesh_wire {
 /// The selected live view hook runs on the logic thread. The worker receives
 /// only immutable geometry/texture leases and copied transform/camera values.
 pub(crate) struct KxGeometryDraw { draw: Option<KxFrozenDraw> }
-struct KxFrozenDraw { mesh: Arc<KxMesh>, texture: Option<RgbaFrame>, overflow: Option<VramOverflowSnapshot>, view: KxPlaneView,
+struct KxFrozenDraw { mesh: Arc<KxMesh>, texture: Option<RgbaFrame>, overflow: Option<SceneOverflowSnapshot>, view: KxPlaneView,
     cameras: BTreeMap<u32, crate::movie_plane::PlaneCamera>,
     projection: crate::movie_plane_render::MoviePlaneProjection }
 impl KxGeometryDraw {
@@ -876,7 +876,7 @@ struct KxTexture<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum Overflow<'a> { Live(&'a VramOverflow), Frozen(&'a VramOverflowSnapshot) }
+enum Overflow<'a> { Live(&'a VramOverflow), Frozen(&'a SceneOverflowSnapshot) }
 impl Overflow<'_> {
     fn dimensions(self) -> [u32; 2] { match self { Self::Live(atlas) => atlas.dimensions(), Self::Frozen(atlas) => atlas.dimensions() } }
     fn pixel(self, x: u32, y: u32) -> Option<Color> { match self { Self::Live(atlas) => atlas.pixel(x, y), Self::Frozen(atlas) => atlas.pixel(x, y) } }
@@ -889,7 +889,7 @@ impl<'a> KxTexture<'a> {
         Self { viewport, overflow, size }
     }
 
-    fn from_snapshot(viewport: &'a RgbaFrame, overflow: Option<&'a VramOverflowSnapshot>) -> Self {
+    fn from_snapshot(viewport: &'a RgbaFrame, overflow: Option<&'a SceneOverflowSnapshot>) -> Self {
         let overflow = overflow.map(Overflow::Frozen);
         let size = overflow.map_or([viewport.width(), viewport.height()], Overflow::dimensions);
         Self { viewport, overflow, size }
