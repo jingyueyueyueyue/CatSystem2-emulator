@@ -125,7 +125,7 @@ impl HeadlessPlayer {
         } else {
             // Older components never admitted lower/transition task records.
             // They cannot provide missing consumers for a newer graph.
-            if kinds.values().any(|kind| matches!(kind, 26 | 27 | 41 | 42)) {
+            if kinds.values().any(|kind| matches!(kind, 26..=31 | 41 | 42)) {
                 bail!("legacy FES extension checkpoint lacks lower/transition task state");
             }
             let old: Legacy = if bytes.is_empty() {

@@ -12,7 +12,7 @@ use crate::scene_tools::SceneMessageMemorySnapshot;
 
 // Desktop additionally proves the actual consumers: 41/42 must be the live
 // FES SCROLL2/SLIDER lower tasks, never an unrelated legacy model kind42.
-pub const SUPPORTED_TASK_KINDS: &[u32] = &[0, 1, 2, 6, 11, 12, 13, 15, 16, 18, 25, 26, 27, 34, 41, 42];
+pub const SUPPORTED_TASK_KINDS: &[u32] = &[0, 1, 2, 6, 11, 12, 13, 15, 16, 18, 25, 26, 27, 28, 29, 30, 31, 34, 41, 42];
 pub use cs2_formats::save::MAX_HOST_GRAPH_BYTES as MAX_GRAPH_BYTES;
 pub use cs2_script::data_snapshot::wire_bytes;
 const MAX_COMPONENT_BYTES: usize = 64 * 1024 * 1024;

@@ -1,4 +1,4 @@
-//! Type 26/27/28 canvas transitions and ordinary 196/197/198/200/203.
+//! Type 26..=31 canvas transitions and ordinary 196/197/198/200/203.
 //! Sources are borrowed wrapper handles; work pixels and preparation state
 //! belong to the transition. No original executable or graphics API is used.
 use std::collections::{BTreeMap, VecDeque};
@@ -12,6 +12,11 @@ use super::plane_native::native_image_offset;
 
 #[path = "transition_state.rs"]
 mod checkpoint;
+#[path = "transition_messages.rs"]
+mod messages;
+#[cfg(test)]
+#[path = "transition_reference.rs"]
+mod reference;
 
 #[derive(Default)]
 pub(super) struct TransitionStore {
@@ -39,13 +44,11 @@ struct TransitionSample {
     inputs: [Option<FramePixelIdentity>; 3],
     region: [u32; 4],
     progress: u32,
-    ended: bool,
-    full: bool,
 }
 
 impl TransitionSample {
-    fn matches(&self, inputs: [Option<&RgbaFrame>; 3], region: [u32; 4], progress: u32, ended: bool, full: bool) -> bool {
-        self.region == region && self.progress == progress && self.ended == ended && self.full == full
+    fn matches(&self, inputs: [Option<&RgbaFrame>; 3], region: [u32; 4], progress: u32) -> bool {
+        self.region == region && self.progress == progress
             && self.inputs.iter().zip(inputs).all(|(old, current)| match (old, current) {
                 (Some(old), Some(current)) => old.matches(current),
                 (None, None) => true,
@@ -74,11 +77,11 @@ impl LoggingHost<'_> {
             .is_some_and(|(_, deletion, _)| deletion != 0)
         { return Ok(if index == 200 { NativeReturn::Value(0) } else { NativeReturn::Continue }); }
         if index == 196 && !(17..=31).contains(&kind) { return Ok(NativeReturn::Continue); }
-        if !matches!(kind, 26..=28) {
+        if !matches!(kind, 26..=31) {
             return Err(native_state_error("transition task type needs its independent record/effect"));
         }
         let code = match index {
-            196 => if kind == 27 { 281 } else { 280 },
+            196 => prepare_code(kind),
             197 => 263, 198 => 264, 200 => 265, 203 => 267,
             _ => return Err(cs2_script::ScriptError::UnimplementedNativeCall { index }),
         };
@@ -96,12 +99,14 @@ impl LoggingHost<'_> {
         output: &mut u32, vm: Option<&mut Vm>,
     ) -> cs2_script::Result<bool> {
         let Some(kind) = self.scene.scene_nodes.get(&target).map(|node| node.kind) else { return Ok(false); };
-        if !matches!(kind, 26..=28) { return Ok(false); }
-        let code = packet[1];
-        if !matches!(code, 263..=267 | 280 | 281) { return Ok(false); }
+        if !matches!(kind, 26..=31) { return Ok(false); }
+        let start = self.data_services.ordinary_native_table.as_ref().and_then(|table| table.raster_messages())
+            .or_else(|| self.data_services.startup_companion_natives.as_ref().and_then(|companion| companion.raster_messages))
+            .map(|messages| messages.start);
+        let Some(code) = messages::normalize(packet[1], start) else { return Ok(false); };
         let size = match code {
-            280 | 281 => record_size(kind),
-            266 => if kind == 28 { 8 } else { 20 },
+            280..=284 => record_size(kind),
+            266 => replacement_size(kind),
             _ => 0,
         };
         let input = if size != 0 {
@@ -127,20 +132,26 @@ impl LoggingHost<'_> {
             .is_some_and(|(_, deleted, _)| deleted != 0)
         { return Ok(()); }
         let now = self.data_services.tasks.task_clock(target).map_or(0, |clock| clock.elapsed());
-        if matches!(code, 280 | 281) {
-            if code != if kind == 27 { 281 } else { 280 } {
+        if matches!(code, 280..=284) {
+            if code != prepare_code(kind) && !(kind == 28 && code == 280) {
                 bail!("transition prepare command does not match its task type");
             }
             self.data_services.transitions.tasks.remove(&target);
             let input = input.context("transition preparation record is absent")?;
             if input.len() < record_size(kind) { bail!("transition preparation record is truncated"); }
-            let words: Vec<_> = input[..record_size(kind)].chunks_exact(4)
+            let mut words: Vec<_> = input[..record_size(kind)].chunks_exact(4)
                 .map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect();
-            let handles: &[usize] = match kind { 26 => &[1, 4, 7], 27 => &[1, 4], 28 => &[1, 4], _ => unreachable!() };
+            // Wipe3/Alpha3 insert a per-mask transition window after the
+            // duration. Keep the common image record indices internally.
+            if matches!(kind, 30 | 31) {
+                let window = words.remove(1);
+                words.push(if window == 0 { 1 } else { window });
+            }
+            let handles: &[usize] = if is_mask_pair(kind) { &[1, 4, 7] } else { &[1, 4] };
             if handles.iter().any(|&index| words[index] == 0) { return Ok(()); }
             let first = self.scene.image_handles.get(&words[1]).context("transition first source is not an image wrapper")?.clone();
             let size = match kind {
-                26 => {
+                26 | 29 | 30 => {
                     let second = self.scene.image_handles.get(&words[4]).context("wipe second source disappeared")?;
                     [first.width().min(second.width()), first.height().min(second.height())]
                 }
@@ -159,7 +170,7 @@ impl LoggingHost<'_> {
                     }
                     size
                 }
-                28 => [words[7], words[8]],
+                28 | 31 => [words[7], words[8]],
                 _ => unreachable!(),
             };
             let length = (size[0] as usize).checked_mul(size[1] as usize)
@@ -169,19 +180,19 @@ impl LoggingHost<'_> {
             pixels.try_reserve_exact(length)?;
             pixels.resize(length, 0);
             let mut task = Transition {
-                kind, duration: (words[0] as i32).max(1) as u32, words,
+                kind, duration: transition_duration(kind, &words), words,
                 started: 0, speed: 1., active: false, size, pixels,
                 output: Point::default(), local: [0; 2], submitted: false, rendered: None, rendered_sample: None,
             };
             task.output = match kind {
-                26 => Point::new(task.words[8] as i32, task.words[9] as i32),
+                26 | 29 | 30 => Point::new(task.words[8] as i32, task.words[9] as i32),
                 27 => Point::new(task.words[7] as i32, task.words[8] as i32),
-                28 => Point::new(task.words[5] as i32, task.words[6] as i32),
+                28 | 31 => Point::new(task.words[5] as i32, task.words[6] as i32),
                 _ => unreachable!(),
             };
             task.local = match kind {
-                26 => [task.words[12], task.words[13]],
-                28 => [task.words[10], task.words[11]],
+                26 | 29 | 30 => [task.words[12], task.words[13]],
+                28 | 31 => [task.words[10], task.words[11]],
                 _ => [0; 2],
             };
             self.prepare_transition_sources(&mut task)?;
@@ -209,8 +220,9 @@ impl LoggingHost<'_> {
                 }
                 266 => {
                     let input = input.context("transition replacement source record is absent")?;
-                    task.words[1] = read_u32(input, 4)?;
-                    if task.kind != 28 { task.words[4] = read_u32(input, 16)?; }
+                    let extra = if matches!(task.kind, 30 | 31) { 4 } else { 0 };
+                    task.words[1] = read_u32(input, 4 + extra)?;
+                    if !is_alpha(task.kind) { task.words[4] = read_u32(input, 16 + extra)?; }
                     if task.kind == 27 {
                         let first = self.scene.image_handles.get(&task.words[1]).context("fade replacement first source missing")?;
                         let second = self.scene.image_handles.get(&task.words[4]).context("fade replacement second source missing")?;
@@ -231,16 +243,21 @@ impl LoggingHost<'_> {
         let first = self.scene.image_handles.get(&first_handle).context("transition first image missing")?.clone();
         let first_top_down = self.is_list_output_wrapper(first_handle);
         validate_region(&first, [task.words[2], task.words[3]], task.size)?;
-        if task.kind == 28 {
-            let mask = self.scene.image_handles.get(&task.words[4]).context("alpha wipe mask missing")?;
+        if is_alpha(task.kind) || task.kind == 29 {
+            let mask_index = if task.kind == 29 { 7 } else { 4 };
+            let mask = self.scene.image_handles.get(&task.words[mask_index]).context("wipe mask missing")?;
             validate_local(task, mask)?;
+            if task.kind == 29 {
+                let second = self.scene.image_handles.get(&task.words[4]).context("wipe2 second image missing")?;
+                validate_region(second, [task.words[5], task.words[6]], task.size)?;
+            }
             let row_bytes = task.size[0] as usize * 4;
             for row in 0..task.size[1] {
                 let source = native_image_offset(&first, task.words[2], task.words[3] + row, first_top_down);
                 let target = row as usize * row_bytes;
                 task.pixels[target..target + row_bytes].copy_from_slice(&first.pixels()[source..source + row_bytes]);
             }
-            if task.words[9] != 0 {
+            if is_alpha(task.kind) && task.words[9] != 0 {
                 for pixel in task.pixels.chunks_exact_mut(4) { pixel[3] = 0; }
             }
             return Ok(());
@@ -250,7 +267,7 @@ impl LoggingHost<'_> {
         let second = self.scene.image_handles.get(&second_handle).context("transition second image missing")?.clone();
         let second_top_down = self.is_list_output_wrapper(second_handle);
         validate_region(&second, [task.words[5], task.words[6]], task.size)?;
-        if task.kind == 26 {
+        if is_mask_pair(task.kind) {
             validate_local(task, self.scene.image_handles.get(&task.words[7]).context("wipe mask missing")?)?;
         }
         let shared = first_handle == second_handle
@@ -298,40 +315,44 @@ impl LoggingHost<'_> {
             ((now.wrapping_sub(task.started) as f32 * task.speed).trunc() as u64) as u32
         };
         let ended = elapsed >= task.duration;
+        if ended {
+            return self.complete_transition(task, natural);
+        }
         let first_top_down = self.is_list_output_wrapper(task.words[1]);
-        let second_top_down = task.kind != 28 && self.is_list_output_wrapper(task.words[4]);
+        let second_top_down = !is_alpha(task.kind) && self.is_list_output_wrapper(task.words[4]);
         let first = self.scene.image_handles.get(&task.words[1]).context("transition first source was released")?;
         validate_region(first, [task.words[2], task.words[3]], task.size)?;
-        let second = if task.kind != 28 {
+        let second = if !is_alpha(task.kind) {
             let second = self.scene.image_handles.get(&task.words[4]).context("transition second source was released")?;
             validate_region(second, [task.words[5], task.words[6]], task.size)?;
             Some(second)
         } else { None };
         let mask = if task.kind != 27 {
-            Some(self.scene.image_handles.get(&task.words[if task.kind == 26 { 7 } else { 4 }])
+            Some(self.scene.image_handles.get(&task.words[if is_mask_pair(task.kind) { 7 } else { 4 }])
                 .context("transition mask was released")?)
         } else { None };
-        let region = if ended && task.kind != 28 { [0, 0, task.size[0], task.size[1]] }
-            else if let Some(mask) = mask {
+        let region = if let Some(mask) = mask {
                 validate_local(task, mask)?;
                 [task.local[0], task.local[1],
                     (task.size[0] - task.local[0]).min(mask.width()),
                     (task.size[1] - task.local[1]).min(mask.height())]
             } else { [0, 0, task.size[0], task.size[1]] };
-        let progress = if ended { 256 }
-            else { elapsed.wrapping_shl(if task.kind == 27 { 8 } else { 9 }) / task.duration };
-        let full = ended && (task.kind != 28 || natural);
+        let progress = if matches!(task.kind, 30 | 31) { elapsed }
+            else { elapsed.wrapping_shl(if matches!(task.kind, 27 | 29) { 8 } else { 9 }) / task.duration };
         let inputs = [Some(first), second, mask];
         if let Some((at, frame)) = &task.rendered
-            && task.rendered_sample.as_ref().is_some_and(|sample| sample.matches(inputs, region, progress, ended, full))
+            && task.rendered_sample.as_ref().is_some_and(|sample| sample.matches(inputs, region, progress))
         {
-            if ended { task.active = false; }
-            if full { task.local = [0; 2]; }
             self.submit_transition_frame(*at, frame)?;
             task.submitted = true;
             return Ok(());
         }
         task.rendered_sample = None;
+        let weights = matches!(task.kind, 30 | 31).then(|| {
+            let duration = (task.words[0] as i32).max(1);
+            let window = task.words[if task.kind == 30 { 14 } else { 12 }];
+            std::array::from_fn::<_, 256, _>(|blue| soft_mask_weight(duration, window, elapsed, blue as u8))
+        });
         let row_bytes = region[2] as usize * 4;
         for row in 0..region[3] {
             let [x, y] = [region[0], region[1] + row];
@@ -339,22 +360,26 @@ impl LoggingHost<'_> {
             let output = &mut task.pixels[target..target + row_bytes];
             let a = native_image_offset(first, task.words[2] + x, task.words[3] + y, first_top_down);
             let first = &first.pixels()[a..a + row_bytes];
-            let mask_row = mask.filter(|_| !ended).map(|mask| {
+            let mask_row = mask.map(|mask| {
                 let start = native_image_offset(mask, 0, row, false);
                 &mask.pixels()[start..start + row_bytes]
             });
             if let Some(second) = second {
                 let b = native_image_offset(second, task.words[5] + x, task.words[6] + y, second_top_down);
                 let second = &second.pixels()[b..b + row_bytes];
-                if ended {
-                    output.copy_from_slice(second);
-                } else if let Some(mask) = mask_row {
+                if let Some(mask) = mask_row {
                     for (((output, first), second), mask) in output.chunks_exact_mut(4)
                         .zip(first.chunks_exact(4)).zip(second.chunks_exact(4)).zip(mask.chunks_exact(4))
                     {
-                        let weight = mask_weight(progress, mask[2]);
-                        for i in 0..4 {
-                            output[i] = blend_channel(first[i], second[i], weight);
+                        if task.kind == 29 {
+                            // Wipe2 selects an entire source pixel. Its mask
+                            // threshold is independent of Wipe's soft blend.
+                            output.copy_from_slice(if u32::from(mask[2]) >= 256 - progress { second } else { first });
+                        } else {
+                            let weight = weights.as_ref().map_or_else(|| mask_weight(progress, mask[2]), |weights| weights[mask[2] as usize]);
+                            for i in 0..4 {
+                                output[i] = blend_channel(first[i], second[i], weight);
+                            }
                         }
                     }
                 } else {
@@ -365,15 +390,14 @@ impl LoggingHost<'_> {
                 }
             } else {
                 for (column, (output, first)) in output.chunks_exact_mut(4).zip(first.chunks_exact(4)).enumerate() {
-                    let weight = mask_row.map_or(progress.min(256), |mask| mask_weight(progress, mask[column * 4 + 2]));
+                    let weight = mask_row.map_or(256, |mask| weights.as_ref().map_or_else(
+                        || mask_weight(progress, mask[column * 4 + 2]), |weights| weights[mask[column * 4 + 2] as usize]));
                     let alpha = ((u32::from(first[3]) * weight) >> 8) as u8;
                     output[3] = if task.words[9] != 0 { alpha } else { !alpha };
                 }
             }
         }
-        if ended { task.active = false; }
-        if full { task.local = [0; 2]; }
-        let (at, frame) = if full || task.kind == 27 {
+        let (at, frame) = if matches!(task.kind, 26 | 27) {
             (task.output, RgbaFrame::from_rgba8(task.size[0], task.size[1], task.pixels.clone())?)
         } else {
             let mut pixels = Vec::with_capacity(region[2] as usize * region[3] as usize * 4);
@@ -385,11 +409,62 @@ impl LoggingHost<'_> {
                 RgbaFrame::from_rgba8(region[2], region[3], pixels)?)
         };
         let sample = TransitionSample {
-            inputs: inputs.map(|frame| frame.map(RgbaFrame::pixel_identity)), region, progress, ended, full,
+            inputs: inputs.map(|frame| frame.map(RgbaFrame::pixel_identity)), region, progress,
         };
         self.submit_transition_frame(at, &frame)?;
         task.rendered = Some((at, frame));
         task.rendered_sample = Some(sample);
+        task.submitted = true;
+        Ok(())
+    }
+
+    fn complete_transition(&mut self, task: &mut Transition, natural: bool) -> Result<()> {
+        if is_alpha(task.kind) {
+            if !natural {
+                let first = self.scene.image_handles.get(&task.words[1]).context("alpha wipe source was released")?;
+                let mask = self.scene.image_handles.get(&task.words[4]).context("alpha wipe mask was released")?;
+                validate_region(first, [task.words[2], task.words[3]], task.size)?;
+                validate_local(task, mask)?;
+                let top_down = self.is_list_output_wrapper(task.words[1]);
+                let width = (task.size[0] - task.local[0]).min(mask.width());
+                let height = (task.size[1] - task.local[1]).min(mask.height());
+                for row in 0..height {
+                    for column in 0..width {
+                        let x = task.local[0] + column;
+                        let y = task.local[1] + row;
+                        let source = native_image_offset(first, task.words[2] + x, task.words[3] + y, top_down);
+                        let blue = mask.pixels()[native_image_offset(mask, column, row, false) + 2];
+                        let weight = if task.kind == 31 {
+                            soft_mask_weight((task.words[0] as i32).max(1), task.words[12], task.duration, blue)
+                        } else { mask_weight(512, blue) };
+                        let alpha = ((u32::from(first.pixels()[source + 3]) * weight) >> 8) as u8;
+                        let target = (y as usize * task.size[0] as usize + x as usize) * 4 + 3;
+                        task.pixels[target] = if task.words[9] != 0 { alpha } else { !alpha };
+                    }
+                }
+            }
+            // Natural expiry publishes the last sampled alpha work surface.
+            // It does not take an additional sample or access borrowed sources.
+        } else {
+            let second = self.scene.image_handles.get(&task.words[4]).context("transition destination was released")?;
+            validate_region(second, [task.words[5], task.words[6]], task.size)?;
+            let top_down = self.is_list_output_wrapper(task.words[4]);
+            let row_bytes = task.size[0] as usize * 4;
+            for row in 0..task.size[1] {
+                let source = native_image_offset(second, task.words[5], task.words[6] + row, top_down);
+                let target = row as usize * row_bytes;
+                task.pixels[target..target + row_bytes].copy_from_slice(&second.pixels()[source..source + row_bytes]);
+            }
+        }
+        task.active = false;
+        if natural { task.local = [0; 2]; }
+        let at = if !natural && matches!(task.kind, 28..=31) {
+            Point::new(task.output.x.wrapping_add(task.local[0] as i32), task.output.y.wrapping_add(task.local[1] as i32))
+        } else { task.output };
+        let frame = RgbaFrame::from_rgba8(task.size[0], task.size[1], task.pixels.clone())?;
+        task.rendered_sample = None;
+        self.submit_transition_frame(at, &frame)?;
+        task.rendered = Some((at, frame));
         task.submitted = true;
         Ok(())
     }
@@ -433,7 +508,21 @@ fn blend_channel(first: u8, second: u8, weight: u32) -> u8 {
     ((u32::from(first) * (256 - weight) + u32::from(second) * weight) >> 8) as u8
 }
 
-fn record_size(kind: u32) -> usize { match kind { 26 => 56, 27 => 44, 28 => 48, _ => 0 } }
+fn is_alpha(kind: u32) -> bool { matches!(kind, 28 | 31) }
+fn is_mask_pair(kind: u32) -> bool { matches!(kind, 26 | 29 | 30) }
+fn prepare_code(kind: u32) -> u32 { match kind { 27 => 281, 28 => 282, 30 => 283, 31 => 284, _ => 280 } }
+fn record_size(kind: u32) -> usize { match kind { 26 | 29 => 56, 27 => 44, 28 => 48, 30 => 60, 31 => 52, _ => 0 } }
+fn replacement_size(kind: u32) -> usize { match kind { 28 => 8, 30 => 24, 31 => 12, _ => 20 } }
+fn transition_duration(kind: u32, words: &[u32]) -> u32 {
+    let duration = (words[0] as i32).max(1) as u32;
+    if matches!(kind, 30 | 31) { duration.wrapping_add(words[if kind == 30 { 14 } else { 12 }]) } else { duration }
+}
+fn soft_mask_weight(duration: i32, window: u32, elapsed: u32, blue: u8) -> u32 {
+    let start = (duration as u32).wrapping_sub((duration.wrapping_mul(i32::from(blue)) / 255) as u32);
+    if elapsed < start { 0 }
+    else if elapsed > start.wrapping_add(window) { 256 }
+    else { elapsed.wrapping_sub(start).wrapping_shl(8) / window }
+}
 fn validate_region(image: &RgbaFrame, origin: [u32; 2], size: [u32; 2]) -> Result<()> {
     if origin[0] > image.width() || origin[1] > image.height()
         || size[0] > image.width() - origin[0] || size[1] > image.height() - origin[1]
@@ -458,6 +547,131 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
+    fn wipe2_native_prepare_hard_threshold_and_immediate_completion() -> Result<()> {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let root = std::env::temp_dir().join(format!("cs2-wipe2-{nonce}"));
+        std::fs::create_dir(&root)?;
+        let player = HeadlessPlayer::open_with_save_root(&root, root.join("save"));
+        std::fs::remove_dir(&root)?;
+        let mut player = player?;
+        player.with_host(|host| {
+            // Transparent source RGB must remain untouched for Wipe2.
+            let first = [20, 40, 60, 0].repeat(6);
+            let second = [80, 100, 120, 200].repeat(6);
+            host.scene.image_handles.insert(101, RgbaFrame::from_rgba8(3, 2, first.clone())?);
+            host.scene.image_handles.insert(102, RgbaFrame::from_rgba8(3, 2, second.clone())?);
+            host.scene.image_handles.insert(103, RgbaFrame::from_rgba8(2, 1,
+                vec![0, 0, 127, 255, 0, 0, 128, 255])?);
+            let id = host.create_task_object(29, 0, b"wipe2", b"")?;
+            let mut vm = Vm::new();
+            vm.load_program(cs2_script::KcsProgram::from_code(&[0x3b], Vec::new(), 64)?, Vec::new())?;
+            let record: [u32; 14] = [100, 101, 0, 0, 102, 0, 0, 103, 4, 8, 99, 99, 1, 1];
+            let address = vm.allocate_region(&record.map(u32::to_le_bytes).concat())?;
+            let args = [id, address].map(u32::to_le_bytes).concat();
+            assert_eq!(host.transition_native(196, &args, &mut vm)?, NativeReturn::Continue);
+            assert_eq!(host.scene.image_handles[&101].pixels(), first);
+            let query = id.to_le_bytes();
+            assert_eq!(host.transition_native(200, &query, &mut vm)?, NativeReturn::Value(0));
+            host.transition_native(197, &query, &mut vm)?;
+            assert_eq!(host.transition_native(200, &query, &mut vm)?, NativeReturn::Value(1));
+            let mut task = host.data_services.transitions.tasks.remove(&id).unwrap();
+            host.sample_transition(&mut task, 50, false, true)?;
+            let (at, frame) = task.rendered.as_ref().unwrap();
+            assert_eq!(*at, Point::new(5, 9));
+            assert_eq!(frame.dimensions(), (2, 1));
+            assert_eq!(frame.pixels(), [20, 40, 60, 0, 80, 100, 120, 200]);
+            host.data_services.transitions.tasks.insert(id, task);
+            host.transition_native(203, &query, &mut vm)?;
+            assert_eq!(host.transition_native(200, &query, &mut vm)?, NativeReturn::Value(0));
+            let mut task = host.data_services.transitions.tasks.remove(&id).unwrap();
+            let (at, frame) = task.rendered.as_ref().unwrap();
+            assert_eq!(*at, Point::new(5, 9));
+            assert_eq!(frame.dimensions(), (3, 2));
+            assert_eq!(frame.pixels(), second);
+            assert_eq!(task.local, [1, 1]);
+            // The cached forced frame cannot substitute for natural completion.
+            host.sample_transition(&mut task, 100, false, true)?;
+            assert_eq!(task.rendered.as_ref().unwrap().0, Point::new(4, 8));
+            assert_eq!(task.local, [0, 0]);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn wipe2_queued_prepare_owns_record_and_release_discards_work() -> Result<()> {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let root = std::env::temp_dir().join(format!("cs2-wipe2-queue-{nonce}"));
+        std::fs::create_dir(&root)?;
+        let player = HeadlessPlayer::open_with_save_root(&root, root.join("save"));
+        std::fs::remove_dir(&root)?;
+        let mut player = player?;
+        player.with_host(|host| {
+            host.scene.image_handles.insert(101, RgbaFrame::from_rgba8(1, 1, vec![1, 2, 3, 4])?);
+            host.scene.image_handles.insert(102, RgbaFrame::from_rgba8(1, 1, vec![5, 6, 7, 8])?);
+            host.scene.image_handles.insert(103, RgbaFrame::from_rgba8(1, 1, vec![0, 0, 255, 255])?);
+            let id = host.create_task_object(29, 0, b"wipe2", b"")?;
+            let mut vm = Vm::new();
+            vm.load_program(cs2_script::KcsProgram::from_code(&[0x3b], Vec::new(), 64)?, Vec::new())?;
+            let record: [u32; 14] = [10, 101, 0, 0, 102, 0, 0, 103, 0, 0, 1, 1, 0, 0];
+            let bytes = record.map(u32::to_le_bytes).concat();
+            let address = vm.allocate_region(&bytes)?;
+            assert!(host.dispatch_transition_message(id, [id, 280, 0, address], true, &mut 0, Some(&mut vm))?);
+            vm.write(address, &vec![0; bytes.len()])?;
+            assert!(host.dispatch_transition_message(id, [id, 263, 0, 0], true, &mut 0, None)?);
+            host.advance_transition_task(id)?;
+            let task = &host.data_services.transitions.tasks[&id];
+            assert!(task.active);
+            assert_eq!(task.words[1], 101);
+            assert_eq!(task.rendered.as_ref().unwrap().1.pixels(), [1, 2, 3, 4]);
+            release(&mut host.data_services.transitions, id);
+            assert!(!host.data_services.transitions.tasks.contains_key(&id));
+            assert!(!host.data_services.transitions.queued.contains_key(&id));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn soft_wipe_queued_replacement_uses_its_independent_record_offsets() -> Result<()> {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let root = std::env::temp_dir().join(format!("cs2-soft-wipe-replace-{nonce}"));
+        std::fs::create_dir(&root)?;
+        let player = HeadlessPlayer::open_with_save_root(&root, root.join("save"));
+        std::fs::remove_dir(&root)?;
+        let mut player = player?;
+        player.with_host(|host| {
+            for handle in 101..=105 {
+                host.scene.image_handles.insert(handle, RgbaFrame::from_rgba8(1, 1, vec![10, 20, 30, 40])?);
+            }
+            let mut vm = Vm::new();
+            vm.load_program(cs2_script::KcsProgram::from_code(&[0x3b], Vec::new(), 64)?, Vec::new())?;
+            for kind in [30, 31] {
+                let id = host.create_task_object(kind, 0, b"soft wipe", b"")?;
+                let mut record: Vec<u32> = if kind == 30 {
+                    vec![100, 101, 0, 0, 102, 0, 0, 103, 0, 0, 1, 1, 0, 0]
+                } else { vec![100, 101, 0, 0, 103, 0, 0, 1, 1, 1, 0, 0] };
+                record.insert(1, 0);
+                let bytes: Vec<_> = record.into_iter().flat_map(u32::to_le_bytes).collect();
+                host.apply_transition_command(id, prepare_code(kind), Some(&bytes), &mut 0)?;
+                assert_eq!(host.data_services.transitions.tasks[&id].duration, 101);
+                let replacement: Vec<u32> = if kind == 30 { vec![0, 999, 104, 0, 999, 105] } else { vec![0, 999, 104] };
+                let bytes: Vec<_> = replacement.into_iter().flat_map(u32::to_le_bytes).collect();
+                assert_eq!(bytes.len(), replacement_size(kind));
+                let address = vm.allocate_region(&bytes)?;
+                assert!(host.dispatch_transition_message(id, [id, 266, 0, address], true, &mut 0, Some(&mut vm))?);
+                let kinds = BTreeMap::from([(id, kind)]);
+                let checkpoint = host.data_services.transitions.capture_checkpoint(&kinds, host.scene.image_handles)?;
+                host.data_services.transitions = TransitionStore::prepare_checkpoint(&checkpoint, &kinds, host.scene.image_handles)?;
+                vm.write(address, &vec![0; bytes.len()])?;
+                host.advance_transition_task(id)?;
+                assert_eq!(host.data_services.transitions.tasks[&id].words[1], 104);
+                if kind == 30 { assert_eq!(host.data_services.transitions.tasks[&id].words[4], 105); }
+                release(&mut host.data_services.transitions, id);
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
     fn wipe_completes_full_canvas_after_sampling_smaller_mask() -> Result<()> {
         let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let root = std::env::temp_dir().join(format!("cs2-wipe-{nonce}"));
@@ -480,9 +694,11 @@ mod tests {
 
             host.sample_transition(&mut task, 50, false, true)?;
             let (at, frame) = task.rendered.as_ref().unwrap();
-            assert_eq!(*at, Point::new(5, 9));
-            assert_eq!(frame.dimensions(), (2, 1));
-            assert_eq!(frame.pixels(), [80, 100, 120, 200, 50, 70, 90, 132]);
+            assert_eq!(*at, Point::new(4, 8));
+            assert_eq!(frame.dimensions(), (3, 2));
+            let mut midpoint = [20, 40, 60, 64].repeat(4);
+            midpoint.extend_from_slice(&[80, 100, 120, 200, 50, 70, 90, 132]);
+            assert_eq!(frame.pixels(), midpoint);
             assert!(task.active);
 
             let kinds = BTreeMap::from([(4, 26)]);
@@ -496,8 +712,8 @@ mod tests {
             let mut task = restored.tasks.remove(&4).context("wipe task missing after checkpoint restore")?;
             assert_eq!(task.local, [1, 1]);
             let (at, frame) = task.rendered.as_ref().context("submitted wipe pixels missing after restore")?;
-            assert_eq!(*at, Point::new(5, 9));
-            assert_eq!(frame.pixels(), [80, 100, 120, 200, 50, 70, 90, 132]);
+            assert_eq!(*at, Point::new(4, 8));
+            assert_eq!(frame.pixels(), midpoint);
 
             host.sample_transition(&mut task, 100, false, true)?;
             let (at, frame) = task.rendered.as_ref().unwrap();

@@ -248,6 +248,12 @@ def build_workspace(environment: dict, tools: dict, release: bool, attempt,
         str(ROOT / "scripts/analysis/check_architecture_contract.py"),
         "--root", str(attempt.source_root), "--output", str(archive / "architecture_contract.json")],
         env=environment, cwd=attempt.source_root, timeout=120)
+    attempt.run("transition_regression", [sys.executable, "-B", "-X", "utf8",
+        str(ROOT / "scripts/analysis/test_transition_regression.py"),
+        "--root", str(attempt.source_root), "--output", str(archive / "transition_regression.json")],
+        env=environment, cwd=attempt.source_root, timeout=1200)
+    attempt.record["transition_regression"] = json.loads((archive / "transition_regression.json").read_text(encoding="utf8"))
+    attempt.write()
     cache = build_cache_directory("workspace_pipeline", attempt.integration)
     target = target if target is not None else cache / "target"
     environment["CARGO_TARGET_DIR"] = str(target)

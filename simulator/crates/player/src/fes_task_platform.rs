@@ -2539,7 +2539,10 @@ mod media_lifecycle_tests {
         test: impl FnOnce(&mut LoggingHost<'_>, &FesTaskView, &mut FesRuntime,
             &mut FesScriptDriver, &mut ExpressionState) -> Result<()>,
     ) -> Result<()> {
-        let directory = std::env::temp_dir().join(format!("cs2-fes-media-{}-{}",
+        // SystemTime can return the same value to parallel Windows tests.
+        static NEXT_DIRECTORY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let sequence = NEXT_DIRECTORY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let directory = std::env::temp_dir().join(format!("cs2-fes-media-{}-{}-{sequence}",
             std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
         std::fs::create_dir(&directory)?;
         let result = (|| -> Result<()> {

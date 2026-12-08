@@ -1511,7 +1511,7 @@ impl LoggingHost<'_> {
                 return Ok(if !queued && self.task_waits_for_audio(self.execution.current_task_id) { None } else { Some(false) });
             }
         }
-        if matches!(kind, 26..=28) && self.dispatch_transition_message(
+        if matches!(kind, 26..=31) && self.dispatch_transition_message(
             target, packet, queued, output, vm.as_deref_mut(),
         )? {
             return Ok(Some(false));
@@ -1970,7 +1970,7 @@ impl LoggingHost<'_> {
                             self.data_services.tasks.render.update(id, elapsed).map_err(|cause|
                                 self.task_error(id, cs2_runtime::RuntimeError::Host(cause.to_string())))?;
                         }
-                        if matches!(self.data_services.tasks.records[&id].kind, 26..=28) {
+                        if matches!(self.data_services.tasks.records[&id].kind, 26..=31) {
                             self.advance_transition_task(id)?;
                         }
                         let record = &self.data_services.tasks.records[&id];

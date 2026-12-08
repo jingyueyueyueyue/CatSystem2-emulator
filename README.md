@@ -63,6 +63,8 @@
 
 ## 项目目录
 
+- 2026-12-08：共用播放器 `transition_native.rs` 补齐类型 29/30/31，`transition_messages.rs` 按已验证的包装器区分 252/263 消息族，`transition_state.rs` 保留 26～31 的工作像素、局部偏移及拥有的命令记录。原版 67 组像素校验值位于仅测试编译的 `transition_reference.rs`；`scripts/analysis/test_transition_regression.py` 已加入 Windows／Android 构建前置。原 PE 静态反汇编、72 项隔离函数验证、修前源码与首轮失败日志归入 `archive/2026-12/20261208_transition_repair/`；每次回归另写同月日期目录和 `reports/transition_regression.json`。没有变更译文、游戏资源或存档。
+
 | 目录 | 说明 |
 | --- | --- |
 | `simulator/crates/` | Rust 引擎核心（格式解析、脚本虚拟机、运行时、渲染器、桌面与 Android 桥接） |
