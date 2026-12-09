@@ -807,6 +807,11 @@ def build_apk(sdk: Path, output: Path, attempt: BuildAttempt, *, skip_media: boo
         "--root", str(attempt.source_root), "--output", str(output / "transition_regression.json")],
         env=os.environ.copy(), cwd=attempt.source_root, timeout=1200)
     attempt.record["transition_regression"] = json.loads((output / "transition_regression.json").read_text(encoding="utf8"))
+    attempt.run("text_menu_regression", [sys.executable, "-B", "-X", "utf8",
+        str(ROOT / "scripts/analysis/test_text_menu_regression.py"),
+        "--root", str(attempt.source_root), "--output", str(output / "text_menu_regression.json")],
+        env=os.environ.copy(), cwd=attempt.source_root, timeout=1200)
+    attempt.record["text_menu_regression"] = json.loads((output / "text_menu_regression.json").read_text(encoding="utf8"))
     attempt.write()
     ndk = ascii_path(sdk / "ndk/28.2.13676358/toolchains/llvm/prebuilt/windows-x86_64")
     linker = ndk / "bin/aarch64-linux-android26-clang.cmd"

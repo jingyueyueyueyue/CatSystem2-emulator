@@ -1043,11 +1043,11 @@ impl FesControlStore {
                 b"pl" => {
                     if let Some(raw) = args.first().filter(|raw| !raw.is_empty()) {
                         let plane = reference(raw, driver, shared, encoding)?;
-                        if kind == Some(Kind::Window) {
+                        if kind != Some(Kind::Viewport) {
                             for key in &keys {
                                 self.banks
                                     .get_mut(key)
-                                    .context("window plane bank disappeared")?
+                                    .context("control plane bank disappeared")?
                                     .plane = Some(plane.clone());
                             }
                         }
@@ -2022,18 +2022,23 @@ fn update_store(
             .as_ref()
             .map(|reference| runtime_name(&reference.name, reference.bank, host.execution.text_encoding))
             .transpose()?;
-        let plane = plane_name.as_ref().and_then(|name| {
-            runtime
-                .planes
-                .get(name)
-                .or_else(|| runtime.planes.get(&format!("{name}[0]")))
+        let plane_key = plane_name.as_deref().and_then(|name| {
+            runtime.driver_plane_key(name).or_else(|| {
+                runtime.planes.get_key_value(&format!("{name}[0]")).map(|(key, _)| key.as_str())
+            })
         });
+        let plane = plane_key.map(|name| &runtime.planes[name]);
         if let Some(offset) = object.plane_offset {
             position[0] = position[0].wrapping_add(offset[0]);
             position[1] = position[1].wrapping_add(offset[1]);
-        } else if let Some(plane) = plane {
-            position[0] = position[0].wrapping_add(plane.position.x);
-            position[1] = position[1].wrapping_add(plane.position.y);
+        } else if let Some(plane) = plane.filter(|_| {
+            plane_key.is_some_and(|name| !runtime.media.contains_key(name))
+        }) {
+            // Controls write into the same image list as IMAGE/STRING. PLANE
+            // selects a VRAM rectangle; its screen transform is applied by the
+            // lower drawable when that rectangle is presented.
+            position[0] = position[0].wrapping_add(plane.vram[0]);
+            position[1] = position[1].wrapping_add(plane.vram[1]);
         }
         let position = Point::new(position[0], position[1]);
         let mut options = ImageDrawOptions::new(if object.kind == Kind::Slider {
@@ -2044,6 +2049,13 @@ fn update_store(
         options.visible = object.display != 0 && (lower_only.is_some() || view.paused == 0);
         options.opacity = u8::try_from(object.alpha)
             .context("FES control alpha exceeds renderer's byte range")?;
+        if object.plane_offset.is_none()
+            && let Some(plane) = plane.filter(|_| {
+                plane_key.is_some_and(|name| !runtime.media.contains_key(name))
+            })
+        {
+            options.clip = Some(Rect::new(plane.vram[0], plane.vram[1], plane.size[0], plane.size[1]));
+        }
         if let Some(plane) = &plane_name {
             apply_store_layer_clip(store, view.id, plane, &mut options);
         }
@@ -3192,6 +3204,132 @@ fn read_dword(bytes: &[u8], offset: usize) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn with_text_menu(
+        test: impl FnOnce(&mut LoggingHost<'_>, &FesTaskView, &mut FesRuntime,
+            &mut FesScriptDriver, &mut FesControlStore, &Key) -> Result<()>,
+    ) -> Result<()> {
+        let temp = crate::tests::TempDir::new();
+        let mut player = HeadlessPlayer::open_with_save_root(&temp.0, temp.0.join("profile"))?;
+        player.with_host(|host| {
+            let document = cs2_script::FesDocument { sections: vec![cs2_script::FesSection {
+                header: b"START".to_vec(), lines: vec![],
+            }] };
+            let mut driver = FesScriptDriver::new(&document)?;
+            let mut runtime = FesRuntime::new(document);
+            let id = host.create_task_object(34, 0, b"text menu", b"")?;
+            let view = FesTaskView { id, parent: 0, context: vec![], list: None, now: 1, paused: 0 };
+            let key = (id, b"slider".to_vec(), 0);
+            let mut bank = Bank::new(Kind::Slider);
+            bank.lower = Some(host.create_task_object(42, id, b"slider", b"")?);
+            bank.rectangle = [10, 20, 110, 41];
+            bank.slider.set_range([0, 10]);
+            bank.slider.travel = [0, 80];
+            bank.slider.set_position(5)?;
+            bank.display = 1;
+            bank.file_resolved = true;
+            bank.control_image = Some(RgbaFrame::from_rgba8(1, 1, vec![255; 4])?
+                .with_raw_metadata(FrameMetadata { offset: [1, 2], ..FrameMetadata::raster([1, 1]) }));
+            bank.plane = Some(Reference { name: b"panel".to_vec(), bank: 0 });
+            runtime.planes.insert("panel".into(), super::super::FesPlaneLayer {
+                position: Point::new(30, 40), vram: [100, 200], size: [100, 80],
+                ..Default::default()
+            });
+            let mut store = FesControlStore::default();
+            store.banks.insert(key.clone(), bank);
+            test(host, &view, &mut runtime, &mut driver, &mut store, &key)
+        })
+    }
+
+    #[test]
+    fn text_menu_slider_projects_into_canvas_vram_and_tracks_value() -> Result<()> {
+        with_text_menu(|host, view, runtime, driver, store, key| {
+            update_store(store, host, view, runtime, driver, None)?;
+            let projection = store.banks[key].projection.as_ref().unwrap();
+            assert_eq!(projection.options.position, Point::new(151, 222));
+            assert_eq!(projection.options.clip, Some(Rect::new(100, 200, 100, 80)));
+            assert!(projection.options.visible);
+            let mut canvas = Canvas::new(256, 320)?;
+            canvas.draw_frame(&projection.frame, &projection.options)?;
+            assert_eq!(canvas.pixel(151, 222)?, Color::rgba(255, 255, 255, 255));
+            store.banks.get_mut(key).unwrap().requested_position = 10;
+            store.banks.get_mut(key).unwrap().position_dirty = true;
+            update_store(store, host, view, runtime, driver, None)?;
+            assert_eq!(store.banks[key].projection.as_ref().unwrap().options.position, Point::new(191, 222));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn text_menu_controls_rebind_plane_without_double_screen_translation() -> Result<()> {
+        with_text_menu(|host, view, runtime, driver, store, key| {
+            runtime.planes.insert("other[1]".into(), super::super::FesPlaneLayer {
+                position: Point::new(-300, 400), vram: [40, 60], size: [150, 90],
+                ..Default::default()
+            });
+            let command = FesDriverCommand {
+                offset: 0, source: b"slider pl other[1]".to_vec(),
+                parameters: [b"slider".as_slice(), b"pl", b"other[1]"].map(Vec::from).to_vec(),
+                context: cs2_script::FesExecutionContext { block: b"START".to_vec(), position: 0, local: vec![], current: 0 },
+                object_event: None,
+            };
+            assert!(store.command(view.id, &command, driver, &mut ExpressionState::default(),
+                ScriptTextEncoding::Utf8, runtime)?);
+            update_store(store, host, view, runtime, driver, None)?;
+            let projection = store.banks[key].projection.as_ref().unwrap();
+            assert_eq!(projection.options.position, Point::new(91, 82));
+            assert_eq!(projection.options.clip, Some(Rect::new(40, 60, 150, 90)));
+            // A canvas clip must stop the knob from painting adjacent planes.
+            store.banks.get_mut(key).unwrap().rectangle[0] = 180;
+            update_store(store, host, view, runtime, driver, None)?;
+            let projection = store.banks[key].projection.as_ref().unwrap();
+            let mut canvas = Canvas::new(320, 160)?;
+            canvas.draw_frame(&projection.frame, &projection.options)?;
+            assert_eq!(canvas.pixel(261, 82)?.a, 0);
+            runtime.planes.insert("other[0]".into(), super::super::FesPlaneLayer {
+                vram: [-10, 20], size: [150, 90], ..Default::default()
+            });
+            let bank = store.banks.get_mut(key).unwrap();
+            bank.rectangle[0] = 10;
+            bank.plane = Some(Reference { name: b"other".to_vec(), bank: 0 });
+            update_store(store, host, view, runtime, driver, None)?;
+            assert_eq!(store.banks[key].projection.as_ref().unwrap().options.position, Point::new(41, 42));
+            assert_eq!(store.banks[key].projection.as_ref().unwrap().options.clip, Some(Rect::new(-10, 20, 150, 90)));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn text_menu_unbound_and_native_control_offsets_remain_explicit() -> Result<()> {
+        with_text_menu(|host, view, runtime, driver, store, key| {
+            store.banks.get_mut(key).unwrap().plane = None;
+            update_store(store, host, view, runtime, driver, None)?;
+            let projection = store.banks[key].projection.as_ref().unwrap();
+            assert_eq!(projection.options.position, Point::new(51, 22));
+            assert_eq!(projection.options.clip, None);
+            let bank = store.banks.get_mut(key).unwrap();
+            bank.plane = Some(Reference { name: b"panel".to_vec(), bank: 0 });
+            bank.plane_offset = Some([7, 9]);
+            bank.list_override = Some(123);
+            update_store(store, host, view, runtime, driver, None)?;
+            let projection = store.banks[key].projection.as_ref().unwrap();
+            assert_eq!(projection.options.position, Point::new(58, 31));
+            assert_eq!(projection.options.clip, None);
+            assert_eq!(projection.list, Some(123));
+            for kind in [Kind::Window, Kind::Scroll2, Kind::Scroll] {
+                let bank = store.banks.get_mut(key).unwrap();
+                bank.kind = kind;
+                bank.plane_offset = None;
+                bank.position = [10, 20];
+                bank.scroll.pixel = 0;
+                update_store(store, host, view, runtime, driver, None)?;
+                let projection = store.banks[key].projection.as_ref().unwrap();
+                assert_eq!(projection.options.position, Point::new(110, 220));
+                assert_eq!(projection.options.clip, Some(Rect::new(100, 200, 100, 80)));
+            }
+            Ok(())
+        })
+    }
 
     #[test]
     fn scroll2_synthetic_release_only_ends_an_active_knob_capture() -> Result<()> {

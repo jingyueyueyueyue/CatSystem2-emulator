@@ -253,6 +253,11 @@ def build_workspace(environment: dict, tools: dict, release: bool, attempt,
         "--root", str(attempt.source_root), "--output", str(archive / "transition_regression.json")],
         env=environment, cwd=attempt.source_root, timeout=1200)
     attempt.record["transition_regression"] = json.loads((archive / "transition_regression.json").read_text(encoding="utf8"))
+    attempt.run("text_menu_regression", [sys.executable, "-B", "-X", "utf8",
+        str(ROOT / "scripts/analysis/test_text_menu_regression.py"),
+        "--root", str(attempt.source_root), "--output", str(archive / "text_menu_regression.json")],
+        env=environment, cwd=attempt.source_root, timeout=1200)
+    attempt.record["text_menu_regression"] = json.loads((archive / "text_menu_regression.json").read_text(encoding="utf8"))
     attempt.write()
     cache = build_cache_directory("workspace_pipeline", attempt.integration)
     target = target if target is not None else cache / "target"

@@ -29,7 +29,10 @@ const FIELDS: &[Field] = &[
     field(b"fullskip", 1, 32, "MESSAGE/skip_full"),
     field(b"", 1, 36, "MESSAGE/log_limit"),
     field(b"enable_readcol", 1, 40, "MESSAGE/enable_read"),
-    field(b"readcol", 1, 44, "MESSAGE/read_color"),
+    // Boot-owned GAME/read/color, exposed to scripts but not a setup.xml
+    // preference. Older player builds wrote a synthetic white read_color;
+    // importing it would mask the game's actual color on every later boot.
+    field(b"readcol", 1, 44, ""),
     field(b"skip_speed", 1, 48, "MESSAGE/skipspeed"),
     field(b"contskip", 1, 52, "MESSAGE/contskip"),
     field(b"strscroll", 1, 56, "MESSAGE/wipe"),
@@ -179,6 +182,11 @@ impl LoggingHost<'_> {
         }
         let mut documents = Vec::new();
         if let Some(startup) = self.read_legacy_sound_xml("startup.xml")? {
+            for (path, offset) in [("GAME/read/enable", 40), ("GAME/read/color", 44)] {
+                if let Some(value) = xml_integer(&startup, &format!("document/{path}")) {
+                    put(&mut self.storage.system_config_blocks[1], offset, value);
+                }
+            }
             for (index, play) in self.data_services.fes_settings.system_voice.iter_mut().enumerate() {
                 if let Some(value) = xml_integer(&startup, &format!("document/SYSTEMVOICE/ch{index:02}/play")) {
                     *play = value;
@@ -241,7 +249,7 @@ impl LoggingHost<'_> {
         self.data_services.fes_settings.message_panel_defaults = std::array::from_fn(|index|
             word(&self.storage.system_config_blocks[1], index * 4));
         for (document, user_document) in &documents {
-            for field in FIELDS {
+            for field in FIELDS.iter().filter(|field| !field.xml.is_empty()) {
                 if let Some(value) = xml_integer(document, &format!("document/{}", field.xml)) {
                     put(&mut self.storage.system_config_blocks[field.block], field.offset, value);
                 }
@@ -301,7 +309,7 @@ impl LoggingHost<'_> {
                 names[index] = Some(font_units(bytes)?);
             }
         }
-        for field in FIELDS {
+        for field in FIELDS.iter().filter(|field| !field.xml.is_empty()) {
             if let Some(value) = xml_integer(document, &format!("document/{}", field.xml)) {
                 put(&mut self.storage.system_config_blocks[field.block], field.offset, value);
             }
@@ -425,7 +433,7 @@ impl LoggingHost<'_> {
         &mut self, document: &mut cs2_runtime::configuration::ConfigurationDocument,
     ) -> Result<()> {
         self.ensure_fes_settings()?;
-        for field in FIELDS {
+        for field in FIELDS.iter().filter(|field| !field.xml.is_empty()) {
             let path: Vec<_> = field.xml.split('/').map(str::as_bytes).collect();
             document.integer(&path, word(&self.storage.system_config_blocks[field.block], field.offset))?;
         }
@@ -783,4 +791,94 @@ fn font_units(input: &[u8]) -> Result<Vec<u16>> {
         if units.len() > 63 { bail!("font name exceeds 63 UTF-16 units"); }
     }
     Ok(units)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{HeadlessPlayer, tests::TempDir};
+
+    fn game_with_read_color() -> Result<TempDir> {
+        let temp = TempDir::new();
+        std::fs::write(temp.0.join("startup.xml"), br#"<?xml version="1.0" encoding="UTF-8"?>
+            <document><GAME><read><enable>1</enable><color>0xffffe2b0</color></read></GAME></document>"#)?;
+        Ok(temp)
+    }
+
+    #[test]
+    fn text_menu_read_color_uses_startup_instead_of_legacy_synthetic_white() -> Result<()> {
+        let temp = game_with_read_color()?;
+        let profile = temp.0.join("profile");
+        std::fs::create_dir_all(&profile)?;
+        std::fs::write(profile.join("setup.xml"), br#"<?xml version="1.0" encoding="UTF-8"?>
+            <document><MESSAGE><enable_read>0</enable_read><read_color>-1</read_color></MESSAGE></document>"#)?;
+        let mut player = HeadlessPlayer::open_with_save_root(&temp.0, profile)?;
+        player.with_host(|host| {
+            host.ensure_fes_settings()?;
+            assert_eq!(host.get_fes_setting(b"readcol", 0, 0)?, Some(0xffff_e2b0));
+            assert_eq!(host.get_fes_setting(b"enable_readcol", 0, 0)?, Some(0));
+            assert_eq!(host.data_services.fes_settings.message_panel_defaults[10..12], [1, 0xffff_e2b0]);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn text_menu_read_toggle_exports_to_kcs_and_survives_configuration_reload() -> Result<()> {
+        let temp = game_with_read_color()?;
+        let profile = temp.0.join("profile");
+        let mut player = HeadlessPlayer::open_with_save_root(&temp.0, &profile)?;
+        player.with_host(|host| {
+            host.ensure_fes_settings()?;
+            let document = cs2_script::FesDocument { sections: vec![cs2_script::FesSection {
+                header: b"START".to_vec(), lines: vec![],
+            }] };
+            let mut driver = FesScriptDriver::new(&document)?;
+            let mut runtime = FesRuntime::new(document);
+            let view = FesTaskView { id: 1, parent: 0, context: vec![], list: None, now: 0, paused: 0 };
+            let mut shared = ExpressionState::default();
+            for (offset, enabled) in [0, 1, 0].into_iter().enumerate() {
+                let effect = FesDriverEffect::Command(FesDriverCommand {
+                    offset, source: vec![],
+                    parameters: vec![b"setconf".to_vec(), enabled.to_string().into_bytes(), b"enable_readcol".to_vec()],
+                    context: cs2_script::FesExecutionContext { block: b"START".to_vec(), position: 0, local: vec![], current: 0 },
+                    object_event: None,
+                });
+                assert_eq!(apply_effect(host, &view, &mut runtime, &mut driver, &effect, &mut shared)?, Some(true));
+                assert_eq!(host.data_services.language.system_settings_dirty, 1);
+                let mut vm = cs2_script::Vm::new();
+                vm.bind_external(vec![0; 0x1900])?;
+                let addresses: [u32; 4] = [0x8000_0000, 0x8000_1600, 0x8000_1700, 0x8000_1800];
+                let arguments: Vec<_> = addresses.into_iter().flat_map(u32::to_le_bytes).collect();
+                host.configuration_export(&arguments, &mut vm)?;
+                assert_eq!(vm.read(addresses[1] + 40, 4)?, (enabled as u32).to_le_bytes());
+                assert_eq!(vm.read(addresses[1] + 44, 4)?, 0xffff_e2b0_u32.to_le_bytes());
+            }
+            host.persist_configuration()?;
+            Ok(())
+        })?;
+        drop(player);
+        let saved = std::fs::read(profile.join("setup.xml"))?;
+        assert!(!saved.windows(b"read_color".len()).any(|part| part == b"read_color"));
+        let mut cold = HeadlessPlayer::open_with_save_root(&temp.0, profile)?;
+        cold.with_host(|host| {
+            host.ensure_fes_settings()?;
+            assert_eq!(host.get_fes_setting(b"enable_readcol", 0, 0)?, Some(0));
+            assert_eq!(host.get_fes_setting(b"readcol", 0, 0)?, Some(0xffff_e2b0));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn text_menu_missing_read_defaults_keep_fallback_and_runtime_color_property() -> Result<()> {
+        let temp = TempDir::new();
+        let mut player = HeadlessPlayer::open_with_save_root(&temp.0, temp.0.join("profile"))?;
+        player.with_host(|host| {
+            host.ensure_fes_settings()?;
+            assert_eq!(host.get_fes_setting(b"enable_readcol", 0, 0)?, Some(0));
+            assert_eq!(host.get_fes_setting(b"readcol", 0, 0)?, Some(u32::MAX));
+            host.set_fes_setting(b"readcol", 0xff12_3456, 0, 0)?;
+            assert_eq!(host.get_fes_setting(b"readcol", 0, 0)?, Some(0xff12_3456));
+            Ok(())
+        })
+    }
 }

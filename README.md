@@ -63,6 +63,8 @@
 
 ## 项目目录
 
+- 2026-12-09：共用 FES 控件按绑定 PLANE 的 VRAM 区域提交滑块、滚动条和图像窗口，保留原生显式偏移，并支持运行时重新绑定与第零 bank。已读颜色读取 `startup.xml` 的 `GAME/read/color`、`GAME/read/enable`，旧播放器生成的白色 `MESSAGE/read_color` 不再覆盖游戏定义。专项验证 `scripts/analysis/test_text_menu_regression.py` 已接入 Windows／Android 正式构建入口，覆盖像素位置、裁剪、滑动、配置导出和保存重载；调查及平板截图归档于 `archive/2026-12/20261209_text_menu_repair/`。译文和游戏资源未变更。
+
 - 2026-12-08：共用播放器 `transition_native.rs` 补齐类型 29/30/31，`transition_messages.rs` 按已验证的包装器区分 252/263 消息族，`transition_state.rs` 保留 26～31 的工作像素、局部偏移及拥有的命令记录。原版 67 组像素校验值位于仅测试编译的 `transition_reference.rs`；`scripts/analysis/test_transition_regression.py` 已加入 Windows／Android 构建前置。原 PE 静态反汇编、72 项隔离函数验证、修前源码与首轮失败日志归入 `archive/2026-12/20261208_transition_repair/`；每次回归另写同月日期目录和 `reports/transition_regression.json`。没有变更译文、游戏资源或存档。
 
 | 目录 | 说明 |
