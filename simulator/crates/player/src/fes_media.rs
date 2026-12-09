@@ -434,10 +434,9 @@ impl FesRuntime {
             })
             .unwrap_or(layer.opacity);
         options.clip = layer.clip;
-        if let Some(name) = &layer.plane {
-            let Some(name) = self.driver_plane_key(name) else {
-                return Ok(None);
-            };
+        // A PL reference only supplies VRAM and clipping when it resolves to
+        // a live PLANE. An absent bank leaves the image on its bound list.
+        if let Some(name) = layer.plane.as_deref().and_then(|name| self.driver_plane_key(name)) {
             let plane = &self.planes[name];
             let canvas_plane = !self.media.contains_key(name);
             let animation = layer

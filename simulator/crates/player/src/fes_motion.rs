@@ -259,6 +259,7 @@ pub(super) fn initialize_field(
     shared: &mut ExpressionState,
     name: &[u8],
     bank: i32,
+    sequential_priority: bool,
     offset: usize,
     field: usize,
     column: &[u8],
@@ -371,7 +372,7 @@ pub(super) fn initialize_field(
                 }
             }
             b"PRI" => {
-                let priority = values[0].wrapping_add(bank);
+                let priority = values[0].wrapping_add(if sequential_priority { bank } else { 0 });
                 if node_kind == Kind::Plane {
                     let key = layer_key(&id, driver, host.execution.text_encoding)?;
                     runtime
@@ -559,6 +560,7 @@ pub(super) fn apply_effect(
                             shared,
                             name,
                             index,
+                            bank.is_none(),
                             initializer.offset,
                             field,
                             column,

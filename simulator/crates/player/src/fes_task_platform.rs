@@ -1980,7 +1980,8 @@ fn initialize_objects(
             runtime, driver, shared, host.execution.text_encoding, &key, &kind, column, value,
         )?;
         let motion_field = button_field || navigation_field || super::fes_motion::initialize_field(
-            host, view, runtime, driver, shared, raw_name, bank, init.offset, field, column, value,
+            host, view, runtime, driver, shared, raw_name, bank,
+            target(&init.target)?.1.is_none(), init.offset, field, column, value,
         )?;
         if !motion_field { match column {
             b"VIEWPORT" if matches!(kind.as_slice(), b"PLANE" | b"CPLANE") => {
@@ -2525,6 +2526,41 @@ mod media_lifecycle_tests {
     use super::*;
     use crate::HeadlessPlayer;
     use cs2_script::{FesDocument, FesLine, FesSection};
+
+    #[test]
+    fn gallery_explicit_bank_priority_keeps_title_button_above_background() -> Result<()> {
+        with_script_sections(&[
+            (b"DEFINE", &[b"IMAGE background[6]", b"BUTTON button[6]", b"PLANE plane[3]"]),
+            (b"OBJECT PRI DISP", &[b"background 500 1", b"button 506 1", b"plane 900 1"]),
+            (b"OBJECT PRI", &[b"background[3] 503", b"button[0] 506", b"button[1] 507", b"plane[2] 1000"]),
+            (b"START", &[b"wait 1"]),
+        ], &[], |_host, _view, runtime, _driver, _shared| {
+            assert_eq!(runtime.media["background[3]"].priority, 523);
+            assert_eq!(runtime.media["button[0]"].priority, 526);
+            assert_eq!(runtime.media["button[1]"].priority, 527);
+            assert!(runtime.media["button[0]"].priority > runtime.media["background[3]"].priority);
+            assert_eq!(runtime.media["button[5]"].priority, 531);
+            assert_eq!(runtime.planes["plane[1]"].priority, 901);
+            assert_eq!(runtime.planes["plane[2]"].priority, 1000);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn gallery_missing_plane_binding_keeps_pixels_on_owning_list() -> Result<()> {
+        with_script_sections(&[
+            (b"DEFINE", &[b"PLANE plane[4]", b"IMAGE cg"]),
+            (b"OBJECT PL POS DISP", &[b"cg plane[5] 3,5 1"]),
+            (b"START", &[b"wait 1"]),
+        ], &[], |_host, _view, runtime, _driver, _shared| {
+            let options = runtime.driver_media_draw_options("cg")?.context("unresolved PL suppressed CG")?;
+            let frame = cs2_renderer::RgbaFrame::from_rgba8(2, 2, vec![255; 16])?;
+            let mut canvas = cs2_renderer::Canvas::new(8, 8)?;
+            canvas.draw_frame(&frame, &options)?;
+            assert_eq!(canvas.pixel(3, 5)?, Color::rgba(255, 255, 255, 255));
+            Ok(())
+        })
+    }
 
     fn with_script(
         definition: &[u8], commands: &[&[u8]],

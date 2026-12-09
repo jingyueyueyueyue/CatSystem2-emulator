@@ -585,7 +585,7 @@ impl FesTextStore {
                 let motion_parent = canvas_parent.as_ref().map_or(raw, |(_, parent)| parent.as_slice());
                 for key in &keys {
                     super::fes_motion::initialize_field(
-                        host, view, runtime, driver, shared, name, key.2,
+                        host, view, runtime, driver, shared, name, key.2, bank.is_none(),
                         initializer.offset, cursor, column, motion_parent,
                     )?;
                     let bank = self.banks.get_mut(key).unwrap();

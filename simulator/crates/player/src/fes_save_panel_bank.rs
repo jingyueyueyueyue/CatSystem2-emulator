@@ -156,7 +156,7 @@ impl FesSavePanelStore {
             if !crate::fes_driver::main_flow::initialize_field(runtime, driver, shared,
                 host.execution.text_encoding, &layer, b"SAVEPANEL", column, value)?
                 && !crate::fes_motion::initialize_field(host, view, runtime, driver, shared,
-                    name, key.2, init.offset, field, column, value)? {
+                    name, key.2, bank.is_none(), init.offset, field, column, value)? {
                 match column {
                     b"FILE" => {
                         let filename = value.split(|&b| b == 0).next().unwrap_or_default();
@@ -171,7 +171,7 @@ impl FesSavePanelStore {
                     b"DEFAULT" => {},
                     b"PARENT" => {
                         crate::fes_motion::initialize_field(host, view, runtime, driver, shared,
-                            name, key.2, init.offset, field, column, value)?;
+                            name, key.2, bank.is_none(), init.offset, field, column, value)?;
                     }
                     b"IDN" => { driver.evaluate_parameter(value, 0, shared)?; }
                     _ => {

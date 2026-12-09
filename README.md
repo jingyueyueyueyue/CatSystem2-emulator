@@ -63,6 +63,8 @@
 
 ## 项目目录
 
+- 2026-12-10：共用 FES 图片在 PL 引用没有对应的已声明平面时继续提交到所属列表；`PRI` 只在整组初始化时按 bank 递增，显式数组项保持脚本给出的值，修复《灰色的果实》CG 大图黑屏及《灰色的迷宫》“游戏开始”被背景覆盖。`scripts/analysis/test_gallery_regression.py` 已接入 Windows／Android 构建入口。调查脚本、日志及画面归档于 `archive/2026-12/20261210_grisaia_gallery_repair/`，详细验证和未定位的视频黑屏见 [修复记录](reports/grisaia_gallery_repair_20261210.md)。
+
 - 2026-12-09：Android AAudio 输出遇到 `AAUDIO_ERROR_DISCONNECTED (-899)` 时，由原 PCM 工作线程关闭旧流并重建当前路由，按最后确认的设备帧位置续播有界队列，保留暂停状态和音频时间线。`scripts/analysis/test_android_audio_disconnect.py` 与同目录的 Rust 故障注入夹具覆盖播放、部分写入、暂停、启动确认、反复断连、队列上限和停止清理，已接入 Android 正式构建入口。修前源码、测试与构建记录归档到 `archive/2026-12/20261209_aaudio_disconnect/` 及同月日期目录。
 
 - 2026-12-09：共用 FES 控件按绑定 PLANE 的 VRAM 区域提交滑块、滚动条和图像窗口，保留原生显式偏移，并支持运行时重新绑定与第零 bank。已读颜色读取 `startup.xml` 的 `GAME/read/color`、`GAME/read/enable`，旧播放器生成的白色 `MESSAGE/read_color` 不再覆盖游戏定义。专项验证 `scripts/analysis/test_text_menu_regression.py` 已接入 Windows／Android 正式构建入口，覆盖像素位置、裁剪、滑动、配置导出和保存重载；调查及平板截图归档于 `archive/2026-12/20261209_text_menu_repair/`。译文和游戏资源未变更。
