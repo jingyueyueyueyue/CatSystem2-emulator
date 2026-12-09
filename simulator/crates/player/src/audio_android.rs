@@ -29,6 +29,8 @@ const STARTED: i32 = 4;
 const PAUSED: i32 = 6;
 const STOPPED: i32 = 10;
 const DISCONNECTED: i32 = 13;
+const ERROR_DISCONNECTED: i32 = -899;
+const MAX_RECONNECT_ATTEMPTS: usize = 3;
 const WOULD_BLOCK: i32 = -884;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
 const START_BUFFER_RETRY_DELAY: Duration = Duration::from_millis(100);
@@ -48,7 +50,7 @@ struct AAudioStream {
     _private: [u8; 0],
 }
 
-#[link(name = "aaudio")]
+#[cfg_attr(target_os = "android", link(name = "aaudio"))]
 unsafe extern "C" {
     fn AAudio_createStreamBuilder(builder: *mut *mut AAudioStreamBuilder) -> i32;
     fn AAudioStreamBuilder_delete(builder: *mut AAudioStreamBuilder) -> i32;
@@ -104,6 +106,7 @@ impl Drop for Builder {
     }
 }
 
+#[derive(Clone)]
 struct Pending {
     samples: Vec<i16>,
     offset: usize,
@@ -117,6 +120,10 @@ enum StagedDevice {
 pub(crate) struct Output {
     stream: Option<NonNull<AAudioStream>>,
     pending: VecDeque<Pending>,
+    // Retain accepted PCM until the hardware confirms consumption. The
+    // bounded queue can then be replayed after Android replaces the route.
+    retained: VecDeque<Pending>,
+    timeline_base: u64,
     rate: u32,
     channels: u8,
     device_buffer_capacity: i32,
@@ -134,6 +141,7 @@ pub(crate) struct Output {
     paused: bool,
     started: bool,
     failed: Option<String>,
+    failed_code: Option<i32>,
 }
 
 // One PCM worker owns every method call and the final close. No data callback
@@ -184,6 +192,8 @@ impl Output {
         let mut output = Self {
             stream: Some(stream),
             pending: VecDeque::new(),
+            retained: VecDeque::new(),
+            timeline_base: 0,
             rate,
             channels,
             device_buffer_capacity: 0,
@@ -200,6 +210,7 @@ impl Output {
             paused: true,
             started: false,
             failed: None,
+            failed_code: None,
         };
         let actual = unsafe {
             (
@@ -245,6 +256,7 @@ impl Output {
     fn device_error(&mut self, operation: &str, result: i32) -> cs2_runtime::RuntimeError {
         let cause = format!("AAudio {operation}: {}", result_text(result));
         self.failed = Some(cause.clone());
+        self.failed_code = Some(result);
         error(cause)
     }
 
@@ -252,9 +264,69 @@ impl Output {
         let stream = self.stream()?;
         let state = unsafe { AAudioStream_getState(stream.as_ptr()) };
         if state == DISCONNECTED {
-            return Err(self.device_error("output device disconnected", -899));
+            return Err(self.device_error("output device disconnected", ERROR_DISCONNECTED));
         }
         Ok(stream)
+    }
+
+    fn device_check(&mut self, operation: &str, result: i32) -> RuntimeResult<()> {
+        if result == OK { Ok(()) } else { Err(self.device_error(operation, result)) }
+    }
+
+    fn with_reconnect<T>(&mut self, mut operation: impl FnMut(&mut Self) -> RuntimeResult<T>) -> RuntimeResult<T> {
+        let mut attempts = 0;
+        let mut result = operation(self);
+        loop {
+            if result.is_ok() || self.failed_code != Some(ERROR_DISCONNECTED)
+                || attempts == MAX_RECONNECT_ATTEMPTS
+            {
+                return result;
+            }
+            attempts += 1;
+            result = match self.reconnect() {
+                Ok(()) => operation(self),
+                Err(cause) => Err(cause),
+            };
+        }
+    }
+
+    fn reconnect(&mut self) -> RuntimeResult<()> {
+        let resume = !self.paused;
+        if let Some(stream) = self.stream.take() {
+            // A disconnected stream still owns its final frame counters.
+            // Keep the last confirmed cursor if the driver cannot return them.
+            if self.staged_device.is_none() { let _ = self.read_counters(stream); }
+            let closed = unsafe { AAudioStream_close(stream.as_ptr()) };
+            if closed != OK && closed != ERROR_DISCONNECTED {
+                return Err(self.device_error("close disconnected output", closed));
+            }
+        }
+        let mut opened = Self::open_pcm(self.rate, self.channels);
+        for _ in 1..MAX_RECONNECT_ATTEMPTS {
+            if opened.is_ok() { break; }
+            std::thread::sleep(Duration::from_millis(30));
+            opened = Self::open_pcm(self.rate, self.channels);
+        }
+        let mut fresh = opened?;
+        fresh.retained = std::mem::take(&mut self.retained);
+        fresh.pending = fresh.retained.clone();
+        fresh.pending_frames = self.accepted_frames - self.last_consumed;
+        fresh.accepted_frames = self.accepted_frames;
+        fresh.last_consumed = self.last_consumed;
+        fresh.timeline_base = self.last_consumed;
+        fresh.first_consumption = self.first_consumption.take();
+        report_audio(&format!("AAudio route reconnected rate={} channels={} consumed={} queued={} resume={resume}",
+            self.rate, self.channels, self.last_consumed, fresh.pending_frames));
+        // The old stream has already been closed. Its destructor cannot
+        // touch the replacement, which stays on this same owning worker.
+        drop(std::mem::replace(self, fresh));
+        let result = (|| {
+            self.pump()?;
+            if resume { self.start(&mut || true)?; }
+            Ok(())
+        })();
+        if result.is_err() { self.paused = !resume; }
+        result
     }
 
     /// Nonblocking writes may consume only a prefix. Keep that exact cursor;
@@ -303,6 +375,10 @@ impl Output {
             return Ok((0, 0));
         }
         let stream = self.validate_device()?;
+        self.read_counters(stream)
+    }
+
+    fn read_counters(&mut self, stream: NonNull<AAudioStream>) -> RuntimeResult<(u64, u64)> {
         let read = unsafe { AAudioStream_getFramesRead(stream.as_ptr()) };
         let written = unsafe { AAudioStream_getFramesWritten(stream.as_ptr()) };
         if read < 0 || written < 0 {
@@ -318,13 +394,22 @@ impl Output {
         let partial_padding = self.startup_padding.front()
             .map_or(0, |range| device_read.saturating_sub(range.start));
         let program_read = device_read.saturating_sub(self.frame_origin)
-            .saturating_sub(self.consumed_padding + partial_padding);
+            .saturating_sub(self.consumed_padding + partial_padding)
+            .saturating_add(self.timeline_base);
         if program_read < self.last_consumed {
             return Err(error("AAudio returned invalid or regressing device frame counters"));
         }
         // Endpoint counters are the actual audio consumer, not the game frame
         // clock. Clamp underrun silence to samples the app submitted.
         let consumed = program_read.min(self.accepted_frames);
+        let mut retire = (consumed - self.last_consumed) as usize * usize::from(self.channels);
+        while retire != 0 {
+            let front = self.retained.front_mut().ok_or_else(|| error("AAudio lost retained PCM"))?;
+            let count = retire.min(front.samples.len() - front.offset);
+            front.offset += count;
+            retire -= count;
+            if front.offset == front.samples.len() { self.retained.pop_front(); }
+        }
         self.last_consumed = self.last_consumed.max(consumed);
         if self.first_consumption.as_ref().is_some_and(|(_, position, _)| consumed > *position)
             && let Some((command, position, route)) = self.first_consumption.take()
@@ -338,7 +423,7 @@ impl Output {
                 self.accepted_frames, self.pending_frames, self.frame_origin,
             ));
         }
-        Ok((self.last_consumed, (written as u64).saturating_sub(self.frame_origin)))
+        Ok((self.last_consumed, self.timeline_base + (written as u64).saturating_sub(self.frame_origin)))
     }
 
     fn pad_start_buffer(&mut self, stream: NonNull<AAudioStream>) -> RuntimeResult<Option<u64>> {
@@ -398,6 +483,7 @@ impl Output {
                 // standby. Transfer the exact staged PCM to a fresh device.
                 let mut fresh = Self::open_pcm(self.rate, self.channels)?;
                 fresh.pending = std::mem::take(&mut self.pending);
+                fresh.retained = std::mem::take(&mut self.retained);
                 fresh.pending_frames = self.pending_frames;
                 fresh.accepted_frames = self.accepted_frames;
                 drop(std::mem::replace(self, fresh));
@@ -415,7 +501,7 @@ impl Output {
         self.observe_start(position, route);
         {
             let _timing = Stage::Request.begin();
-            check("request start", unsafe { AAudioStream_requestStart(stream.as_ptr()) })?;
+            self.device_check("request start", unsafe { AAudioStream_requestStart(stream.as_ptr()) })?;
         }
         if !acknowledge() { return Ok(false); }
         self.wait_state(STARTED, Some(position))?;
@@ -438,7 +524,7 @@ impl Output {
                 return Ok(());
             }
             if state == DISCONNECTED {
-                return Err(self.device_error("device disconnected during control", -899));
+                return Err(self.device_error("device disconnected during control", ERROR_DISCONNECTED));
             }
             // Some shared AudioTrack streams consume submitted PCM while
             // still reporting STARTING. Measured playback is enough to proceed.
@@ -535,8 +621,10 @@ impl MovieAudioOutput for Output {
                 "AAudio PCM chunk must be bounded, nonempty and frame-aligned",
             ));
         }
-        self.pump()?;
-        let (consumed, _) = self.counters()?;
+        let (consumed, _) = self.with_reconnect(|output| {
+            output.pump()?;
+            output.counters()
+        })?;
         let frames = (samples.len() / usize::from(self.channels)) as u64;
         if frames > self.max_queued_frames {
             return Err(error("AAudio PCM chunk exceeds its bounded device queue"));
@@ -551,32 +639,58 @@ impl MovieAudioOutput for Output {
             .checked_add(frames)
             .ok_or_else(|| error("AAudio PCM frame count exhausted"))?;
         self.pending_frames += frames;
-        self.pending.push_back(Pending {
+        let chunk = Pending {
             samples: samples.to_vec(),
             offset: 0,
-        });
-        self.pump()?;
+        };
+        self.retained.push_back(chunk.clone());
+        self.pending.push_back(chunk);
+        // Acceptance happens once even if the first write disconnects.
+        self.with_reconnect(Self::pump)?;
         Ok(true)
     }
 
     fn position_seconds(&mut self) -> RuntimeResult<f64> {
-        self.pump()?;
-        let (consumed, _) = self.counters()?;
+        let (consumed, _) = self.with_reconnect(|output| {
+            output.pump()?;
+            output.counters()
+        })?;
         Ok(consumed as f64 / f64::from(self.rate))
     }
 
     fn checkpoint_position_frames(&mut self) -> RuntimeResult<u64> {
-        self.pump()?;
-        self.counters().map(|(consumed, _)| consumed)
+        self.with_reconnect(|output| {
+            output.pump()?;
+            output.counters().map(|(consumed, _)| consumed)
+        })
     }
 
     fn drained(&mut self) -> RuntimeResult<bool> {
-        self.pump()?;
-        let (consumed, _) = self.counters()?;
+        let (consumed, _) = self.with_reconnect(|output| {
+            output.pump()?;
+            output.counters()
+        })?;
         Ok(self.pending.is_empty() && consumed >= self.accepted_frames)
     }
 
     fn pause(&mut self, paused: bool) -> RuntimeResult<()> {
+        self.with_reconnect(|output| output.set_paused(paused))
+    }
+
+    fn start_with_acknowledgement(&mut self, acknowledge: &mut dyn FnMut() -> bool) -> RuntimeResult<bool> {
+        let mut acknowledged = None;
+        self.with_reconnect(|output| output.start(&mut || {
+            *acknowledged.get_or_insert_with(&mut *acknowledge)
+        }))
+    }
+
+    fn stop(&mut self) -> RuntimeResult<()> {
+        self.close_output()
+    }
+}
+
+impl Output {
+    fn set_paused(&mut self, paused: bool) -> RuntimeResult<()> {
         if !paused {
             return self.start(&mut || true).map(|_| ());
         }
@@ -588,30 +702,25 @@ impl MovieAudioOutput for Output {
         }
         {
             let _timing = Stage::Request.begin();
-            check("request pause", unsafe { AAudioStream_requestPause(stream.as_ptr()) })?;
+            self.device_check("request pause", unsafe { AAudioStream_requestPause(stream.as_ptr()) })?;
         }
         self.wait_state(PAUSED, None)?;
         self.paused = true;
         Ok(())
     }
 
-    fn start_with_acknowledgement(&mut self, acknowledge: &mut dyn FnMut() -> bool) -> RuntimeResult<bool> {
-        self.start(acknowledge)
-    }
-
-    fn stop(&mut self) -> RuntimeResult<()> {
+    fn close_output(&mut self) -> RuntimeResult<()> {
         let Some(stream) = self.stream else {
             return Ok(());
         };
-        let mut result = self
-            .failed
-            .as_ref()
-            .map_or(Ok(()), |cause| Err(error(cause)));
+        let mut result = if self.failed_code == Some(ERROR_DISCONNECTED) { Ok(()) } else {
+            self.failed.as_ref().map_or(Ok(()), |cause| Err(error(cause)))
+        };
         let state = unsafe { AAudioStream_getState(stream.as_ptr()) };
         if self.started && !matches!(state, OPEN | STOPPED | DISCONNECTED) {
             let requested = {
                 let _timing = Stage::Request.begin();
-                check("request stop", unsafe { AAudioStream_requestStop(stream.as_ptr()) })
+                self.device_check("request stop", unsafe { AAudioStream_requestStop(stream.as_ptr()) })
             };
             if requested.is_ok() && self.failed.is_none() {
                 result = result.and(self.wait_state(STOPPED, None));
@@ -624,10 +733,13 @@ impl MovieAudioOutput for Output {
         self.stream = None;
         let closed = {
             let _timing = Stage::Close.begin();
-            check("close output stream", unsafe { AAudioStream_close(stream.as_ptr()) })
+            let status = unsafe { AAudioStream_close(stream.as_ptr()) };
+            if status == ERROR_DISCONNECTED { Ok(()) } else { check("close output stream", status) }
         };
         self.pending.clear();
+        self.retained.clear();
         self.pending_frames = 0;
+        if self.failed_code == Some(ERROR_DISCONNECTED) { result = Ok(()); }
         result.and(closed)
     }
 }
@@ -649,6 +761,7 @@ fn check(operation: &str, result: i32) -> RuntimeResult<()> {
     }
 }
 
+#[cfg(target_os = "android")]
 pub(super) fn report_audio(message: &str) {
     #[link(name = "log")]
     unsafe extern "C" {
@@ -658,6 +771,9 @@ pub(super) fn report_audio(message: &str) {
         unsafe { __android_log_write(4, c"CS2Audio".as_ptr(), message.as_ptr()); }
     }
 }
+
+#[cfg(not(target_os = "android"))]
+pub(super) fn report_audio(message: &str) { eprintln!("{message}"); }
 
 fn result_text(result: i32) -> String {
     let text = unsafe { AAudio_convertResultToText(result) };

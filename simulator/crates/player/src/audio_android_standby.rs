@@ -293,6 +293,8 @@ impl Output {
         self.frame_origin = origin;
         self.last_consumed = 0;
         self.accepted_frames = 0;
+        self.retained.clear();
+        self.timeline_base = 0;
         self.staged_device = Some(StagedDevice::Started(xruns));
         self.paused = true;
         Some(self)

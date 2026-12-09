@@ -63,6 +63,8 @@
 
 ## 项目目录
 
+- 2026-12-09：Android AAudio 输出遇到 `AAUDIO_ERROR_DISCONNECTED (-899)` 时，由原 PCM 工作线程关闭旧流并重建当前路由，按最后确认的设备帧位置续播有界队列，保留暂停状态和音频时间线。`scripts/analysis/test_android_audio_disconnect.py` 与同目录的 Rust 故障注入夹具覆盖播放、部分写入、暂停、启动确认、反复断连、队列上限和停止清理，已接入 Android 正式构建入口。修前源码、测试与构建记录归档到 `archive/2026-12/20261209_aaudio_disconnect/` 及同月日期目录。
+
 - 2026-12-09：共用 FES 控件按绑定 PLANE 的 VRAM 区域提交滑块、滚动条和图像窗口，保留原生显式偏移，并支持运行时重新绑定与第零 bank。已读颜色读取 `startup.xml` 的 `GAME/read/color`、`GAME/read/enable`，旧播放器生成的白色 `MESSAGE/read_color` 不再覆盖游戏定义。专项验证 `scripts/analysis/test_text_menu_regression.py` 已接入 Windows／Android 正式构建入口，覆盖像素位置、裁剪、滑动、配置导出和保存重载；调查及平板截图归档于 `archive/2026-12/20261209_text_menu_repair/`。译文和游戏资源未变更。
 
 - 2026-12-08：共用播放器 `transition_native.rs` 补齐类型 29/30/31，`transition_messages.rs` 按已验证的包装器区分 252/263 消息族，`transition_state.rs` 保留 26～31 的工作像素、局部偏移及拥有的命令记录。原版 67 组像素校验值位于仅测试编译的 `transition_reference.rs`；`scripts/analysis/test_transition_regression.py` 已加入 Windows／Android 构建前置。原 PE 静态反汇编、72 项隔离函数验证、修前源码与首轮失败日志归入 `archive/2026-12/20261208_transition_repair/`；每次回归另写同月日期目录和 `reports/transition_regression.json`。没有变更译文、游戏资源或存档。
@@ -106,3 +108,8 @@
 20. 秘密游戏：反叛（汉化版 A 线）
 
 > 另包含 CatSystem2 官方引擎示例 `cs2_full_v401`（用于启动、基础存读档与设置项回归测试）。
+
+## Save storage validation (2026-12-09)
+
+- `scripts/analysis/test_save_storage_regression.py`: compact runtime saves, atomic legacy migration on read/list, native CSS and portable object graph cold recovery; required by Windows and Android build workflows. Read-only directories retain the legacy file and retry migration on a later read.
+- Evidence and source snapshots: `archive/2026-12/*_save_storage_regression/`; no game copies are produced.

@@ -6,6 +6,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
+use flate2::{Compression, Decompress, FlushDecompress, Status, write::ZlibEncoder};
 
 const SAVE_MAGIC: &str = "CS2RUNTIME";
 const SAVE_VERSION: u32 = 1;
@@ -13,6 +14,10 @@ const MAX_SLOT: u32 = 999;
 const SAVE_FILE_EXTENSION: &str = "cs2save";
 const TEMP_SAVE_MARKER: &str = ".tmp-";
 const MAX_SAVE_BYTES: u64 = 512 * 1024 * 1024;
+const PACKED_MAGIC: &[u8; 9] = b"CS2SAVEZ\x02";
+const PACKED_HEADER: usize = 29;
+#[path = "private_save_cleanup.rs"]
+mod private_save_cleanup;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum SaveKind {
@@ -86,15 +91,7 @@ impl SaveRepository for FileSaveStore {
         state.validate()?;
         let payload = serde_json::to_vec(state)
             .map_err(|error| RuntimeError::SaveSerialization(error.to_string()))?;
-        let envelope = SaveEnvelope {
-            magic: SAVE_MAGIC.to_string(),
-            version: SAVE_VERSION,
-            kind,
-            checksum: checksum(&payload),
-            payload,
-        };
-        let bytes = serde_json::to_vec(&envelope)
-            .map_err(|error| RuntimeError::SaveSerialization(error.to_string()))?;
+        let bytes = encode_packed(kind, &payload)?;
         if bytes.len() as u64 > MAX_SAVE_BYTES {
             return Err(RuntimeError::InvalidSave("serialized save exceeds 512 MiB".into()));
         }
@@ -126,8 +123,8 @@ impl SaveRepository for FileSaveStore {
                 return Err(RuntimeError::Io { path, source });
             }
         };
-        let envelope: SaveEnvelope = serde_json::from_slice(&bytes)
-            .map_err(|error| RuntimeError::InvalidSave(format!("invalid envelope: {error}")))?;
+        let legacy = !bytes.starts_with(PACKED_MAGIC);
+        let envelope = decode_envelope(&bytes)?;
         if envelope.magic != SAVE_MAGIC {
             return Err(RuntimeError::InvalidSave("invalid save magic".to_string()));
         }
@@ -150,6 +147,13 @@ impl SaveRepository for FileSaveStore {
         let state: RuntimeState = serde_json::from_slice(&envelope.payload)
             .map_err(|error| RuntimeError::InvalidSave(format!("invalid state: {error}")))?;
         state.validate()?;
+        if legacy {
+            // Listing the save menu also upgrades old files. A read-only
+            // directory remains readable; a later read retries the migration.
+            if let Ok(packed) = encode_packed(kind, &envelope.payload)
+                && packed.len() < bytes.len()
+            { let _ = write_private_file(&path, &packed); }
+        }
         Ok(Some(state))
     }
 
@@ -236,6 +240,46 @@ fn ordinary_filename(slot: u32) -> String {
     format!("slot_{slot:03}.{SAVE_FILE_EXTENSION}")
 }
 
+// The old JSON envelope stored each payload byte as a decimal array entry.
+// Keep its reader; new files carry one bounded zlib stream and typed header.
+fn encode_packed(kind: SaveKind, payload: &[u8]) -> RuntimeResult<Vec<u8>> {
+    if payload.len() as u64 > MAX_SAVE_BYTES {
+        return Err(RuntimeError::InvalidSave("save payload exceeds 512 MiB".into()));
+    }
+    let slot = match kind { SaveKind::Quick => u32::MAX, SaveKind::Ordinary(slot) => slot };
+    let mut header = PACKED_MAGIC.to_vec();
+    header.extend_from_slice(&slot.to_le_bytes());
+    header.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    header.extend_from_slice(&checksum(payload).to_le_bytes());
+    let mut encoder = ZlibEncoder::new(header, Compression::fast());
+    encoder.write_all(payload).map_err(|error| RuntimeError::SaveSerialization(error.to_string()))?;
+    encoder.finish().map_err(|error| RuntimeError::SaveSerialization(error.to_string()))
+}
+
+fn decode_envelope(bytes: &[u8]) -> RuntimeResult<SaveEnvelope> {
+    if !bytes.starts_with(PACKED_MAGIC) {
+        return serde_json::from_slice(bytes)
+            .map_err(|error| RuntimeError::InvalidSave(format!("invalid envelope: {error}")));
+    }
+    let invalid = || RuntimeError::InvalidSave("invalid compressed save stream or length".into());
+    if bytes.len()<PACKED_HEADER { return Err(invalid()); }
+    let slot=u32::from_le_bytes(bytes[9..13].try_into().map_err(|_| invalid())?);
+    let length=u64::from_le_bytes(bytes[13..21].try_into().map_err(|_| invalid())?);
+    let hash=u64::from_le_bytes(bytes[21..29].try_into().map_err(|_| invalid())?);
+    if length>MAX_SAVE_BYTES || (slot!=u32::MAX && slot>MAX_SLOT) { return Err(invalid()); }
+    let mut payload=Vec::new();
+    payload.try_reserve_exact(length as usize+1).map_err(|_| invalid())?;
+    payload.resize(length as usize+1,0);
+    let mut decoder=Decompress::new(true);
+    let status=decoder.decompress(&bytes[PACKED_HEADER..],&mut payload,FlushDecompress::Finish)
+        .map_err(|_| invalid())?;
+    if status!=Status::StreamEnd || decoder.total_out()!=length
+        || decoder.total_in() as usize!=bytes.len()-PACKED_HEADER { return Err(invalid()); }
+    payload.truncate(length as usize);
+    Ok(SaveEnvelope { magic:SAVE_MAGIC.into(),version:SAVE_VERSION,
+        kind:if slot==u32::MAX {SaveKind::Quick} else {SaveKind::Ordinary(slot)},checksum:hash,payload })
+}
+
 /// Replace a private file only after its new contents have been written.
 pub fn write_private_file(path: &Path, bytes: &[u8]) -> RuntimeResult<()> {
     replace_private_file(path, bytes, None)
@@ -251,6 +295,9 @@ pub fn write_private_file_with_modified_time(
 fn replace_private_file(
     path: &Path, bytes: &[u8], modified: Option<SystemTime>,
 ) -> RuntimeResult<()> {
+    private_save_cleanup::before_write(path);
+    // Unchanged progress/settings do not need a new allocation or fsync.
+    if modified.is_none() && identical_file(path,bytes) { return Ok(()); }
     let temporary = temporary_path(path);
     write_temporary(&temporary, bytes, modified).map_err(|source| RuntimeError::Io {
         path: temporary.clone(),
@@ -260,11 +307,33 @@ fn replace_private_file(
         let _ = fs::remove_file(&temporary);
         return Err(RuntimeError::Io { path: path.to_path_buf(), source });
     }
+    #[cfg(unix)]
+    if let Some(parent)=path.parent() {
+        std::fs::File::open(parent).and_then(|directory| directory.sync_all())
+            .map_err(|source| RuntimeError::Io {path:parent.to_path_buf(),source})?;
+    }
     Ok(())
+}
+
+fn identical_file(path:&Path, bytes:&[u8]) -> bool {
+    use std::io::Read;
+    let Ok(metadata)=fs::symlink_metadata(path) else {return false;};
+    if !metadata.is_file() || metadata.len()!=bytes.len() as u64 {return false;}
+    let Ok(mut file)=std::fs::File::open(path) else {return false;};
+    let mut block=[0u8;8192];let mut offset=0;
+    while offset<bytes.len() {
+        let size=block.len().min(bytes.len()-offset);
+        if file.read_exact(&mut block[..size]).is_err() || block[..size]!=bytes[offset..offset+size] {return false;}
+        offset+=size;
+    }
+    true
 }
 
 fn temporary_path(path: &Path) -> PathBuf {
     static TEMPORARY_COUNTER: AtomicU64 = AtomicU64::new(0);
+    static NONCE:std::sync::OnceLock<u128>=std::sync::OnceLock::new();
+    let nonce=NONCE.get_or_init(||SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default().as_nanos());
 
     let sequence = TEMPORARY_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut filename = path
@@ -272,7 +341,7 @@ fn temporary_path(path: &Path) -> PathBuf {
         .expect("save paths always have a file name")
         .to_os_string();
     filename.push(format!(
-        "{TEMP_SAVE_MARKER}{}-{sequence}",
+        "{TEMP_SAVE_MARKER}{}-{nonce}-{sequence}",
         std::process::id()
     ));
     path.with_file_name(filename)
@@ -433,6 +502,67 @@ mod tests {
     }
 
     #[test]
+    fn packed_saves_reduce_space_and_atomically_migrate_legacy_reads() {
+        let temp=TempDirectory::new();let mut store=temp.store();
+        let state=state_with_label(&"chapter ".repeat(10000),27);
+        let payload=serde_json::to_vec(&state).unwrap();
+        let legacy=serde_json::to_vec(&SaveEnvelope {magic:SAVE_MAGIC.into(),version:SAVE_VERSION,
+            kind:SaveKind::Ordinary(2),checksum:checksum(&payload),payload}).unwrap();
+        let path=store.path_for(SaveKind::Ordinary(2)).unwrap();
+        fs::write(&path,&legacy).unwrap();
+        assert_eq!(store.read(SaveKind::Ordinary(2)).unwrap(),Some(state.clone()));
+        let packed=fs::read(&path).unwrap();
+        assert!(packed.starts_with(PACKED_MAGIC));assert!(packed.len()<legacy.len()/10);
+        assert_eq!(temp.store().read(SaveKind::Ordinary(2)).unwrap(),Some(state.clone()));
+        println!("save-space: legacy={} packed={}",legacy.len(),packed.len());
+        for frame in 0..64 {store.write(SaveKind::Ordinary(2),&state_with_label("overwrite",frame)).unwrap();}
+        assert_eq!(fs::read_dir(&temp.path).unwrap().count(),1);
+        assert_eq!(temp.store().read(SaveKind::Ordinary(2)).unwrap(),Some(state_with_label("overwrite",63)));
+    }
+
+    #[test]
+    fn packed_saves_reject_truncation_trailing_data_limits_and_wrong_slot() {
+        let temp=TempDirectory::new();let mut store=temp.store();
+        store.write(SaveKind::Quick,&RuntimeState::default()).unwrap();
+        let bytes=fs::read(store.path_for(SaveKind::Quick).unwrap()).unwrap();
+        for end in [9,12,28,bytes.len()-1] {assert!(decode_envelope(&bytes[..end]).is_err());}
+        let mut bad=bytes.clone();bad.push(0);assert!(decode_envelope(&bad).is_err());
+        let mut bad=bytes.clone();bad[13..21].copy_from_slice(&(MAX_SAVE_BYTES+1).to_le_bytes());
+        assert!(decode_envelope(&bad).is_err());
+        let mut bad=bytes.clone();bad[13..21].copy_from_slice(&1u64.to_le_bytes());
+        assert!(decode_envelope(&bad).is_err());
+        fs::write(store.path_for(SaveKind::Ordinary(2)).unwrap(),&bytes).unwrap();
+        assert!(matches!(store.read(SaveKind::Ordinary(2)),Err(RuntimeError::InvalidSave(_))));
+        let mut bad=bytes.clone();bad[21]^=1;
+        fs::write(store.path_for(SaveKind::Quick).unwrap(),bad).unwrap();
+        assert!(matches!(store.read(SaveKind::Quick),Err(RuntimeError::InvalidSave(_))));
+    }
+
+    #[test]
+    fn unchanged_private_writes_preserve_modification_time_and_bytes() {
+        let temp=TempDirectory::new();let path=temp.path.join("profile.dat");
+        write_private_file(&path,b"persistent progress").unwrap();
+        let fixed=std::time::UNIX_EPOCH+std::time::Duration::from_secs(1_700_000_000);
+        fs::File::options().write(true).open(&path).unwrap().set_times(FileTimes::new().set_modified(fixed)).unwrap();
+        let before=fs::metadata(&path).unwrap().modified().unwrap();
+        write_private_file(&path,b"persistent progress").unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(),before);
+        assert_eq!(fs::read_dir(&temp.path).unwrap().count(),1);
+    }
+
+    #[cfg(any(windows,target_os="linux",target_os="android"))]
+    #[test]
+    fn abandoned_save_temporaries_are_cleaned_but_live_and_custom_files_remain() {
+        let temp=TempDirectory::new();
+        let abandoned=temp.path.join("profile.dat.tmp-4294967294-7");
+        let active=temp.path.join(format!("profile.dat.tmp-{}-99",std::process::id()));
+        let custom=temp.path.join("notes.tmp-user");
+        for path in [&abandoned,&active,&custom] {fs::write(path,b"keep unless proven abandoned").unwrap();}
+        write_private_file(&temp.path.join("profile.dat"),b"published").unwrap();
+        assert!(!abandoned.exists());assert!(active.exists());assert!(custom.exists());
+    }
+
+    #[test]
     fn load_for_restart_clears_transient_state_and_rearms_tasks() {
         let temp = TempDirectory::new();
         let mut store = temp.store();
@@ -481,7 +611,7 @@ mod tests {
             .write(SaveKind::Ordinary(1), &RuntimeState::default())
             .unwrap();
         let path = store.path_for(SaveKind::Ordinary(1)).unwrap();
-        let mut envelope: SaveEnvelope = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let mut envelope = decode_envelope(&fs::read(&path).unwrap()).unwrap();
         envelope.payload[0] ^= 1;
         fs::write(&path, serde_json::to_vec(&envelope).unwrap()).unwrap();
 
