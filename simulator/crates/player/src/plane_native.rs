@@ -235,6 +235,7 @@ pub struct PlaneServices {
     planes: BTreeMap<u32, PlaneState>,
     order: Vec<u32>,
     order_depths: BTreeMap<u32, u32>,
+    order_index_valid: bool,
     order_dirty: bool,
     grid_records: BTreeMap<u32, [u32; 10]>,
     histories: BTreeMap<u32, history::PlaneHistory>,
@@ -369,6 +370,7 @@ impl PlaneServices {
     fn register_drawable(&mut self, id: u32) {
         self.order.retain(|&registered| registered != id);
         self.order.push(id);
+        self.order_index_valid = false;
         self.order_dirty = true;
     }
 
@@ -387,29 +389,37 @@ impl PlaneServices {
     ) -> Vec<u32> {
         self.order
             .retain(|id| nodes.get(id).is_some_and(|node| node.initialized));
-        self.order_depths.retain(|id, _| nodes.contains_key(id));
-        let mut registered = self
+        self.order_depths
+            .retain(|id, _| nodes.get(id).is_some_and(|node| node.initialized));
+        let mut registered = (!self.order_index_valid).then(|| self
             .order
             .iter()
             .copied()
-            .collect::<std::collections::BTreeSet<_>>();
+            .collect::<std::collections::BTreeSet<_>>());
         for (&id, node) in nodes {
             if !node.initialized {
                 continue;
-            }
-            if registered.insert(id) {
-                self.order.push(id);
-                self.order_dirty = true;
             }
             let bits = depths
                 .get(&id)
                 .copied()
                 .unwrap_or_else(|| plane_depth(node, self))
                 .to_bits();
-            if self.order_depths.insert(id, bits) != Some(bits) {
+            let previous = self.order_depths.insert(id, bits);
+            let new_drawable = if let Some(registered) = &mut registered {
+                registered.insert(id)
+            } else {
+                previous.is_none()
+            };
+            if new_drawable {
+                self.order.push(id);
+                self.order_dirty = true;
+            }
+            if previous != Some(bits) {
                 self.order_dirty = true;
             }
         }
+        self.order_index_valid = true;
         if self.order_dirty {
             let mut source = self.order.clone();
             let mut destination = source.clone();
@@ -3277,6 +3287,134 @@ fn raster_triangle_region(
 #[cfg(test)]
 mod unit_canvas_plane_tests {
     use super::*;
+
+    fn legacy_draw_order(services: &mut PlaneServices, nodes: &BTreeMap<u32, SceneNode>,
+        depths: &BTreeMap<u32, f32>) -> Vec<u32> {
+        services.order.retain(|id| nodes.get(id).is_some_and(|node| node.initialized));
+        services.order_depths.retain(|id, _| nodes.contains_key(id));
+        let mut registered = services.order.iter().copied().collect::<std::collections::BTreeSet<_>>();
+        for (&id, node) in nodes {
+            if !node.initialized { continue; }
+            if registered.insert(id) {
+                services.order.push(id);
+                services.order_dirty = true;
+            }
+            let bits = depths.get(&id).copied().unwrap_or_else(|| plane_depth(node, services)).to_bits();
+            if services.order_depths.insert(id, bits) != Some(bits) { services.order_dirty = true; }
+        }
+        if services.order_dirty {
+            let mut source = services.order.clone();
+            let mut destination = source.clone();
+            let mut width = 1;
+            while width < source.len() {
+                for start in (0..source.len()).step_by(width.saturating_mul(2)) {
+                    let middle = start.saturating_add(width).min(source.len());
+                    let end = middle.saturating_add(width).min(source.len());
+                    let (mut left, mut right) = (start, middle);
+                    for output in &mut destination[start..end] {
+                        let take_right = if left == middle { true } else if right == end { false } else {
+                            let a = f32::from_bits(services.order_depths[&source[left]]);
+                            let b = f32::from_bits(services.order_depths[&source[right]]);
+                            a > b
+                        };
+                        if take_right {
+                            *output = source[right];
+                            right += 1;
+                        } else {
+                            *output = source[left];
+                            left += 1;
+                        }
+                    }
+                }
+                std::mem::swap(&mut source, &mut destination);
+                width = width.saturating_mul(2);
+            }
+            services.order = source;
+            services.order_dirty = false;
+        }
+        services.order.clone()
+    }
+
+    fn order_fixture(count: u32) -> BTreeMap<u32, SceneNode> {
+        (1..=count).map(|id| {
+            let mut node = SceneNode::new(id, 1, 0, String::new());
+            node.initialized = true;
+            node.visible = true;
+            node.position[2] = ((id * 1543) % count) as f32;
+            (id, node)
+        }).collect()
+    }
+
+    #[test]
+    fn draw_order_index_matches_legacy_registration_lifecycle() {
+        let mut nodes = order_fixture(96);
+        let mut services = PlaneServices::default();
+        services.order.extend(1..=17);
+        services.order_depths.insert(90, 37);
+        services.order_index_valid = false;
+        for step in 0..80u32 {
+            for (&id, node) in &mut nodes {
+                node.initialized = (id + step) % 11 != 0;
+                node.position[2] = match (id + step) % 9 {
+                    0 => f32::NAN,
+                    1 => -0.0,
+                    2 => 0.0,
+                    _ => ((id * 37 + step * 19) % 131) as f32,
+                };
+            }
+            if step % 7 == 0 { services.register_drawable(1 + step % 96); }
+            let depths = BTreeMap::from([(1 + step % 96, (step % 13) as f32)]);
+            let mut legacy = services.clone();
+            let expected = legacy_draw_order(&mut legacy, &nodes, &depths);
+            let actual = services.draw_order_with_depths(&nodes, &depths);
+            assert_eq!(actual, expected, "step {step}");
+            assert_eq!(services.order, legacy.order, "step {step}");
+            assert!(services.order_index_valid);
+            assert_eq!(services.order.iter().copied().collect::<std::collections::BTreeSet<_>>().len(), services.order.len());
+        }
+    }
+
+    #[test]
+    #[ignore = "paired legacy/current plane-order microbenchmark"]
+    fn draw_order_paired_benchmark() {
+        let nodes = order_fixture(2048);
+        let depths = BTreeMap::new();
+        let mut legacy = PlaneServices::default();
+        let mut current = PlaneServices::default();
+        for _ in 0..8 {
+            assert_eq!(legacy_draw_order(&mut legacy, &nodes, &depths),
+                current.draw_order_with_depths(&nodes, &depths));
+        }
+        let mut samples = [[0u128; 200], [0u128; 200]];
+        for round in 0..200 {
+            for index in [round % 2, (round + 1) % 2] {
+                let began = std::time::Instant::now();
+                let order = if index == 0 {
+                    legacy_draw_order(&mut legacy, &nodes, &depths)
+                } else {
+                    current.draw_order_with_depths(&nodes, &depths)
+                };
+                samples[index][round] = began.elapsed().as_nanos();
+                std::hint::black_box(order);
+            }
+        }
+        assert_eq!(legacy_draw_order(&mut legacy, &nodes, &depths),
+            current.draw_order_with_depths(&nodes, &depths));
+        let summarize = |values: &mut [u128; 200]| {
+            values.sort_unstable();
+            ((values[99] + values[100]) as f64 / 2000., values[189] as f64 / 1000.)
+        };
+        let before = summarize(&mut samples[0]);
+        let after = summarize(&mut samples[1]);
+        println!("CS2_PLANE_ORDER_BENCH={}", serde_json::json!({
+            "planes": 2048, "rounds": 200, "unit": "microseconds",
+            "before": {"median_us": before.0, "p95_us": before.1},
+            "after": {"median_us": after.0, "p95_us": after.1},
+            "median_reduction_percent": (before.0 - after.0) * 100. / before.0,
+            "median_speedup": before.0 / after.0,
+            "scope": "2048 initialized ordinary planes, unchanged depths, paired alternating calls; no GPU or device timing"
+        }));
+    }
 
     #[test]
     fn scene_plane_draws_renderer_owned_overflow_pixels() -> HostResult<()> {

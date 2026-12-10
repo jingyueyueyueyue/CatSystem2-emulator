@@ -63,6 +63,8 @@
 
 ## 项目目录
 
+- 2026-12-10：平面场景捕获在深度索引完整后复用注册关系，不再每次构造额外 `BTreeSet`；首次绘制、读档恢复及重新注册仍通过旧集合同步路径重建索引，隐藏、重显和深度排序语义不变。`plane_native::unit_canvas_plane_tests::draw_order_index_matches_legacy_registration_lifecycle` 对拍 80 轮生命周期；显式配对基准在 2048 个平面、200 轮交替调用下，中位数 303.3→197.4 µs、P95 318.1→210.0 µs。条件与结果见 `reports/plane_order_performance_20261210.json`，微基准不换算为 FPS；完整核心测试为 474 passed／0 failed／52 ignored。
+
 - 2026-12-10：共用 FES 图片在 PL 引用没有对应的已声明平面时继续提交到所属列表；`PRI` 只在整组初始化时按 bank 递增，显式数组项保持脚本给出的值，修复《灰色的果实》CG 大图黑屏及《灰色的迷宫》“游戏开始”被背景覆盖。`scripts/analysis/test_gallery_regression.py` 已接入 Windows／Android 构建入口。调查脚本、日志及画面归档于 `archive/2026-12/20261210_grisaia_gallery_repair/`，详细验证和未定位的视频黑屏见 [修复记录](reports/grisaia_gallery_repair_20261210.md)。
 
 - 2026-12-09：Android AAudio 输出遇到 `AAUDIO_ERROR_DISCONNECTED (-899)` 时，由原 PCM 工作线程关闭旧流并重建当前路由，按最后确认的设备帧位置续播有界队列，保留暂停状态和音频时间线。`scripts/analysis/test_android_audio_disconnect.py` 与同目录的 Rust 故障注入夹具覆盖播放、部分写入、暂停、启动确认、反复断连、队列上限和停止清理，已接入 Android 正式构建入口。修前源码、测试与构建记录归档到 `archive/2026-12/20261209_aaudio_disconnect/` 及同月日期目录。

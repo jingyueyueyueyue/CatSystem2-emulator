@@ -204,7 +204,7 @@ impl HeadlessPlayer {
             Ok((id, restore_proxy_node(node)?))).collect::<HostResult<_>>()?;
         Ok(PreparedPlaneVisuals {
             services: PlaneServices { planes: s.planes, order: s.order,
-                order_depths: s.order_depths, order_dirty: s.order_dirty,
+                order_depths: s.order_depths, order_index_valid: false, order_dirty: s.order_dirty,
                 grid_records: s.grid_records, histories: s.histories,
                 history_owners: s.history_owners, inert_media: s.inert_media, raster: s.raster,
                 #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
