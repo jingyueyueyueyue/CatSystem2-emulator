@@ -748,10 +748,10 @@ def build(sdk: Path, integration: bool = False, *, replay_build: Path | None = N
     attempt = BuildAttempt(
         output, integration, source_root=source_root,
         build_scripts=[Path(__file__), ROOT / "scripts/build/prepare_android_ffmpeg.py",
-                       ROOT / "scripts/analysis/check_architecture_contract.py",
-                       ROOT / "scripts/analysis/check_architecture_contract.json",
-                       ROOT / "scripts/analysis/test_android_audio_disconnect.py",
-                       ROOT / "scripts/analysis/android_audio_disconnect.rs"],
+                       ROOT / "scripts/tests/check_architecture_contract.py",
+                       ROOT / "scripts/tests/check_architecture_contract.json",
+                       ROOT / "scripts/tests/test_android_audio_disconnect.py",
+                       ROOT / "scripts/tests/android_audio_disconnect.rs"],
     )
     try:
         if replay_build:
@@ -801,32 +801,32 @@ def build_apk(sdk: Path, output: Path, attempt: BuildAttempt, *, skip_media: boo
     from generate_android_host_contract import validate_tree
     validate_tree(attempt.source_root)
     attempt.run("architecture_contract", [sys.executable, "-B", "-X", "utf8",
-        str(ROOT / "scripts/analysis/check_architecture_contract.py"),
+        str(ROOT / "scripts/tests/check_architecture_contract.py"),
         "--root", str(attempt.source_root), "--output", str(output / "architecture_contract.json")],
         env=os.environ.copy(), cwd=attempt.source_root, timeout=120)
     attempt.run("android_audio_disconnect", [sys.executable, "-B", "-X", "utf8",
-        str(ROOT / "scripts/analysis/test_android_audio_disconnect.py"),
+        str(ROOT / "scripts/tests/test_android_audio_disconnect.py"),
         "--root", str(attempt.source_root), "--output", str(output / "android_audio_disconnect.json")],
         env=os.environ.copy(), cwd=attempt.source_root, timeout=120)
     attempt.record["android_audio_disconnect"] = json.loads(
         (output / "android_audio_disconnect.json").read_text(encoding="utf8"))
     attempt.run("save_storage_regression", [sys.executable, "-B", "-X", "utf8",
-        str(ROOT / "scripts/analysis/test_save_storage_regression.py"),
+        str(ROOT / "scripts/tests/test_save_storage_regression.py"),
         "--root", str(attempt.source_root), "--output", str(output / "save_storage_regression.json")],
         env=os.environ.copy(), cwd=attempt.source_root, timeout=1200)
     attempt.record["save_storage_regression"] = json.loads((output / "save_storage_regression.json").read_text(encoding="utf8"))
     attempt.run("transition_regression", [sys.executable, "-B", "-X", "utf8",
-        str(ROOT / "scripts/analysis/test_transition_regression.py"),
+        str(ROOT / "scripts/tests/test_transition_regression.py"),
         "--root", str(attempt.source_root), "--output", str(output / "transition_regression.json")],
         env=os.environ.copy(), cwd=attempt.source_root, timeout=1200)
     attempt.record["transition_regression"] = json.loads((output / "transition_regression.json").read_text(encoding="utf8"))
     attempt.run("text_menu_regression", [sys.executable, "-B", "-X", "utf8",
-        str(ROOT / "scripts/analysis/test_text_menu_regression.py"),
+        str(ROOT / "scripts/tests/test_text_menu_regression.py"),
         "--root", str(attempt.source_root), "--output", str(output / "text_menu_regression.json")],
         env=os.environ.copy(), cwd=attempt.source_root, timeout=1200)
     attempt.record["text_menu_regression"] = json.loads((output / "text_menu_regression.json").read_text(encoding="utf8"))
     attempt.run("gallery_regression", [sys.executable, "-B", "-X", "utf8",
-        str(ROOT / "scripts/analysis/test_gallery_regression.py"),
+        str(ROOT / "scripts/tests/test_gallery_regression.py"),
         "--root", str(attempt.source_root), "--output", str(output / "gallery_regression.json")],
         env=os.environ.copy(), cwd=attempt.source_root, timeout=1200)
     attempt.record["gallery_regression"] = json.loads((output / "gallery_regression.json").read_text(encoding="utf8"))

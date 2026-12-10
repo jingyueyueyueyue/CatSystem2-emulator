@@ -65,7 +65,7 @@ Android 的 `host_wire_schema.json`、Rust 导出声明与共享结构共同生�
 ```powershell
 python -B -X utf8 scripts/build/generate_android_host_contract.py --write
 python -B -X utf8 scripts/build/generate_android_host_contract.py --check
-python -B -X utf8 scripts/analysis/test_android_host_contract.py
+python -B -X utf8 scripts/tests/test_android_host_contract.py
 ```
 
 构建主流程在创建 Cargo/Gradle 编译目录前检查架构及 Android 契约。性能比较使用固定优化配置，分别报告微基准时间、分配量、结构性传输量与设备实测数据，不能把微基准倍数换算成游戏 FPS。

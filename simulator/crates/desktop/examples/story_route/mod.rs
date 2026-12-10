@@ -2888,7 +2888,7 @@ mod tests {
     #[test]
     fn neko_cold_start_confirms_only_the_explicit_language_then_probes_title() {
         let scenario: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../../scripts/analysis/pc_story_neko_startup_segments_candidate.json"
+            "../../../../../scripts/tools/pc_story_neko_startup_segments_candidate.json"
         )).unwrap();
         let validate = |route| Controller::from_route(serde_json::from_value::<Route>(route).unwrap());
         for language in ["jp", "cn"] {
@@ -3048,7 +3048,7 @@ mod tests {
     #[test]
     fn island_meswnd_single_press_requires_an_exact_guarded_successor() {
         let scenario: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../../scripts/analysis/pc_story_island_meswnd_53_to_54_probe.json"
+            "../../../../../scripts/tools/pc_story_island_meswnd_53_to_54_probe.json"
         )).unwrap();
         let route = scenario["3"]["route"].clone();
         let validate = |route| Controller::from_route(serde_json::from_value::<Route>(route).unwrap());

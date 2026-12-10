@@ -21,3 +21,6 @@ local.properties
 *.jks
 *.keystore
 *.log
+
+# AI assistant session memory stays local.
+/.workbuddy/

@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def architecture_contract(output: Path | None = None) -> None:
     command = [sys.executable, "-B", "-X", "utf8",
-               str(ROOT / "scripts/analysis/check_architecture_contract.py")]
+               str(ROOT / "scripts/tests/check_architecture_contract.py")]
     if output is not None:
         command.extend(("--output", str(output)))
     process = subprocess.run(command, cwd=ROOT, capture_output=True, text=True,
@@ -88,17 +88,17 @@ def snapshot(refresh_content: bool = False) -> None:
         if refresh_content or not (ROOT / "reports" / report).is_file():
             scripts.append(script)
     scripts += ["native_coverage.py"]
-    if (ROOT / "scripts/analysis/particle_ppi_manifest.py").is_file():
+    if (ROOT / "scripts/tests/particle_ppi_manifest.py").is_file():
         scripts.append("particle_ppi_manifest.py")
     if (ROOT / "reports/recovery_A_20261116.json").is_file():
         scripts.append("source_function_bindings.py")
-    if (ROOT / "scripts/analysis/implementation_gap_markers.py").is_file():
+    if (ROOT / "scripts/tests/implementation_gap_markers.py").is_file():
         scripts.append("implementation_gap_markers.py")
     scripts.append("workload_status.py")
     scripts.append("batch_wiring_queue.py")
     for script in scripts:
         process = subprocess.run(
-            [sys.executable, "-B", "-X", "utf8", str(ROOT / "scripts/analysis" / script)],
+            [sys.executable, "-B", "-X", "utf8", str(ROOT / "scripts/tests" / script)],
             cwd=ROOT, capture_output=True, encoding="utf-8", errors="replace", timeout=180,
         )
         if process.returncode:
@@ -191,8 +191,8 @@ def build(environment: dict, tools: dict, release: bool, integration: bool = Fal
     attempt = BuildAttempt(
         archive, integration, source_root=source_root,
         build_scripts=[Path(__file__), ROOT / "scripts/build/android_workspace.py",
-                       ROOT / "scripts/analysis/check_architecture_contract.py",
-                       ROOT / "scripts/analysis/check_architecture_contract.json"],
+                       ROOT / "scripts/tests/check_architecture_contract.py",
+                       ROOT / "scripts/tests/check_architecture_contract.json"],
     )
     try:
         cache = build_cache_directory("workspace_pipeline", integration)
@@ -245,26 +245,26 @@ def build_workspace(environment: dict, tools: dict, release: bool, attempt,
     simulator = attempt.source_root / "simulator"
     environment = attempt.environment(environment)
     attempt.run("architecture_contract", [sys.executable, "-B", "-X", "utf8",
-        str(ROOT / "scripts/analysis/check_architecture_contract.py"),
+        str(ROOT / "scripts/tests/check_architecture_contract.py"),
         "--root", str(attempt.source_root), "--output", str(archive / "architecture_contract.json")],
         env=environment, cwd=attempt.source_root, timeout=120)
     attempt.run("save_storage_regression", [sys.executable, "-B", "-X", "utf8",
-        str(ROOT / "scripts/analysis/test_save_storage_regression.py"),
+        str(ROOT / "scripts/tests/test_save_storage_regression.py"),
         "--root", str(attempt.source_root), "--output", str(archive / "save_storage_regression.json")],
         env=os.environ.copy(), cwd=attempt.source_root, timeout=1200)
     attempt.record["save_storage_regression"] = json.loads((archive / "save_storage_regression.json").read_text(encoding="utf8"))
     attempt.run("transition_regression", [sys.executable, "-B", "-X", "utf8",
-        str(ROOT / "scripts/analysis/test_transition_regression.py"),
+        str(ROOT / "scripts/tests/test_transition_regression.py"),
         "--root", str(attempt.source_root), "--output", str(archive / "transition_regression.json")],
         env=environment, cwd=attempt.source_root, timeout=1200)
     attempt.record["transition_regression"] = json.loads((archive / "transition_regression.json").read_text(encoding="utf8"))
     attempt.run("text_menu_regression", [sys.executable, "-B", "-X", "utf8",
-        str(ROOT / "scripts/analysis/test_text_menu_regression.py"),
+        str(ROOT / "scripts/tests/test_text_menu_regression.py"),
         "--root", str(attempt.source_root), "--output", str(archive / "text_menu_regression.json")],
         env=environment, cwd=attempt.source_root, timeout=1200)
     attempt.record["text_menu_regression"] = json.loads((archive / "text_menu_regression.json").read_text(encoding="utf8"))
     attempt.run("gallery_regression", [sys.executable, "-B", "-X", "utf8",
-        str(ROOT / "scripts/analysis/test_gallery_regression.py"),
+        str(ROOT / "scripts/tests/test_gallery_regression.py"),
         "--root", str(attempt.source_root), "--output", str(archive / "gallery_regression.json")],
         env=environment, cwd=attempt.source_root, timeout=1200)
     attempt.record["gallery_regression"] = json.loads((archive / "gallery_regression.json").read_text(encoding="utf8"))
