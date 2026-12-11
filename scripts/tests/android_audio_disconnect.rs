@@ -38,6 +38,9 @@ mod movie_audio {
         fn stop(&mut self) -> RuntimeResult<()>;
     }
 }
+// The standby lease joins the shared audio worker pool.
+#[path = "../../simulator/crates/player/src/audio_workers.rs"]
+mod audio_workers;
 #[path = "../../simulator/crates/player/src/audio_android.rs"]
 mod audio_android;
 use audio_android::Output;

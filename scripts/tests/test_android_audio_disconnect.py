@@ -28,10 +28,12 @@ def main():
     # their exact audio source. Keep the generated harness in the archive.
     production = root / 'simulator/crates/player/src/audio_android.rs'
     standby = production.with_name('audio_android_standby.rs')
+    workers = production.with_name('audio_workers.rs')
     fixture = fixture.replace('../../simulator/crates/player/src/audio_android.rs', production.as_posix())
+    fixture = fixture.replace('../../simulator/crates/player/src/audio_workers.rs', workers.as_posix())
     harness = evidence / '20261209_android_audio_disconnect.rs'
     harness.write_text(fixture, encoding='utf8')
-    hashes = {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in [production, standby]}
+    hashes = {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in [production, standby, workers]}
     binary = evidence / '20261209_android_audio_disconnect.exe'
     rustc = Path.home() / '.cargo/bin/rustc.exe'
     compiler = Path('C:/msys64/mingw64/bin/gcc.exe')
