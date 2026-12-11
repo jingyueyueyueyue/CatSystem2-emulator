@@ -1,9 +1,9 @@
 //! Ordered mesh compute preserves the per-model depth surface and material
 //! order while retaining the packed logical canvas on the shared device.
-use super::{Raster, RasterRect, RASTER, UPLOAD, buffer, device_frame};
+use super::{Raster, RasterRect, RASTER, UPLOAD, buffer};
 use anyhow::{Context, Result, bail};
 use cs2_renderer::{Canvas, RgbaFrame};
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::atomic::Ordering;
 
 #[derive(Clone, Copy, Debug)]
 pub(in crate) struct ModelVertex {
@@ -223,10 +223,9 @@ impl Raster {
         if self.failed.load(Ordering::Relaxed) || !self.direct_output_enabled() { bail!("model_device_unavailable"); }
         let size = [canvas.width(),canvas.height()]; let bytes = u64::from(size[0])*u64::from(size[1])*4;
         if size.contains(&0) { return Ok(()); }
-        let limits = self.device.limits();
+        let limits = &self.limits;
         let limit = limits.max_buffer_size.min(u64::from(limits.max_storage_buffer_binding_size));
         if bytes > limit || size.iter().any(|axis| axis.div_ceil(8) > limits.max_compute_workgroups_per_dimension) { bail!("model_target_limit"); }
-        if let Some(previous)=device_frame(canvas) && !Arc::ptr_eq(&previous.failed,&self.failed) { bail!("model_foreign_generation"); }
         let prepared = batches.iter().map(|batch| prepare(size,batch)).collect::<Result<Vec<_>>>()?;
         if prepared.iter().all(Option::is_none) { return Ok(()); }
         for (batch,prepared) in batches.iter().zip(&prepared) {
@@ -235,13 +234,8 @@ impl Raster {
         }
         if self.model_mesh.is_none() { self.model_mesh=Some(ModelMeshRaster::new(&self.device).map_err(|error|format!("{error:#}"))); }
         if let Some(Err(error))=&self.model_mesh { bail!("{error}"); }
-        self.native.commands.flush();
-        let previous=device_frame(canvas).map(super::DeviceFrame::packed_buffer).transpose()?;
-        self.ensure_target_size(bytes); self.full_target=None;
         let sources:Vec<_>=batches.iter().map(|batch|self.source_texture(batch.texture)).collect();
-        let mut encoder=super::profiled_command_encoder(&self.device,&Default::default());
-        if let Some(previous)=previous { encoder.copy_buffer_to_buffer(&previous,0,&self.target,0,bytes); }
-        else { self.queue.write_buffer(&self.target,0,canvas.try_pixels()?); }
+        let mut encoder = self.begin_compute_scene(canvas, bytes)?;
         let mesh=self.model_mesh.as_mut().unwrap().as_mut().map_err(|error|anyhow::anyhow!("{error}"))?;
         if mesh.depth.size()<bytes { mesh.depth=buffer(&self.device,bytes,UPLOAD); }
         while mesh.batches.len()<batches.len() { mesh.batches.push(BatchBuffers::new(&self.device)); }
@@ -268,8 +262,7 @@ impl Raster {
             let mut pass=encoder.begin_compute_pass(&Default::default()); pass.set_bind_group(0,&bindings,&[]);
             pass.set_pipeline(&mesh.draw);pass.dispatch_workgroups(prepared.region.size[0].div_ceil(8),prepared.region.size[1].div_ceil(8),1);
         }
-        super::submit_gpu_commands(&self.queue,Some(encoder.finish())); self.native_frame=None;
-        canvas.set_deferred_device_pixels(self.publish_device_frame(size,true));
+        self.commit_compute_scene(canvas, size, encoder);
         Ok(())
     }
 }

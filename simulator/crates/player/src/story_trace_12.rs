@@ -217,7 +217,7 @@ fn verified_fes(player: &HeadlessPlayer, name: &str, expected: &str, driver: &Fe
         .and_then(|candidate| resources.read_candidate(candidate).ok())
         .filter(|bytes| sha256(bytes) == expected)
         .and_then(|bytes| FesProgram::parse(&bytes).ok())
-        .is_some_and(|program| program == driver.interpreter.program)
+        .is_some_and(|program| program == *driver.interpreter.program)
 }
 
 fn body_submitted(player: &HeadlessPlayer, owner: u32) -> bool {

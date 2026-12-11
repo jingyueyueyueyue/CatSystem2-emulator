@@ -280,18 +280,18 @@ impl ObjectState {
         let live = state.runner.is_some() || state.plugin.is_some();
         let program_source = if live {
             let bytes = resource(resources, &state.program_name, state.plugin.is_some())?;
+            let identity = SourceIdentity::capture(&bytes);
             if let Some(runner) = &state.runner {
                 if crate::particle_vm::ParticleProgram::parse(&bytes)?.program() != runner.program().program() {
                     bail!("particle program resource differs from its retained interpreter");
                 }
             }
             if let Some(plugin) = &state.plugin {
-                let digest = crate::particle_plugin_digest::sha256(&bytes);
-                if plugin.checkpoint_digest() != digest.as_str() {
+                if plugin.checkpoint_digest() != identity.digest {
                     bail!("PPI resource differs from its retained exact-SHA model");
                 }
             }
-            Some(SourceIdentity::capture(&bytes))
+            Some(identity)
         } else { None };
         let image_source = if let Some(texture) = &state.texture {
             let bytes = resource(resources, &state.image_name, false)?;
@@ -301,14 +301,16 @@ impl ObjectState {
             if &decoded != texture { bail!("particle texture differs from its canonical resource; replacement codec required"); }
             Some(SourceIdentity::capture(&bytes))
         } else { None };
+        let mut points = Vec::new();
+        state.points.append_to(&mut points)?;
         let saved = Self { program_name: state.program_name.clone(), image_name: state.image_name.clone(), grid_count: state.grid_count,
             position: [state.position.x, state.position.y], color: [state.color.r, state.color.g, state.color.b, state.color.a],
             depth_bits: state.depth_bits, opacity: state.opacity, enabled: state.enabled, parameters: state.parameters,
             transform_source: state.transform_source, coordinate_group: state.coordinate_group, elapsed: state.elapsed,
-            points: state.points.iter().map(|p| ([p.position.x, p.position.y], [p.color.r, p.color.g, p.color.b, p.color.a])).collect(),
+            points: points.iter().map(|p| ([p.position.x, p.position.y], [p.color.r, p.color.g, p.color.b, p.color.a])).collect(),
             runner: state.runner.as_ref().map(|runner| RunnerState::capture(runner, bindings.context("particle runner alias absent")?)).transpose()?,
             plugin: state.plugin.as_ref().map(|plugin| plugin.capture_checkpoint()).transpose()?,
-            texture: state.texture.as_ref().map(crate::image_manager::capture_frame), rendered: state.rendered.clone(),
+            texture: state.texture.as_ref().map(crate::image_manager::capture_frame), rendered: state.rendered.as_deref().cloned(),
             program_source, image_source, creation_config: state.creation_config.clone(), external_extent_bound: state.external_extent_bound };
         saved.validate()?;
         Ok(saved)
@@ -359,14 +361,20 @@ impl ObjectState {
                 bail!("particle checkpoint VM differs from its rebound program/grid/texture extent");
             }
         }
-        let plugin = self.plugin.map(|state| state.prepare(program_bytes.as_deref().context("saved PPI bytes absent")?, self.grid_count, extent)).transpose()?;
+        let plugin = self.plugin.map(|state| {
+            let bytes = program_bytes.as_deref().context("saved PPI bytes absent")?;
+            let source = self.program_source.as_ref().context("saved PPI identity absent")?;
+            state.prepare_verified(bytes, &source.digest, self.grid_count, extent)
+        }).transpose()?;
         Ok(ParticleObjectState { program_name: self.program_name, image_name: self.image_name, grid_count: self.grid_count,
             position: crate::Point::new(self.position[0], self.position[1]),
             color: crate::Color::rgba(self.color[0], self.color[1], self.color[2], self.color[3]),
             depth_bits: self.depth_bits, opacity: self.opacity, enabled: self.enabled, parameters: self.parameters,
             transform_source: self.transform_source, coordinate_group: self.coordinate_group, elapsed: self.elapsed,
-            points: self.points.into_iter().map(|(p, c)| crate::ParticlePoint::new(crate::Point::new(p[0], p[1]),
-                crate::Color::rgba(c[0], c[1], c[2], c[3]))).collect(), runner, plugin, texture, rendered: self.rendered,
+            points: crate::ParticlePoints::Explicit(self.points.into_iter().map(|(p, c)|
+                crate::ParticlePoint::new(crate::Point::new(p[0], p[1]),
+                    crate::Color::rgba(c[0], c[1], c[2], c[3]))).collect()),
+            runner, plugin, texture, rendered: self.rendered.map(std::sync::Arc::new),
             external_draw: 0, creation_config: self.creation_config, external_extent_bound: self.external_extent_bound })
     }
 }

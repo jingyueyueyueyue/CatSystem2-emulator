@@ -28,7 +28,7 @@ impl TransitionStore {
             tasks: self.tasks.iter().map(|(&id, t)| (id, Task {
                 words: t.words.clone(), duration: t.duration, started: t.started,
                 speed: t.speed.to_bits(), active: t.active, size: t.size,
-                pixels: t.pixels.clone(), output: [t.output.x, t.output.y], local: t.local,
+                pixels: t.pixels.as_ref().clone(), output: [t.output.x, t.output.y], local: t.local,
                 submitted: t.submitted, rendered: t.rendered.as_ref()
                     .map(|(at, frame)| ([at.x, at.y], capture_frame(frame))),
             })).collect(), queued: self.queued.clone(),
@@ -44,7 +44,8 @@ impl TransitionStore {
         let store = Self { tasks: saved.tasks.into_iter().map(|(id, t)| Ok((id, Transition {
             kind: *kinds.get(&id).context("transition checkpoint has no original task")?,
             words: t.words, duration: t.duration, started: t.started,
-            speed: f32::from_bits(t.speed), active: t.active, size: t.size, pixels: t.pixels,
+            speed: f32::from_bits(t.speed), active: t.active, size: t.size, pixels: Arc::new(t.pixels),
+            spare_pixels: Vec::new(),
             output: Point::new(t.output[0], t.output[1]), local: t.local, submitted: t.submitted,
             rendered_sample: None,
             rendered: t.rendered.map(|(at, frame)| Ok::<_, anyhow::Error>((
@@ -174,7 +175,7 @@ mod tests {
         Transition {
             kind: 28, words: vec![100, 1, 0, 0, 3, 4, 8, 3, 2, 1, 1, 1],
             duration: 100, started: 0, speed: 1., active: true,
-            size: [3, 2], pixels: [20, 40, 60, 0].repeat(6),
+            size: [3, 2], pixels: Arc::new([20, 40, 60, 0].repeat(6)), spare_pixels: Vec::new(),
             output: Point::new(4, 8), local: [1, 1], submitted: false,
             rendered: None, rendered_sample: None,
         }
@@ -296,7 +297,7 @@ mod tests {
         let task = Transition {
             kind: 29, words: vec![100, 1, 0, 0, 2, 0, 0, 3, 4, 8, 0, 0, 1, 1],
             duration: 100, started: 37, speed: 2., active: false,
-            size: [3, 2], pixels: frame.pixels().to_vec(), output: Point::new(4, 8),
+            size: [3, 2], pixels: Arc::new(frame.pixels().to_vec()), spare_pixels: Vec::new(), output: Point::new(4, 8),
             local: [1, 1], submitted: true, rendered: Some((Point::new(5, 9), frame)),
             rendered_sample: None,
         };
@@ -326,7 +327,7 @@ mod tests {
             Transition {
                 kind, words: vec![100, 1, 0, 0, 2, 0, 0, 3, 4, 8, 0, 0, 1, 1],
                 duration: 100, started: 0, speed: 1., active: true,
-                size: [3, 2], pixels: [20, 40, 60, 64].repeat(6),
+                size: [3, 2], pixels: Arc::new([20, 40, 60, 64].repeat(6)), spare_pixels: Vec::new(),
                 output: Point::new(4, 8), local: [1, 1], submitted: false,
                 rendered: None, rendered_sample: None,
             }

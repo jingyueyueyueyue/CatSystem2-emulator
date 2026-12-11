@@ -87,7 +87,7 @@ impl CpuM2LiveOwner {
         //stages #defval only if the stored timeline actually changes.
         configured.value_table.register(&load.controller_config, driver)?;
         configured.value_table.register(&load.secondary_config, driver)?;
-        configured.secondary_config = load.secondary_config.clone();
+        configured.secondary_config = load.secondary_config.clone().into();
         if timeline_changed {
             configured.rebuild_profile_timeline_banks(&load.controller_config, driver)?;
         }
@@ -135,7 +135,7 @@ impl CpuM2LiveOwner {
         let banks = new_banks(config, &[])?;
         self.state.variable_banks_84 = banks.variable_banks;
         self.state.phase_banks_90 = banks.phase_banks;
-        self.blink = banks.blink;
+        self.blink = banks.blink.into();
         self.lip = banks.lip;
         self.lip_definitions = config.lip.clone();
         Ok(())

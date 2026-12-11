@@ -514,6 +514,32 @@ impl ImageAnimation {
         self.frame_change.take()
     }
 
+    pub fn pending_frame_change(&self) -> Option<i32> { self.frame_change }
+
+    /// Read literal frame selectors along the remaining straight-line ANM
+    /// path. Stop at data-dependent selectors and every control-flow opcode.
+    pub fn next_literal_frames(&self) -> [Option<u32>; 2] {
+        let mut frames = [None; 2];
+        let Some(timeline) = &self.timeline else { return frames; };
+        if self.playing == 0 || timeline.interpreter.is_finished() { return frames; }
+        let interpreter = &timeline.interpreter;
+        let mut count = 0;
+        for instruction in interpreter.instructions().iter().skip(interpreter.instruction_pointer).take(16) {
+            match instruction.opcode {
+                0 if matches!(instruction.operands[0].kind, 0 | 2) => {
+                    let id = instruction.operands[0].value;
+                    if frames.contains(&Some(id)) { continue; }
+                    frames[count] = Some(id);
+                    count += 1;
+                    if count == frames.len() { break; }
+                }
+                12..=15 => {}
+                _ => break,
+            }
+        }
+        frames
+    }
+
     pub fn load(&mut self, bytes: &[u8], max_image_id: u32) -> Result<(), cs2_formats::AnmError> {
         self.timeline = None;
         self.frame_change = None;

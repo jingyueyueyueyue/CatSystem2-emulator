@@ -73,21 +73,18 @@ pub struct ScriptProgramState {
 impl ScriptState {
     pub fn from_vm(vm: &Vm) -> Self {
         let program = vm.program().map(|program| ScriptProgramState {
-            code: program.code.clone(),
-            data: program.data.clone(),
+            code: program.code().to_vec(),
+            data: program.data().to_vec(),
             stack_size: program.stack_size,
         });
         let memory = vm.memory_snapshot();
+        let stack_bits: Vec<_> = vm.stack_bits().collect();
 
         Self {
             current_script: None,
             instruction_pointer: vm.instruction_pointer,
-            stack: vm
-                .stack
-                .iter()
-                .map(RuntimeValue::from_script_value)
-                .collect(),
-            stack_bits: vm.stack_bits().collect(),
+            stack: stack_bits.iter().copied().map(RuntimeValue::U32).collect(),
+            stack_bits,
             stack_pointer: vm.stack_pointer(),
             frame_base: vm.frame_base(),
             frame_top: vm.frame_top(),

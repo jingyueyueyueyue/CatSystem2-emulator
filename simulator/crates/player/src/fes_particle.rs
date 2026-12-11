@@ -436,21 +436,9 @@ fn bounded_name(source: &[u8], capacity: usize) -> Result<Vec<u8>> {
 }
 
 fn split_target(target: &[u8], encoding: ScriptTextEncoding) -> Result<(&[u8], Option<&[u8]>)> {
-    let mut at = 0;
-    while at < target.len() {
-        let byte = target[at];
-        if byte == b'[' {
-            if at == 0 || target.last() != Some(&b']') || at + 2 >= target.len() {
-                bail!("PARTICLE bank target is malformed");
-            }
-            return Ok((&target[..at], Some(&target[at + 1..target.len() - 1])));
-        }
-        let lead = match encoding {
-            ScriptTextEncoding::Cp932 => matches!(byte, 0x81..=0x9f | 0xe0..=0xfc),
-            ScriptTextEncoding::Gbk => matches!(byte, 0x81..=0xfe),
-            ScriptTextEncoding::Utf8 => false,
-        };
-        at += if lead && at + 1 < target.len() { 2 } else { 1 };
+    let (name, bank) = super::fes_common::split_target(target, Some(encoding), "PARTICLE bank target is malformed")?;
+    if bank.is_some_and(|bank| name.is_empty() || bank.is_empty()) {
+        bail!("PARTICLE bank target is malformed");
     }
-    Ok((target, None))
+    Ok((name, bank))
 }

@@ -9,12 +9,11 @@ use cs2_renderer::{
 };
 use cs2_runtime::{
     AudioChannel, AudioHost, AudioRequest, FileSaveStore, GameRoot, GameScan, InputEvent,
-    InputHost, InputKey, OggAudioHost,
+    InputHost, InputKey,
     ResourceIndex, RuntimeError, RuntimeState, SaveHost, ScanDiagnosticLevel, ScriptState,
 };
 use cs2_script::{
-    CstDocument, DisplayState, ExpressionState, FesDocument, Host, ImageAnimation, KcsProgram,
-    NativeReturn, Step, Vm, eval_expression_fallback, eval_kcs_expression_parameter,
+    CstDocument, DisplayState, FesDocument, Host, ImageAnimation, KcsProgram, NativeReturn, Step, Vm,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
@@ -24,6 +23,7 @@ use std::sync::{Arc, OnceLock};
 mod text;
 use text::load_font;
 mod audio;
+mod audio_workers;
 mod audio_decode;
 mod wav_decode;
 mod audio_control;
@@ -69,6 +69,7 @@ mod scene_render_jobs;
 mod data_services;
 mod compatibility_policy;
 mod declared_compatibility;
+mod compatibility_digest;
 mod language_native;
 mod language_platform;
 mod language_adapters;
@@ -76,11 +77,10 @@ mod message_native;
 mod message_backend;
 mod message_platform;
 mod legacy_text_native;
-#[cfg(test)]
-mod legacy_native925;
 mod ordinary_native;
 mod ordinary_pair_table;
 mod resource_preload;
+mod resource_memory;
 mod script_prefetch;
 mod name_table_format;
 mod image_native;
@@ -127,6 +127,7 @@ pub use native_tasks::SceneToolView;
 mod javascript_native;
 mod host_adapter;
 mod fes_driver;
+mod fes_common;
 mod fes_tasks;
 mod fes_image_cache;
 mod resource_workers;
@@ -193,6 +194,7 @@ mod fes_services;
 mod fes_particle;
 mod fes_save_panel;
 mod motion_vm;
+mod mt19937;
 mod particle_vm;
 mod particle_plugin;
 mod particle_plugin_digest;
@@ -200,8 +202,8 @@ mod particle_rain_field;
 mod particle_burst;
 mod particle_native;
 mod particle_external;
-mod particle_canvas;
-mod particle_canvas_native;
+mod campanella_canvas;
+mod campanella_canvas_native;
 mod particle_render;
 
 pub use cs2_runtime::message_object::ScriptTextEncoding;
@@ -237,7 +239,7 @@ pub struct SceneNode {
     fes_block_name: Vec<u8>,
     fes_object_prefix: Vec<u8>,
     fes_bank: u32,
-    fes_parameters: [i32; 512],
+    fes_parameters: Arc<[i32; 512]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -245,6 +247,40 @@ pub struct ParticleSnapshot {
     pub frame: u64,
     pub objects: usize,
     pub points: Vec<ParticlePoint>,
+}
+
+#[derive(Clone, Debug, Default)]
+enum ParticlePoints {
+    #[default]
+    Empty,
+    Explicit(Arc<[ParticlePoint]>),
+    Rendered(Arc<particle_vm::ParticleRenderSnapshot>),
+}
+
+impl ParticlePoints {
+    fn append_to(&self, points: &mut Vec<ParticlePoint>) -> Result<()> {
+        match self {
+            Self::Empty => {}
+            Self::Explicit(source) => points.extend_from_slice(source),
+            Self::Rendered(source) => points.extend(particle_native::snapshot_points(source)?),
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct PublishedParticles {
+    frame: u64,
+    objects: usize,
+    points: Vec<ParticlePoints>,
+}
+
+impl PublishedParticles {
+    fn report(&self) -> Result<ParticleSnapshot> {
+        let mut points = Vec::new();
+        for source in &self.points { source.append_to(&mut points)?; }
+        Ok(ParticleSnapshot { frame: self.frame, objects: self.objects, points })
+    }
 }
 
 #[derive(Debug)]
@@ -261,11 +297,11 @@ struct ParticleObjectState {
     transform_source: u32,
     coordinate_group: u32,
     elapsed: u32,
-    points: Vec<ParticlePoint>,
+    points: ParticlePoints,
     runner: Option<particle_vm::ParticleVm>,
     plugin: Option<particle_plugin::ParticlePlugin>,
     texture: Option<RgbaFrame>,
-    rendered: Option<particle_vm::ParticleRenderSnapshot>,
+    rendered: Option<Arc<particle_vm::ParticleRenderSnapshot>>,
     external_draw: u32,
     creation_config: Vec<u8>,
     external_extent_bound: bool,
@@ -291,7 +327,7 @@ impl ParticleObjectState {
             transform_source: u32::MAX,
             coordinate_group: 0,
             elapsed: 0,
-            points: Vec::new(),
+            points: ParticlePoints::Empty,
             runner: None,
             plugin: None,
             texture: None,
@@ -738,7 +774,7 @@ impl SoundChannelState {
 #[derive(Debug, Clone)]
 struct FesRuntime {
     driver: Option<fes_driver::FesScriptDriver>,
-    document: FesDocument,
+    document: std::sync::Arc<FesDocument>,
     section: usize,
     line: usize,
     wait_frames: u32,
@@ -785,6 +821,36 @@ struct FesMediaLayer {
 }
 
 impl FesMediaLayer {
+    fn blank(name: String, kind: String) -> Self {
+        let clip = (kind == "CIMAGE").then(|| Rect::new(0, 0, 0, 0));
+        Self {
+            navigation: Default::default(),
+            metadata: Default::default(),
+            motion: None,
+            name,
+            kind,
+            file: None,
+            source: Default::default(),
+            frame_ids: Vec::new(),
+            selected_id: 0,
+            plane: None,
+            position: Point::default(),
+            priority: 0,
+            clip,
+            color: Color::TRANSPARENT,
+            visible: false,
+            enabled: true,
+            opacity: 255,
+            image: None,
+            image_offset: [0; 2],
+            image_base: [0; 2],
+            animation: None,
+            animation_request: Default::default(),
+            animation_display: None,
+            fade: None,
+        }
+    }
+
     fn is_drawable(&self) -> bool {
         self.file.is_some() || self.color.a != 0
     }
@@ -969,6 +1035,7 @@ struct CstContextState {
     history: Vec<CstRegistration>,
     languages: Vec<Vec<u8>>,
     localization: Option<cs2_formats::CstlTable>,
+    localization_lookup: cst_context_native::CstlLookup,
     encoding: ScriptTextEncoding,
     source_name: Vec<u8>,
     source_line: u32,
@@ -976,6 +1043,20 @@ struct CstContextState {
 }
 
 impl CstContextState {
+    fn set_localization(&mut self, table: Option<cs2_formats::CstlTable>) {
+        self.localization_lookup = table.as_ref().map_or_else(Default::default, |table| {
+            cst_context_native::CstlLookup::new(table, self.document.as_ref())
+        });
+        self.localization = table;
+    }
+
+    fn localization_column(&self, language: &[u8]) -> Option<(&cs2_formats::CstlTable, usize)> {
+        let table = self.localization.as_ref()?;
+        self.languages.binary_search_by(|name| name.as_slice().cmp(language)).ok()?;
+        let column = self.localization_lookup.column(table, language)?;
+        Some((table, column))
+    }
+
     fn table(&self, index: u32) -> &[CstRegistration] {
         if index == 0 {
             &self.registrations
@@ -1072,8 +1153,25 @@ impl SceneNode {
             fes_block_name: Vec::new(),
             fes_object_prefix: Vec::new(),
             fes_bank: 0,
-            fes_parameters: [0; 512],
+            fes_parameters: Self::empty_fes_parameters(),
         }
+    }
+
+    fn empty_fes_parameters() -> Arc<[i32; 512]> {
+        static EMPTY: OnceLock<Arc<[i32; 512]>> = OnceLock::new();
+        Arc::clone(EMPTY.get_or_init(|| Arc::new([0; 512])))
+    }
+
+    fn set_fes_parameters(&mut self, values: &[i32]) {
+        if let Some(parameters) = Arc::get_mut(&mut self.fes_parameters) {
+            parameters.copy_from_slice(values);
+        } else if self.fes_parameters.as_slice() != values {
+            self.fes_parameters_mut().copy_from_slice(values);
+        }
+    }
+
+    fn fes_parameters_mut(&mut self) -> &mut [i32; 512] {
+        Arc::make_mut(&mut self.fes_parameters)
     }
 }
 
@@ -1403,7 +1501,7 @@ pub struct HeadlessPlayer {
     auto_select: u32,
     string_values: BTreeMap<u32, Vec<u8>>,
     next_task_id: u32,
-    task_parents: BTreeMap<u32, u32>,
+    task_parents: native_tasks::TaskParentLinks,
     scene_nodes: BTreeMap<u32, SceneNode>,
     image_handles: BTreeMap<u32, RgbaFrame>,
     image_resources: BTreeMap<u32, DesktopImageResource>,
@@ -1433,7 +1531,6 @@ pub struct HeadlessPlayer {
     gpu_context: gpu_raster::RasterContext,
     image_frame: Option<RgbaFrame>,
     cst_images: BTreeMap<(CstImageKind, i32), Vec<CstImageLayer>>,
-    fes: Option<FesRuntime>,
     cst: Option<CstRuntime>,
     xml_handles: BTreeMap<u32, ConfigXml>,
     next_xml_handle: u32,
@@ -1453,7 +1550,7 @@ pub struct HeadlessPlayer {
     font: Arc<[text::LoadedFont]>,
     events: Vec<LogicEvent>,
     log: Vec<String>,
-    particle_snapshot: ParticleSnapshot,
+    particle_snapshot: PublishedParticles,
 }
 
 enum CstTableLayout {

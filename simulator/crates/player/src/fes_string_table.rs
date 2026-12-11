@@ -1,5 +1,7 @@
 //! FES string and tips tables expose numbered rows of message bytes.
 use std::borrow::Cow;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use cs2_runtime::{FesDispatch, FesObjectKind};
@@ -7,6 +9,46 @@ use cs2_script::{ExpressionState, FesEvent};
 
 use crate::fes_driver::{FesDriverEffect, FesScriptDriver};
 use crate::{LoggingHost, ScriptTextEncoding, fes_media, trim_nul};
+use crate::resource_preload::ResourceStamp;
+
+#[derive(Default)]
+pub(crate) struct TableCache {
+    entries: VecDeque<(ResourceStamp, bool, Arc<Table>)>,
+}
+
+struct Table {
+    bytes: Vec<u8>,
+    encoding: ScriptTextEncoding,
+    rows: BTreeMap<i32, usize>,
+}
+
+impl Table {
+    fn parse(mut bytes: Vec<u8>, tips: bool) -> Self {
+        let encoding = if bytes.starts_with(b"\xef\xbb\xbf") {
+            bytes.drain(..3);
+            ScriptTextEncoding::Utf8
+        } else {
+            ScriptTextEncoding::Cp932
+        };
+        bytes.truncate(trim_nul(&bytes).len());
+        let mut rows = BTreeMap::new();
+        let mut remaining = bytes.as_slice();
+        let mut offset = 0;
+        while let Some(line) = next_line(&mut remaining) {
+            let key = if tips { tips_fields(line).map(|(key, _, _)| key) }
+                else { row_fields(line).map(|(key, _)| key) };
+            if let Some(key) = key {
+                rows.entry(key).or_insert(offset);
+            }
+            offset = bytes.len() - remaining.len();
+        }
+        Self { bytes, encoding, rows }
+    }
+
+    fn row_tail(&self, row: i32) -> &[u8] {
+        self.rows.get(&row).map_or(&[], |&offset| &self.bytes[offset..])
+    }
+}
 
 pub(super) fn apply_effect(
     host: &mut LoggingHost<'_>,
@@ -70,24 +112,40 @@ pub(super) fn apply_effect(
     // Resolve and read before evaluating the operands so a resource read
     // failure does not replay their expression side effects on retry.
     let candidate = host.resources.resolve(&path)?;
-    let data = candidate.map(|candidate| host.resources.read_candidate(candidate))
-        .transpose()?
-        .unwrap_or_default();
+    let tips = kind == FesObjectKind::Tips;
+    let data = if let Some(candidate) = candidate {
+        let stamp = ResourceStamp::observe(candidate);
+        let cache = &mut host.data_services.tasks.fes.string_tables.entries;
+        let cached = stamp.as_ref().and_then(|stamp| cache.iter().position(|entry|
+            entry.0 == *stamp && entry.1 == tips));
+        if let Some(entry) = cached.and_then(|index| cache.remove(index)) {
+            let data = Arc::clone(&entry.2);
+            cache.push_back(entry);
+            data
+        } else {
+            let data = Arc::new(Table::parse(host.resources.read_candidate(candidate)?, tips));
+            if data.bytes.len() <= 2 * 1024 * 1024
+                && let Some(stamp) = stamp.filter(|stamp| ResourceStamp::observe(candidate).as_ref() == Some(stamp))
+            {
+                if cache.len() == 4 { cache.pop_front(); }
+                cache.push_back((stamp, tips, Arc::clone(&data)));
+            }
+            data
+        }
+    } else {
+        Arc::new(Table::parse(Vec::new(), tips))
+    };
     let row = driver.evaluate_parameter(row, current, shared)?;
     let second = driver.evaluate_parameter(second, current, shared)?;
     let third = driver.evaluate_parameter(third, current, shared)?;
-    let (data, encoding) = data.strip_prefix(b"\xef\xbb\xbf")
-        .map_or((data.as_slice(), ScriptTextEncoding::Cp932), |data| {
-            (data, ScriptTextEncoding::Utf8)
-        });
-    let data = trim_nul(data);
-    if kind == FesObjectKind::Tips {
-        let (title, description) = tips_row(data, row).unwrap_or_default();
-        write_string(host, shared, second, Cow::Borrowed(title), encoding);
-        write_string(host, shared, third, Cow::Borrowed(description), encoding);
+    let row_data = data.row_tail(row);
+    if tips {
+        let (title, description) = tips_row(row_data, row).unwrap_or_default();
+        write_string(host, shared, second, Cow::Borrowed(title), data.encoding);
+        write_string(host, shared, third, Cow::Borrowed(description), data.encoding);
     } else {
-        let value = cell(data, row, second).unwrap_or_default();
-        write_string(host, shared, third, value, encoding);
+        let value = cell(row_data, row, second).unwrap_or_default();
+        write_string(host, shared, third, value, data.encoding);
     }
     Ok(true)
 }
@@ -107,23 +165,28 @@ fn write_string(
 
 fn tips_row(data: &[u8], id: i32) -> Option<(&[u8], &[u8])> {
     data.split(|&byte| matches!(byte, b'\r' | b'\n')).find_map(|line| {
-        let mut fields = line.splitn(3, |&byte| byte == b',');
-        let key = std::str::from_utf8(fields.next()?.trim_ascii()).ok()?.parse::<i32>().ok()?;
-        let title = fields.next()?;
-        let description = fields.next()?;
+        let (key, title, description) = tips_fields(line)?;
         (key == id).then_some((title, description))
     })
 }
 
+fn tips_fields(line: &[u8]) -> Option<(i32, &[u8], &[u8])> {
+    let mut fields = line.splitn(3, |&byte| byte == b',');
+    let key = std::str::from_utf8(fields.next()?.trim_ascii()).ok()?.parse().ok()?;
+    Some((key, fields.next()?, fields.next()?))
+}
+
+fn next_line<'a>(data: &mut &'a [u8]) -> Option<&'a [u8]> {
+    if data.is_empty() { return None; }
+    let end = data.iter().position(|&byte| matches!(byte, b'\r' | b'\n')).unwrap_or(data.len());
+    let (line, rest) = data.split_at(end);
+    *data = rest.strip_prefix(b"\r\n").or_else(|| rest.get(1..)).unwrap_or_default();
+    Some(line)
+}
+
 fn cell(mut data: &[u8], row: i32, column: i32) -> Option<Cow<'_, [u8]>> {
     let column = usize::try_from(column).ok()?;
-    let mut lines = std::iter::from_fn(|| {
-        if data.is_empty() { return None; }
-        let end = data.iter().position(|&byte| matches!(byte, b'\r' | b'\n')).unwrap_or(data.len());
-        let (line, rest) = data.split_at(end);
-        data = rest.strip_prefix(b"\r\n").or_else(|| rest.get(1..)).unwrap_or_default();
-        Some(line)
-    });
+    let mut lines = std::iter::from_fn(|| next_line(&mut data));
     let mut fields = lines.find_map(|line| {
         let (key, values) = row_fields(line)?;
         (key == row).then(|| values.split(|&byte| byte == b'\t'))

@@ -74,12 +74,14 @@ impl HeadlessPlayer {
             }
         };
         let mut programs = BTreeSet::new();
+        let mut seen_programs = std::collections::HashSet::new();
         let live = self.vm.iter().chain(self.task_vms.values()).chain(data.tasks.records.values()
             .filter_map(|record| record.ordinary.as_ref().and_then(|ordinary| ordinary.vm.as_ref())));
         for vm in live {
-            let Some(program) = vm.program() else { return Ok(None); };
+            let Some(program) = vm.shared_program() else { return Ok(None); };
+            if !seen_programs.insert(Arc::as_ptr(program)) { continue; }
             let bytes = wire::encode_component(&(&program.header, program.stack_size,
-                cs2_script::sha256(&program.code), cs2_script::sha256(&program.data)))?;
+                program.code_sha256(), program.data_sha256()))?;
             programs.insert(cs2_script::sha256(&bytes));
         }
         if programs.is_empty() { return Ok(None); }

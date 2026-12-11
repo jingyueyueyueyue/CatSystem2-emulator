@@ -5,7 +5,8 @@ use cs2_runtime::backlog::{Backlog, Segment};
 
 #[path = "fes_log_remake.rs"]
 mod remake;
-pub(super) use remake::apply as remake_command;
+pub(super) use remake::{PendingRemake, apply as remake_command};
+pub(crate) use remake::RemakeCache;
 
 #[derive(Clone, Debug, cs2_runtime::graph_serde::Serialize, cs2_runtime::graph_serde::Deserialize)]
 #[serde(crate = "cs2_runtime::graph_serde")]
@@ -21,6 +22,78 @@ pub(super) struct LogString {
     colors: [[u32; 3]; 6],
     row_colors: Vec<usize>,
     line_colors: BTreeMap<usize, [u32; 3]>,
+    #[serde(skip)]
+    decoded_rows: DecodedHistoryRows,
+    #[serde(skip)]
+    row_names: Vec<Vec<u8>>,
+    #[serde(skip)]
+    layer_key: std::cell::OnceCell<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct DecodedHistoryRows {
+    entries: VecDeque<DecodedHistoryRow>,
+    bytes: usize,
+}
+
+#[derive(Clone, Debug)]
+struct DecodedHistoryRow {
+    identity: (u32, u32),
+    raw: Vec<u8>,
+    prefix_len: usize,
+    name_format: [Vec<u8>; 2],
+    codecs: [ScriptTextEncoding; 2],
+    decoded: std::sync::Arc<DecodedHistoryText>,
+    bytes: usize,
+}
+
+#[derive(Debug)]
+struct DecodedHistoryText {
+    text: String,
+    invalid_offsets: [Option<usize>; 2],
+}
+
+impl DecodedHistoryRows {
+    fn decode(
+        &mut self, log: &Backlog, identity: (u32, u32), raw: &[u8], prefix: &[u8],
+        codecs: [ScriptTextEncoding; 2],
+    ) -> std::sync::Arc<DecodedHistoryText> {
+        let format = [&log.settings().name_first, &log.settings().name_last];
+        if let Some(row) = self.entries.iter().rev().find(|row| {
+            row.identity == identity && row.codecs == codecs && row.prefix_len == prefix.len()
+                && row.raw == raw && row.name_format.iter().eq(format)
+        }) {
+            return row.decoded.clone();
+        }
+        let (mut text, name_error) = if prefix.is_empty() { (String::new(), None) }
+            else { log.decode_name(prefix, codecs[0]) };
+        let (body, body_error) = codecs[1].decode_message(&raw[prefix.len()..]);
+        text.push_str(&body);
+        let decoded = std::sync::Arc::new(DecodedHistoryText {
+            text,
+            invalid_offsets: [name_error, body_error.map(|offset| offset + prefix.len())],
+        });
+        const MAX_BYTES: usize = 4 * 1024 * 1024;
+        const MAX_ROWS: usize = 256;
+        let bytes = raw.len() + decoded.text.capacity() + format[0].len() + format[1].len();
+        if bytes <= MAX_BYTES {
+            self.entries.retain(|row| {
+                if row.identity != identity { return true; }
+                self.bytes -= row.bytes;
+                false
+            });
+            while self.entries.len() >= MAX_ROWS || self.bytes + bytes > MAX_BYTES {
+                let Some(row) = self.entries.pop_front() else { break };
+                self.bytes -= row.bytes;
+            }
+            self.bytes += bytes;
+            self.entries.push_back(DecodedHistoryRow {
+                identity, raw: raw.to_vec(), prefix_len: prefix.len(),
+                name_format: format.map(|value| value.to_vec()), codecs, decoded: decoded.clone(), bytes,
+            });
+        }
+        decoded
+    }
 }
 
 impl Default for LogString {
@@ -30,12 +103,18 @@ impl Default for LogString {
             geometry_dirty: true, positions: Vec::new(), rows: Vec::new(),
             colors: [[u32::MAX, 0xff00_0000, u32::MAX]; 6],
             row_colors: vec![0; 3], line_colors: BTreeMap::new(),
+            decoded_rows: DecodedHistoryRows::default(),
+            row_names: Vec::new(), layer_key: std::cell::OnceCell::new(),
         }
     }
 }
 
 impl LogString {
     pub(super) fn checkpoint_handle(&self) -> u32 { self.handle }
+
+    pub(super) fn layer_key(&self, name: &[u8], index: i32) -> &str {
+        self.layer_key.get_or_init(|| super::layer_key(name, index))
+    }
 
     pub(super) fn validate_checkpoint(&self) -> Result<()> {
         if self.count > MAX_BANKS || self.rows.len() > MAX_BANKS
@@ -309,18 +388,23 @@ pub(super) fn update(
             if bank.add_characters.is_some() {
                 row.add_characters.clone_from(&bank.add_characters);
             }
-            if (redraw || initial) && state.drawing && log.is_some() {
+            if let Some(log) = log.filter(|_| (redraw || initial) && state.drawing) {
                 let line_index = state.position.wrapping_add(i as i32) as u32;
-                let info = log.and_then(|log| row_info(log, line_index));
+                let info = row_info(log, line_index);
                 let voice = info.is_some_and(|(_, info)| info.flags & 4 != 0);
                 let colors = state.line_colors.get(&i).copied().unwrap_or(state.colors[state.row_colors[i] * 2 + usize::from(voice)]);
-                for (offset, color) in [0x10, 0x14, 0x18].into_iter().zip(colors) { set(&mut row.configuration, offset, color); }
-                row.restore_colors = colors; row.dirty = true;
-                let text = log.and_then(|log| log.lines().get(line_index as usize)).map_or(&[][..], |line| line.text.as_slice());
+                for (offset, color) in [0x10, 0x14, 0x18].into_iter().zip(colors) {
+                    if word(&row.configuration, offset) != color {
+                        set(&mut row.configuration, offset, color);
+                        row.dirty = true;
+                    }
+                }
+                row.restore_colors = colors;
+                let text = log.lines().get(line_index as usize).map_or(&[][..], |line| line.text.as_slice());
                 let mut row_gbk = legacy_gbk;
                 if !row_gbk && row.message.encoding() == MessageEncoding::Cp932 {
                     if let Some(source) = info.and_then(|(_, segment)| {
-                        log?.sources().get(segment.source as usize)
+                        log.sources().get(segment.source as usize)
                     }) {
                         row_gbk = *match scene_codecs.entry(source) {
                             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -330,34 +414,36 @@ pub(super) fn update(
                         };
                     }
                 }
-                let encoding = log.and_then(|log| log.segment_for_row(line_index))
+                let encoding = log.segment_for_row(line_index)
                     .map(|(_, encoding)| encoding).unwrap_or_default();
                 let fallback = match row.message.encoding() {
                         MessageEncoding::Unicode => ScriptTextEncoding::Utf8,
                         MessageEncoding::Cp932 if row_gbk => ScriptTextEncoding::Gbk,
                         MessageEncoding::Cp932 => ScriptTextEncoding::Cp932,
                 };
-                let prefix = log.and_then(|log| log.name_prefix_for_row(line_index)).unwrap_or_default();
-                let mut report_decode = |codec: ScriptTextEncoding, bad_at: Option<usize>, offset: usize| {
+                let prefix = log.name_prefix_for_row(line_index).unwrap_or_default();
+                let codecs = [encoding.name.unwrap_or(fallback), encoding.body.unwrap_or(fallback)];
+                let identity = (state.handle, log.line_start().wrapping_add(line_index));
+                let decoded = state.decoded_rows.decode(log, identity, text, prefix, codecs);
+                for (codec, bad_at) in codecs.into_iter().zip(decoded.invalid_offsets) {
                     if let Some(bad_at) = bad_at {
-                        let source = info.and_then(|(_, segment)| log?.sources().get(segment.source as usize));
-                        warn(format!("LOGSTRING source={:?} input={:?} row={line_index} codec={codec:?} bad_at={}",
-                            source.map(|name| String::from_utf8_lossy(name)), info.map(|(_, segment)| segment.input), offset + bad_at));
+                        let source = info.and_then(|(_, segment)| log.sources().get(segment.source as usize));
+                        warn(format!("LOGSTRING source={:?} input={:?} row={line_index} codec={codec:?} bad_at={bad_at}",
+                            source.map(|name| String::from_utf8_lossy(name)), info.map(|(_, segment)| segment.input)));
                     }
-                };
-                let mut decoded = String::new();
-                if !prefix.is_empty() {
-                    let codec = encoding.name.unwrap_or(fallback);
-                    let (name, bad_at) = log.unwrap().decode_name(prefix, codec);
-                    report_decode(codec, bad_at, 0);
-                    decoded = name;
                 }
-                let codec = encoding.body.unwrap_or(fallback);
-                let (body, bad_at) = codec.decode_message(&text[prefix.len()..]);
-                report_decode(codec, bad_at, prefix.len());
-                decoded.push_str(&body);
-                let bytes = if row.message.encoding() == MessageEncoding::Unicode { decoded.as_bytes() } else { text };
-                row.replace_text(bytes, false, Some(&decoded))?;
+                let bytes = if row.message.encoding() == MessageEncoding::Unicode { decoded.text.as_bytes() } else { text };
+                if row.configured && !row.dirty && !row.shift_dirty && row.pending.is_empty()
+                    && row.draw.is_none() && !row.needs_prepare && !row.message.active()
+                    && row.remaining == 0 && row.source == bytes && row.message.source() == decoded.text
+                    && row.clear_collections == [false; 4] && row.add_characters.is_none()
+                    && row.remove_characters.is_none() && !row.user_source_dirty
+                    && row.user_mapping_cursor == row.user_mappings.len()
+                {
+                    continue;
+                }
+                row.dirty = true;
+                row.replace_text(bytes, false, Some(&decoded.text))?;
                 row.draw = Some(u32::MAX);
             }
         }
@@ -368,15 +454,35 @@ pub(super) fn update(
         bank.dirty = false; bank.user_source_dirty = false; bank.shift_dirty = false;
         bank.clear_collections.fill(false); bank.remove_characters = None; bank.add_characters = None;
         state.redraw = false;
-        for (i, row) in state.rows.iter_mut().enumerate() {
+        state.row_names.truncate(state.rows.len());
+        state.row_names.extend((state.row_names.len()..state.rows.len()).map(|index| row_name(name, index)));
+        for (row, name) in state.rows.iter_mut().zip(&state.row_names) {
             // Row identity is separate from the FES bank and never exposed as
             // another selectable object. The existing BUTTON grid owns input.
-            render_bank(device, view, runtime, row, &row_name(name, i), index)?;
+            render_bank(device, view, runtime, row, name, index)?;
         }
         Ok(())
     })();
     bank.log = Some(state);
     result
+}
+
+#[test]
+fn history_row_cache_validates_replaced_text_and_codec() -> Result<()> {
+    use std::sync::Arc;
+
+    let log = Backlog::new(Default::default())?;
+    let mut cache = DecodedHistoryRows::default();
+    let cp932 = [ScriptTextEncoding::Cp932; 2];
+    let gbk = [ScriptTextEncoding::Gbk; 2];
+    let first = cache.decode(&log, (1, 3), b"\xc2\xa9", b"", cp932);
+    assert!(Arc::ptr_eq(&first, &cache.decode(&log, (1, 3), b"\xc2\xa9", b"", cp932)));
+    let replacement = cache.decode(&log, (1, 3), b"Hello", b"", cp932);
+    assert_eq!(replacement.text, "Hello");
+    let changed_codec = cache.decode(&log, (1, 3), b"\xc2\xa9", b"", gbk);
+    assert_ne!(first.text, changed_codec.text);
+    assert_eq!(cache.entries.len(), 1);
+    Ok(())
 }
 
 #[test]

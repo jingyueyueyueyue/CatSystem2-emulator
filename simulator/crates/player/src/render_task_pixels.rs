@@ -558,10 +558,17 @@ fn draw_quad(
     #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
     {
         use crate::gpu_raster::{Draw, RasterRect, draw_surface};
+        let size = [target.width(), target.height()];
+        let min: [u32; 2] = std::array::from_fn(|axis| vertices.iter()
+            .map(|vertex| vertex.xy[axis].floor() as u32).fold(size[axis], u32::min));
+        let max: [u32; 2] = std::array::from_fn(|axis| vertices.iter()
+            .map(|vertex| (vertex.xy[axis].ceil() as u32).saturating_add(1))
+            .fold(0, u32::max).min(size[axis]));
+        let bounds = RasterRect { origin: min, size: std::array::from_fn(|axis| max[axis] - min[axis]) };
+        if bounds.size.contains(&0) { return Ok(()); }
         let packed = vertices.map(|vertex| [vertex.xy[0], vertex.xy[1], vertex.z, vertex.rhw, vertex.uv[0], vertex.uv[1]]);
         if vertices.iter().all(|vertex| vertex.rhw > 0.)
-            && draw_surface(target, &gpu_surface(texture)?, RasterRect { origin: [0; 2],
-            size: [target.width(), target.height()] }, Draw::EffectQuad { vertices: &packed,
+            && draw_surface(target, &gpu_surface(texture)?, bounds, Draw::EffectQuad { vertices: &packed,
                 texture_size, argb, diffuse: diffuse_alpha_only }) { return Ok(()); }
     }
     let texture = texture.try_frame()?;

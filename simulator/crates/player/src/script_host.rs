@@ -2,6 +2,68 @@
 use cs2_runtime::engine_identity_quirks::ReviewedEngine;
 use super::*;
 
+#[derive(Clone, Copy)]
+enum NativeReceiver {
+    ImageManager,
+    Task,
+    ObjectGraph,
+    HgWindow,
+    Message,
+    Language,
+    Data,
+    Fallback,
+}
+
+#[derive(Clone, Copy)]
+struct NativeReceivers {
+    conditional: u8,
+    receiver: NativeReceiver,
+}
+
+impl NativeReceivers {
+    const JAVASCRIPT: u8 = 1;
+    const EMOTE: u8 = 1 << 1;
+    const EFFEKSEER: u8 = 1 << 2;
+    const RENDER: u8 = 1 << 3;
+    const CANVAS: u8 = 1 << 4;
+    const EXPORT: u8 = 1 << 5;
+    const ACHIEVEMENT: u8 = 1 << 6;
+
+    fn for_index(index: u32) -> Self {
+        static TABLE: std::sync::OnceLock<[NativeReceivers; 1080]> = std::sync::OnceLock::new();
+        TABLE.get_or_init(|| std::array::from_fn(|index| Self::classify(index as u32)))
+            .get(index as usize).copied().unwrap_or_else(|| Self::classify(index))
+    }
+
+    fn classify(index: u32) -> Self {
+        let mut conditional = 0;
+        for (flag, supports) in [
+            (Self::JAVASCRIPT, javascript_native::JavaScriptStore::supports as fn(u32) -> bool),
+            (Self::EMOTE, emote_native::EmoteNativeServices::recognizes),
+            (Self::EFFEKSEER, effekseer_native::supports),
+            (Self::RENDER, native_tasks::RenderTaskStore::supports),
+            (Self::CANVAS, canvas_native::CanvasNativeState::supports),
+            (Self::EXPORT, native_tasks::ExportTaskStore::supports),
+            (Self::ACHIEVEMENT, achievement_native::AchievementState::supports),
+        ] {
+            if supports(index) { conditional |= flag; }
+        }
+        let receiver = match index {
+            430 | 460 | 681 | 682 => NativeReceiver::ImageManager,
+            index if native_tasks::NativeTaskStore::supports(index) => NativeReceiver::Task,
+            index if native_tasks::ObjectGraphReceiver::supports(index) => NativeReceiver::ObjectGraph,
+            index if native_tasks::HgWindowNative::supports(index) => NativeReceiver::HgWindow,
+            index if message_native::MessageNativeServices::supports(index) => NativeReceiver::Message,
+            index if language_native::LanguageNativeServices::supports(index) => NativeReceiver::Language,
+            index if data_services::DataServices::supports(index) => NativeReceiver::Data,
+            _ => NativeReceiver::Fallback,
+        };
+        Self { conditional, receiver }
+    }
+
+    fn supports(self, flag: u8) -> bool { self.conditional & flag != 0 }
+}
+
 impl Host for LoggingHost<'_> {
     fn should_yield(&self) -> bool { host_work_budget::should_yield() }
 
@@ -79,6 +141,7 @@ impl LoggingHost<'_> {
         };
         let feature_constant = self.data_services.capability_resolver().feature_constant(index)
             .map(|spec| spec.value);
+        let receivers = NativeReceivers::for_index(index);
         if let Some(code) = self.data_services.ordinary_native_table.as_ref()
             .and_then(|table| table.immediate_task_message(index))
         {
@@ -136,7 +199,7 @@ impl LoggingHost<'_> {
         {
             return self.particle_canvas_motion_message_native(code, arguments, vm);
         }
-        if javascript_native::JavaScriptStore::supports(index) && arguments.len() >= 4 {
+        if receivers.supports(NativeReceivers::JAVASCRIPT) && arguments.len() >= 4 {
             let requested = read_u32(arguments, 0)?;
             let target = if requested == 0 && matches!(index, 976 | 1006) {
                 self.execution.task_parents.get(&self.execution.current_task_id).copied().unwrap_or(0)
@@ -149,12 +212,12 @@ impl LoggingHost<'_> {
                     .map_err(|cause| self.task_error(target, cause));
             }
         }
-        if emote_native::EmoteNativeServices::recognizes(index)
+        if receivers.supports(NativeReceivers::EMOTE)
             && self.data_services.emote.state.backend_ready()
         {
             return self.emote_native(index, arguments, vm);
         }
-        if effekseer_native::supports(index)
+        if receivers.supports(NativeReceivers::EFFEKSEER)
             && effekseer_native::identified(self.data_services.ordinary_native_table.as_ref())
         {
             return self.effekseer_native(index, arguments, vm);
@@ -162,13 +225,13 @@ impl LoggingHost<'_> {
         if let Some(result) = self.emote_geometry_native(index, arguments)? {
             return Ok(result);
         }
-        if native_tasks::RenderTaskStore::supports(index) && feature_constant.is_none() {
+        if receivers.supports(NativeReceivers::RENDER) && feature_constant.is_none() {
             return self.render_tasks_native(index, arguments, vm);
         }
-        if canvas_native::CanvasNativeState::supports(index) && feature_constant.is_none() {
+        if receivers.supports(NativeReceivers::CANVAS) && feature_constant.is_none() {
             return self.canvas_native(index, arguments, vm);
         }
-        if native_tasks::ExportTaskStore::supports(index) && arguments.len() >= 4
+        if receivers.supports(NativeReceivers::EXPORT) && arguments.len() >= 4
             && self.data_services.tasks.message_task_state(read_u32(arguments, 0)?)
                 .is_some_and(|(kind, deletion, _)| matches!(kind, 45 | 46) && deletion == 0)
             && feature_constant.is_none()
@@ -184,7 +247,7 @@ impl LoggingHost<'_> {
         if let Some(result) = self.css_owner_lifecycle_native(index, arguments)? {
             return Ok(result);
         }
-        if achievement_native::AchievementState::supports(index) && feature_constant.is_none() {
+        if receivers.supports(NativeReceivers::ACHIEVEMENT) && feature_constant.is_none() {
             return self.achievement_native(index, arguments, vm);
         }
         if matches!(index, 1018..=1023) && feature_constant.is_none() {
@@ -200,9 +263,8 @@ impl LoggingHost<'_> {
                 Some(verified) => verified,
                 None => {
                     let verified = self.verified_kanmi_sound_loop_source()?
-                        && self.resources.read_category(b"kcs", "sscript").is_ok_and(|script| {
-                            particle_plugin_digest::sha256(&script) == KANMI_SSCRIPT_SHA256
-                        });
+                        && self.data_services.compatibility_digests.category(self.resources, b"kcs", "sscript")
+                            .ok().flatten().is_some_and(|digest| digest.as_ref() == KANMI_SSCRIPT_SHA256);
                     self.data_services.kanmi_native925_verified = Some(verified);
                     verified
                 }
@@ -220,28 +282,18 @@ impl LoggingHost<'_> {
                 format!("ordinary native{index} has no verified complete constant body or implemented receiver; call width cannot determine native status/result behavior"));
             return Err(cs2_script::ScriptError::UnimplementedNativeCall { index });
         }
-        if matches!(index, 430 | 460 | 681 | 682) {
-            return self.image_manager_native(index, arguments, vm);
-        }
-        if native_tasks::NativeTaskStore::supports(index) {
-            return self.task_values_native(index, arguments);
-        }
-        if native_tasks::ObjectGraphReceiver::supports(index) {
-            return self.portable_object_graph_native(index, arguments);
-        }
-        if native_tasks::HgWindowNative::supports(index) {
-            return self.hg_window_native(arguments);
-        }
-        if message_native::MessageNativeServices::supports(index) {
-            return self.call_message_native(index, arguments, vm);
-        }
-        if language_native::LanguageNativeServices::supports(index) {
-            return self.data_services.language.call(index, arguments, vm, self.execution.current_task_id);
-        }
-        if data_services::DataServices::supports(index) {
-            return self.data_services.call(index, arguments, vm, self.resources,
+        match receivers.receiver {
+            NativeReceiver::ImageManager => return self.image_manager_native(index, arguments, vm),
+            NativeReceiver::Task => return self.task_values_native(index, arguments),
+            NativeReceiver::ObjectGraph => return self.portable_object_graph_native(index, arguments),
+            NativeReceiver::HgWindow => return self.hg_window_native(arguments),
+            NativeReceiver::Message => return self.call_message_native(index, arguments, vm),
+            NativeReceiver::Language => return self.data_services.language.call(
+                index, arguments, vm, self.execution.current_task_id),
+            NativeReceiver::Data => return self.data_services.call(index, arguments, vm, self.resources,
                 self.storage.css_handles, self.storage.integer_maps, self.storage.next_xml_handle,
-                self.execution.text_encoding == ScriptTextEncoding::Utf8, self.execution.text_encoding);
+                self.execution.text_encoding == ScriptTextEncoding::Utf8, self.execution.text_encoding),
+            NativeReceiver::Fallback => {}
         }
         if let Some(result) = self.effekseer_rotation_native(index, arguments)? {
             return Ok(result);
@@ -771,7 +823,8 @@ impl LoggingHost<'_> {
             }
             218 if arguments.len() == 20 => {
                 let target = word(0).unwrap();
-                let current = vm.read(target, 16)?;
+                let mut current = [0; 16];
+                vm.read_into(target, &mut current)?;
                 let mut rectangle = [0_i32; 4];
                 for (slot, bytes) in rectangle.iter_mut().zip(current.chunks_exact(4)) {
                     *slot = i32::from_le_bytes(bytes.try_into().unwrap());
@@ -1314,6 +1367,11 @@ impl LoggingHost<'_> {
                 let filename_source = vm.read_string(word(0).unwrap())?;
                 let filename = expand_kcs_format(vm, &filename_source, 0)?;
                 let filename = self.execution.text_encoding.decode(trim_nul(&filename));
+                if self.data_services.save_writes.has_pending()
+                    && save_path(self.storage.save_root, &filename).is_ok_and(|path| self.data_services.save_writes.busy(&path))
+                {
+                    return Ok(NativeReturn::Retry);
+                }
                 let daydream_trace = self.data_services.story_trace
                     && ReviewedEngine::Daydream.matches(self.css_task_sha());
                 let slot_event = if filename != "save0000.dat" {
@@ -1330,7 +1388,7 @@ impl LoggingHost<'_> {
                     None
                 };
                 let (file, digest) = match read_save_css(self.storage.save_root, &filename) {
-                    Ok(bytes) => match CssFile::from_css(&bytes) {
+                    Ok(bytes) => match CssFile::from_css_deferred(&bytes) {
                         Ok(file) => {
                             let digest = (file.is_some() && slot_event.is_some())
                                 .then(|| particle_plugin_digest::sha256(&bytes));
@@ -1372,7 +1430,7 @@ impl LoggingHost<'_> {
                 let record_id = word(4).unwrap();
                 let length = usize::try_from(word(8).unwrap()).unwrap_or(0);
                 let source = word(12).unwrap();
-                if vm.read(source, 1).is_err() { return Ok(NativeReturn::Value(0)); }
+                if vm.read_u8(source).is_err() { return Ok(NativeReturn::Value(0)); }
                 let bytes = vm.read(source, length)?;
                 let Some(file) = self.storage.css_handles.get_mut(&handle) else {
                     return Err(audio_script_error("CSS handle is invalid"));
@@ -1382,27 +1440,7 @@ impl LoggingHost<'_> {
                 Ok(NativeReturn::Value(1))
             }
             245 if arguments.len() >= 8 => {
-                let handle = word(0).unwrap();
-                if handle == 0 {
-                    return Ok(NativeReturn::Value(0));
-                }
-                let Some(file) = self.storage.css_handles.get(&handle) else {
-                    return Err(audio_script_error("CSS handle is invalid"));
-                };
-                let filename_source = vm.read_string(word(4).unwrap())?;
-                let expanded = expand_kcs_format(vm, &filename_source, 0)?;
-                let filename = self.execution.text_encoding.decode(trim_nul(&expanded));
-                let data = file
-                    .to_css()
-                    .map_err(|_| audio_script_error("CSS serialization failed"))?;
-                match write_save_css(self.storage.save_root, &filename, &data) {
-                    Ok(()) => Ok(NativeReturn::Value(1)),
-                    Err(error) => {
-                        self.observation.events.push(LogicEvent { frame: self.observation.frame, kind: "save-file-error".into(),
-                            detail: format!("native245 {filename:?}: {error:#}") });
-                        Ok(NativeReturn::Value(0))
-                    }
-                }
+                self.legacy_data_save_native(read_u32(arguments, 0)?, read_u32(arguments, 4)?, vm)
             }
             242 if arguments.len() >= 12 => {
                 let target_handle = word(0).unwrap();
@@ -1441,11 +1479,10 @@ impl LoggingHost<'_> {
                     .ok_or_else(|| audio_script_error("CSS handle is invalid"))?
                     .try_record(record_id)
                     .map_err(|_| audio_script_error("CSS nested record query failed"))?
-                    .map(ToOwned::to_owned)
                 else {
                     return Ok(NativeReturn::Value(0));
                 };
-                let file = CssFile::from_snapshot(&snapshot)
+                let file = CssFile::from_snapshot(snapshot)
                     .map_err(|_| audio_script_error("CSS snapshot restoration failed"))?;
                 let new_handle = self.allocate_handle();
                 self.storage.css_handles.insert(new_handle, file);
@@ -1473,7 +1510,7 @@ impl LoggingHost<'_> {
                 let record_id = word(4).unwrap();
                 let target = word(8).unwrap();
                 let capacity = word(12).unwrap() as usize;
-                if vm.read(target, 1).is_err() { return Ok(NativeReturn::Value(0)); }
+                if vm.read_u8(target).is_err() { return Ok(NativeReturn::Value(0)); }
                 let Some(record) = file.try_record(record_id)
                     .map_err(|_| audio_script_error("CSS record query failed"))?
                 else {
@@ -1873,7 +1910,7 @@ impl LoggingHost<'_> {
                 stack.bytes.resize(length, 0);
                 stack.capacity = capacity;
             }
-            if vm.read(address, 1).is_err() {
+            if vm.read_u8(address).is_err() {
                 return Ok(NativeReturn::Value(0));
             }
             let stride = usize::try_from(stack.stride)
@@ -1890,7 +1927,7 @@ impl LoggingHost<'_> {
                 .copy_from_slice(&bytes);
             stack.count = stack.count.wrapping_add(1);
         } else {
-            if stack.count as i32 <= 0 || vm.read(address, 1).is_err() {
+            if stack.count as i32 <= 0 || vm.read_u8(address).is_err() {
                 return Ok(NativeReturn::Value(0));
             }
             let stride = usize::try_from(stack.stride)
@@ -1947,7 +1984,8 @@ impl LoggingHost<'_> {
                 let bounds = if address == 0 {
                     [0; 4]
                 } else {
-                    let bytes = vm.read(address, 16)?;
+                    let mut bytes = [0; 16];
+                    vm.read_into(address, &mut bytes)?;
                     std::array::from_fn(|index| {
                         i32::from_le_bytes(bytes[index * 4..index * 4 + 4].try_into().unwrap())
                             as u32
@@ -2448,7 +2486,7 @@ impl LoggingHost<'_> {
                 let mut outputs = Vec::new();
                 for (group, (start, length)) in motion_property_groups().into_iter().enumerate() {
                     let address = args[group + 1];
-                    if index == 302 && group == 8 && vm.read(address, 1).is_err() {
+                    if index == 302 && group == 8 && vm.read_u8(address).is_err() {
                         continue;
                     }
                     let bytes = properties[start..start + length]
@@ -2540,29 +2578,24 @@ impl LoggingHost<'_> {
     }
 
     pub(super) fn eval_script_expression(&mut self, source: &[u8], fallback: bool) -> cs2_script::Result<i32> {
-        // The expression scratch borrows the current task's actual numeric
-        // capacity. Growing it to 2048 silently changed the shared identity's
-        // allocation and invalidated 609/610's fixed backup byte count.
-        let mut state = ExpressionState::new(self.execution.shared_values.len());
+        let mut local = std::mem::take(&mut self.data_services.tasks.expression_locals);
+        local.resize(512, 0);
+        local.fill(0);
         if let Some(locals) = self.current_local_values() {
-            for (target, &source) in state.local.iter_mut().zip(locals) { *target = source as i32; }
+            for (target, &source) in local.iter_mut().zip(locals) { *target = source as i32; }
         }
-        for (destination, source) in state.shared.iter_mut().zip(self.execution.shared_values.iter()) {
-            *destination = *source as i32;
-        }
-        state.current = *self.execution.current_parameter as i32;
-        state.strings.clone_from(self.storage.string_values);
+        let named = BTreeMap::new();
+        let current = *self.execution.current_parameter as i32;
+        let mut view = cs2_script::expression::ExpressionView::from_shared_words(
+            self.execution.shared_values, &mut local, &named, current,
+        );
         let value = if fallback {
-            eval_expression_fallback(source, &mut state)
+            view.evaluate_fallback(source)
         } else {
-            eval_kcs_expression_parameter(source, &mut state)
+            view.evaluate_kcs_parameter(source)
         };
-        for (destination, source) in self.execution.shared_values.iter_mut().zip(state.shared) {
-            *destination = source as u32;
-        }
-        *self.execution.current_parameter = state.current as u32;
-        self.commit_expression_locals(&state.local);
-        *self.storage.string_values = state.strings;
+        self.commit_expression_locals(&local);
+        self.data_services.tasks.expression_locals = local;
         value
     }
 
@@ -2573,10 +2606,11 @@ impl LoggingHost<'_> {
         destination: u32,
         maximum: i32,
     ) -> cs2_script::Result<u32> {
-        if vm.read(source_address, 1).is_err() || vm.read(destination, 1).is_err() {
+        let Ok(first) = vm.read_u8(source_address) else { return Ok(0); };
+        if vm.read_u8(destination).is_err() {
             return Ok(0);
         }
-        if vm.read(source_address, 1)?[0] != b'[' {
+        if first != b'[' {
             if maximum <= 0 {
                 return Ok(0);
             }
@@ -2593,7 +2627,7 @@ impl LoggingHost<'_> {
 
         let mut scan = source_address.wrapping_add(1);
         loop {
-            let byte = vm.read(scan, 1)?[0];
+            let byte = vm.read_u8(scan)?;
             if matches!(byte, 0 | b',') {
                 break;
             }
@@ -2601,9 +2635,9 @@ impl LoggingHost<'_> {
         }
         let mut cursor = source_address.wrapping_add(1);
         let mut written = 0_u32;
-        if vm.read(scan, 1)?[0] == b',' {
+        if vm.read_u8(scan)? == b',' {
             while (written as i32) < maximum {
-                let next = vm.read(cursor, 1)?[0];
+                let next = vm.read_u8(cursor)?;
                 if matches!(next, 0 | b']') {
                     break;
                 }
@@ -2619,7 +2653,7 @@ impl LoggingHost<'_> {
                     &(value as u32).to_le_bytes(),
                 )?;
                 written = written.wrapping_add(1);
-                if vm.read(cursor, 1)?[0] == b',' {
+                if vm.read_u8(cursor)? == b',' {
                     cursor = cursor.wrapping_add(1);
                 } else {
                     break;
@@ -2633,7 +2667,7 @@ impl LoggingHost<'_> {
                 ));
             }
             let mut value = self.eval_script_expression(&first, true)?;
-            if vm.read(cursor, 1)?[0] == b'-' {
+            if vm.read_u8(cursor)? == b'-' {
                 cursor = cursor.wrapping_add(1);
             }
             let last = read_native_expression(vm, &mut cursor, b"]")?;
@@ -2662,7 +2696,7 @@ impl LoggingHost<'_> {
         let mut offset = 0_u32;
         for _ in 0..count {
             loop {
-                let byte = vm.read(address.wrapping_add(offset), 1)?[0];
+                let byte = vm.read_u8(address.wrapping_add(offset))?;
                 if byte == 0 {
                     return Ok(u32::MAX);
                 }
@@ -2671,7 +2705,7 @@ impl LoggingHost<'_> {
                 }
                 offset = offset.wrapping_add(1);
             }
-            while vm.read(address.wrapping_add(offset), 1)?[0] == b' ' {
+            while vm.read_u8(address.wrapping_add(offset))? == b' ' {
                 offset = offset.wrapping_add(1);
             }
         }
@@ -2715,28 +2749,28 @@ impl LoggingHost<'_> {
         let resolved_name = self.resources.category_names(b"mot", &decoded)
             .map_err(|_| native_state_error("motion resource category resolution failed"))?
             .into_iter().next().ok_or_else(|| native_state_error("motion category resolved no name"))?;
-        let Some(bytes) = self.resources.read_mode(&resolved_name, cs2_runtime::resource_router::ResourceMode::LooseFirst)
+        let Some(candidate) = self.resources.resolve_mode_candidate(&resolved_name, cs2_runtime::resource_router::ResourceMode::LooseFirst)
             .map_err(|_| native_state_error("motion resource routing/read failed"))? else {
             return Ok(NativeReturn::Value(0));
         };
-        let program = KcsProgram::parse(&bytes)
-            .map_err(|_| native_state_error("motion resource is not a valid KCS program"))?;
+        let program = self.data_services.tasks.script_programs.load(self.resources, candidate,
+            "motion resource routing/read failed")?;
 
         let parameter_count = usize::try_from(read_u32(arguments, 12)?)
             .unwrap_or(0)
             .min(256);
-        let parameter_bytes = if parameter_count == 0 {
-            Vec::new()
-        } else {
-            vm.read(read_u32(arguments, 8)?, parameter_count * 4)?
-        };
+        let mut parameter_buffer = [0; 256 * 4];
+        let parameter_bytes = &mut parameter_buffer[..parameter_count * 4];
+        if !parameter_bytes.is_empty() {
+            vm.read_into(read_u32(arguments, 8)?, parameter_bytes)?;
+        }
         let mut parameters = [0_u32; 256];
         for (target, bytes) in parameters.iter_mut().zip(parameter_bytes.chunks_exact(4)) {
             *target = u32::from_le_bytes(bytes.try_into().unwrap());
         }
 
         let saved_data =
-            if read_u32(arguments, 20)? != 0 && vm.read(read_u32(arguments, 16)?, 1).is_ok() {
+            if read_u32(arguments, 20)? != 0 && vm.read_u8(read_u32(arguments, 16)?).is_ok() {
                 vm.read(
                     read_u32(arguments, 16)?,
                     usize::try_from(read_u32(arguments, 20)?).unwrap_or(0),
@@ -2901,7 +2935,8 @@ impl LoggingHost<'_> {
                     }
                     let snapshot_flags = snapshot_word(&bytes, offset + 0x450)?;
                     let delta = snapshot_word(&bytes, offset + 0x44c)?;
-                    if let Some(program) = load_motion_program(self.resources, &name)? {
+                    if let Some(program) = load_motion_program(self.resources,
+                        &mut self.data_services.tasks.script_programs, &name)? {
                         let basename = name
                             .rsplit(|byte| matches!(*byte, b'/' | b'\\'))
                             .next()
@@ -3270,22 +3305,22 @@ impl LoggingHost<'_> {
                     let canvas = self.scene.canvas.as_ref().ok_or_else(|| particle_script_error("particle plugin start has no real canvas"))?;
                     let viewport = [canvas.width(), canvas.height()];
                     plugin.start(&particle.parameters, viewport, self.resources, self.execution.script_random)?;
-                    particle.rendered = Some(plugin.snapshot(particle.opacity));
+                    particle.rendered = Some(std::sync::Arc::new(plugin.snapshot(particle.opacity)));
                 } else {
                     let runner = particle.runner.as_mut().ok_or_else(||
                         particle_script_error("particle has no executable KCS/plugin program"))?;
                     runner.start()?;
-                    particle.rendered = Some(runner.render_snapshot());
+                    particle.rendered = Some(std::sync::Arc::new(runner.render_snapshot()));
                 }
                 particle.enabled = true;
                 particle.elapsed = 0;
-                particle.points.clear();
+                particle.points = super::ParticlePoints::Empty;
             }
             322 => {
                 if let Some(runner) = particle.runner.as_mut() { runner.stop(); }
                 if let Some(plugin) = particle.plugin.as_mut() { plugin.stop(); }
                 particle.enabled = false;
-                particle.points.clear();
+                particle.points = super::ParticlePoints::Empty;
                 particle.rendered = None;
             }
             324 => return Ok(Some(u32::from(particle.enabled))),
@@ -3293,7 +3328,7 @@ impl LoggingHost<'_> {
                 let value = value.unwrap_or_default();
                 particle.opacity = if (value as i32) < 255 { value } else { 256 };
                 if let Some(runner) = particle.runner.as_mut() { runner.set_opacity(value); }
-                if let Some(snapshot) = particle.rendered.as_mut() { snapshot.opacity = particle.opacity; }
+                if let Some(snapshot) = particle.rendered.as_mut() { std::sync::Arc::make_mut(snapshot).opacity = particle.opacity; }
             }
             327 => {
                 let value = value.unwrap_or_default();

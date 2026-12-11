@@ -22,6 +22,7 @@ impl LoggingHost<'_> {
         let single_static = layers.layers.len() == 1 && layers.layers[0].animation.timeline().is_none();
         let mut bytes = 0usize;
         for (index_in_list, layer) in layers.layers.iter_mut().enumerate() {
+            layer.materialize_all()?;
             let previous_offset = layer.frames[&layer.selected].metadata().offset;
             if index == 726 && layer.animation.timeline().is_none() {
                 current = crate::image_native::expand_frame_border(&current,

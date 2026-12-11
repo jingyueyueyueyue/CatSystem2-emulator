@@ -3,20 +3,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 use cs2_renderer::Canvas;
 use cs2_runtime::model_state::{ModelLocalTransforms, IDENTITY_MODEL_TRANSFORM, model_transform};
-#[path = "particle_canvas_mesh.rs"]
+#[path = "campanella_canvas_mesh.rs"]
 mod mesh;
-#[path = "particle_canvas_shader.rs"]
+#[path = "campanella_canvas_shader.rs"]
 mod shader;
-#[path = "particle_canvas_raster.rs"]
+#[path = "campanella_canvas_raster.rs"]
 mod raster;
 #[path = "model_draw_queue.rs"]
 mod draw_queue;
 pub(crate) use draw_queue::ModelDrawSnapshot;
-#[path = "particle_canvas_motion.rs"]
+#[path = "campanella_canvas_motion.rs"]
 mod motion;
-#[path = "particle_canvas_fog.rs"]
+#[path = "campanella_canvas_fog.rs"]
 mod fog;
-#[path = "particle_canvas_color.rs"]
+#[path = "campanella_canvas_color.rs"]
 mod color;
 
 pub(super) type Matrix = [[f32; 4]; 4];

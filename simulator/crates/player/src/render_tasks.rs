@@ -57,6 +57,7 @@ pub(crate) struct RenderTaskStore {
     auxiliary: Option<RenderSurface>,
     auxiliary_second: Option<RenderSurface>,
     auxiliary_count: u32,
+    work_canvas: Option<Canvas>,
 }
 
 #[derive(Clone)]
@@ -89,6 +90,11 @@ struct RenderTask {
 pub(crate) use cs2_renderer::WipeStep;
 
 impl RenderTaskStore {
+    pub(crate) fn trim_work_canvases(&mut self) {
+        self.work_canvas = None;
+        self.effects.trim_work_canvas();
+    }
+
     /// This software backend's largest positive axis at its existing RGBA
     /// allocation budget. The legacy field is initialized from device caps;
     /// D3D/tex_size is a separate image-reduction enum, not a pixel limit.
@@ -301,6 +307,7 @@ impl RenderTaskStore {
             [self.auxiliary.as_ref(), self.auxiliary_second.as_ref()],
             self.auxiliary_count,
         );
+        surfaces.canvas = self.work_canvas.take();
         let mut calls = 0usize;
         let mut bounded_draw = |canvas: &mut Canvas, lower: f32, upper: f32| {
             calls += 1;
@@ -319,7 +326,8 @@ impl RenderTaskStore {
             &mut bounded_draw,
             0,
         ).and_then(|()| verify_deferred_output(canvas));
-        let [first, second] = surfaces.finish();
+        let ([first, second], work_canvas) = surfaces.finish();
+        self.work_canvas = work_canvas;
         if result.is_err() {
             self.tasks.insert(owner, previous);
         } else {
@@ -493,7 +501,9 @@ impl LoggingHost<'_> {
         } else {
             companion_order
         };
-        let sudden_wipe = kind == 39 && vm.program_code_sha256() == Some(SUDDEN_SCRIPT_CODE);
+        let sudden_wipe = std::cell::LazyCell::new(|| {
+            kind == 39 && vm.program_code_sha256() == Some(SUDDEN_SCRIPT_CODE)
+        });
         let companion_draw = kind == 38 && companion.is_some_and(|companion| companion.draw_order.is_some());
         let companion_wipe = kind == 39 && companion.is_some_and(|companion| companion.wipe_order.is_some());
         let mut output = 0;
@@ -520,7 +530,7 @@ impl LoggingHost<'_> {
                             && vm.program_code_sha256() == Some("7a068090a8d37c7a446a74e98448458e3d6ed75d94bb1a00022eaeb07d7a3921"))
                             .then_some(KANMI)
                     })
-                    .or_else(|| (sudden_wipe && self.verified_sudden_draw_source()).then_some(SUDDEN_WIPE_PE))
+                    .or_else(|| (*sudden_wipe && self.verified_sudden_draw_source()).then_some(SUDDEN_WIPE_PE))
                     .or_else(|| self.verified_rebellions_draw_source().then_some(REBELLIONS_DRAW_PE));
                 let duration_first = duration_first_wipe_profile(pe);
                 if !duration_first {
@@ -558,7 +568,7 @@ impl LoggingHost<'_> {
             Some(ReviewedEngine::Kokonatsu) if index != 520 || output == 0 => Some("kokonatsu-rdraw-native"),
             Some(ReviewedEngine::Tsunaban) if index != 520 || output == 0 => Some("08-render-native"),
             Some(ReviewedEngine::Utate) if index != 520 || output == 0 => Some("utate-rdraw-native"),
-            _ if sudden_wipe && (index != 520 || output == 0) => Some("sudden-rwipe-native"),
+            _ if self.data_services.story_trace && (index != 520 || output == 0) && *sudden_wipe => Some("sudden-rwipe-native"),
             _ if companion_wipe && (index != 520 || output == 0) => Some("companion-rwipe-native"),
             _ if companion_draw && (index != 520 || output == 0) => Some("companion-rdraw-native"),
             _ if self.data_services.native_profile.is_some_and(|profile| ReviewedEngine::Nekopara.matches_sha256(profile.pe_sha256)) =>
@@ -566,10 +576,9 @@ impl LoggingHost<'_> {
             _ => None,
         };
         let draw_call = kind == 38 && matches!(index, 520 | 527 | 528);
-        let wipe_call = (sudden_wipe || companion_wipe || matches!(pe.and_then(ReviewedEngine::from_sha256), Some(ReviewedEngine::Kamikaze | ReviewedEngine::Tsunaban)))
-            && kind == 39 && matches!(index, 520 | 530 | 531);
-        if (draw_call || wipe_call)
-            && self.data_services.story_trace
+        let wipe_call = self.data_services.story_trace && kind == 39 && matches!(index, 520 | 530 | 531)
+            && (companion_wipe || matches!(pe.and_then(ReviewedEngine::from_sha256), Some(ReviewedEngine::Kamikaze | ReviewedEngine::Tsunaban)) || *sudden_wipe);
+        if self.data_services.story_trace && (draw_call || wipe_call)
             && let Some(trace) = draw_trace
             && let Some(task) = self.data_services.tasks.render.tasks.get(&id)
         {
@@ -649,15 +658,12 @@ impl LoggingHost<'_> {
     }
 
     fn verified_rebellions_draw_source(&self) -> bool {
-        const PE_SIZE: usize = 4_350_976;
-        let Some(runtime) = self.resources.resolve_plain_file("REBELLIONS.exe").ok().flatten()
-            .filter(|runtime| runtime.size == PE_SIZE as u64)
-            .and_then(|runtime| self.resources.read_candidate_bounded(runtime, PE_SIZE).ok().flatten())
-        else { return false; };
-        rebellions_draw_source_matches(&crate::particle_plugin_digest::sha256(&runtime), || {
+        let digests = &self.data_services.compatibility_digests;
+        let Some(runtime) = digests.rebellions_executable(self.resources) else { return false; };
+        rebellions_draw_source_matches(&runtime, || {
             let names = self.resources.category_names(b"kcs", "sscript").ok()?;
             let script = names.iter().find_map(|name| self.resources.find(name))?;
-            Some(crate::particle_plugin_digest::sha256(&self.resources.read_candidate(script).ok()?))
+            digests.candidate(self.resources, script).ok()
         })
     }
 
@@ -667,8 +673,8 @@ impl LoggingHost<'_> {
         }
         self.resources.category_names(b"kcs", "sscript.kcs").ok()
             .and_then(|names| names.iter().find_map(|name| self.resources.find(name)))
-            .and_then(|candidate| self.resources.read_candidate(candidate).ok())
-            .is_some_and(|bytes| crate::particle_plugin_digest::sha256(&bytes) == SUDDEN_DRAW_SCRIPT)
+            .and_then(|candidate| self.data_services.compatibility_digests.candidate(self.resources, candidate).ok())
+            .is_some_and(|digest| digest.as_ref() == SUDDEN_DRAW_SCRIPT)
     }
 
     /// Semantic producer API for FES/platform code, with owned record bytes.
@@ -1030,7 +1036,10 @@ fn render_chain(
             bail!("render work surface size changed without rebuilding its graphics registration");
         }
         check_work(task.size)?;
-        let mut live = Canvas::new(task.size[0], task.size[1])?;
+        let mut live = match surfaces.canvas.take().filter(|canvas| canvas.dimensions() == destination.dimensions()) {
+            Some(canvas) => canvas,
+            None => Canvas::new(task.size[0], task.size[1])?,
+        };
         live.clear(Color::rgba(0, 0, 0, 255));
         render_chain(
             tasks,
@@ -1084,7 +1093,7 @@ fn render_chain(
             }
         }
         // Commit the low-depth result before repainting the live foreground.
-        *destination = live;
+        surfaces.canvas = Some(std::mem::replace(destination, live));
         render_chain(
             tasks,
             surfaces,
@@ -1329,7 +1338,7 @@ fn duration_first_draw_profile(pe_sha256: &str) -> bool {
 
 fn rebellions_draw_source_matches(
     runtime_sha256: &str,
-    script_sha256: impl FnOnce() -> Option<String>,
+    script_sha256: impl FnOnce() -> Option<std::sync::Arc<str>>,
 ) -> bool {
     ReviewedEngine::Rebellions.matches_sha256(runtime_sha256)
         && script_sha256().as_deref() == Some(REBELLIONS_DRAW_SCRIPT)

@@ -10,6 +10,7 @@ use super::{
     Result,
 };
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[path = "emote_m2profile.rs"]
 mod profile;
@@ -106,12 +107,12 @@ pub struct CpuM2LiveOwner {
     pub lip_enable: u32,
     pub scene_blink_enable: u32,
     pub scene_lip_enable: u32,
-    pub(super) config: CpuM2ControllerConfig,
+    pub(super) config: Arc<CpuM2ControllerConfig>,
     pub(super) requested_blink_enable: u32,
     pub(super) requested_lip_enable: u32,
-    secondary_config: CpuM2ControllerConfig,
-    secondary_patterns: Vec<Vec<u8>>,
-    blink: Vec<Blink>,
+    secondary_config: Arc<CpuM2ControllerConfig>,
+    secondary_patterns: Arc<[Vec<u8>]>,
+    blink: Arc<[Blink]>,
     lip: Vec<Lip>,
     pub lip_definitions: Vec<CpuM2LipDefinition>,
     /// Explicit diagnostics for unsupported live effect consumers.
@@ -169,7 +170,7 @@ impl CpuM2LiveOwner {
         //16cb00 registers names without replacing their existing owner words.
         let mut next = self.clone();
         next.value_table.register(&config, driver)?;
-        next.config = config;
+        next.config = Arc::new(config);
         if self.selected_patterns == selected && !refresh_banks {
             return Ok(next);
         }
@@ -219,7 +220,7 @@ impl CpuM2LiveOwner {
                 record.counter_64 = 0;
             }
         }
-        for blink in &next.blink {
+        for blink in next.blink.iter() {
             next.state.variable_banks_84[blink.bank].records[blink.record].active = next
                 .selected_patterns
                 .get(blink.definition.dimension as usize)
@@ -370,10 +371,10 @@ impl CpuM2LiveOwner {
             requested_lip_enable: 1,
             scene_blink_enable: 1,
             scene_lip_enable: 1,
-            config,
-            secondary_config: CpuM2ControllerConfig::default(),
-            secondary_patterns: Vec::new(),
-            blink,
+            config: Arc::new(config),
+            secondary_config: Arc::default(),
+            secondary_patterns: Arc::default(),
+            blink: blink.into(),
             lip,
             lip_definitions,
             pending_effects,
@@ -391,8 +392,8 @@ impl CpuM2LiveOwner {
     pub(super) fn install_secondary(&mut self, config: CpuM2ControllerConfig,
         variables: &BTreeMap<String, f64>) -> Result<()> {
         self.value_table.register(&config, variables)?;
-        self.secondary_patterns = config.pattern_selection(&[])?;
-        self.secondary_config = config;
+        self.secondary_patterns = config.pattern_selection(&[])?.into();
+        self.secondary_config = Arc::new(config);
         Ok(())
     }
 
@@ -490,7 +491,7 @@ impl CpuM2LiveOwner {
         self.pending_timed.extend(requests.into_values());
         //173c7e..173ccc replaces+78 after dispatch; primary blink/lip
         //banks, material springs, clocks and active timelines remain owned.
-        self.secondary_patterns = selected;
+        self.secondary_patterns = selected.into();
         Ok((changed, fade))
     }
 
@@ -532,10 +533,10 @@ impl CpuM2LiveOwner {
     fn transition_baselines(&mut self, current: &BTreeMap<String, f64>) -> Result<BTreeMap<String, f64>> {
         //193400 resets all three histories from the actual1835f0 query.
         //The distinct accumulator remains live across enable changes.
-        let observed = self.force.observed(current)?;
+        self.force.validate_observed(current)?;
         if let Some(transition) = &mut self.state.transition {
             for record in &mut transition.group_20_24 {
-                record.baseline = *observed.get(&record.name).unwrap_or(&0.0) as f32;
+                record.baseline = self.force.observed_value(current, &record.name);
             }
             for record in transition.group_2c_30.iter_mut().chain(&mut transition.group_48_4c) {
                 record.baseline = self.force.offset(&record.name);
@@ -577,7 +578,7 @@ impl CpuM2LiveOwner {
         CpuM2OwnerInfo {
             selected_patterns: self.selected_patterns.clone(),
             program_enabled: self.program.enabled(),
-            secondary_patterns: self.secondary_patterns.clone(),
+            secondary_patterns: self.secondary_patterns.to_vec(),
             blink_records: self.blink.len(),
             active_blink_records: self
                 .state
@@ -712,7 +713,7 @@ impl CpuM2LiveOwner {
         if self.blink_enable == 0 {
             return Ok(());
         }
-        for blink in &self.blink {
+        for blink in self.blink.iter() {
             let bank = &mut self.state.variable_banks_84[blink.bank];
             let record = &mut bank.records[blink.record];
             if !record.active {
@@ -980,7 +981,7 @@ impl CpuM2LiveOwner {
         if self.state.scene_override_138.is_some_and(|scene| scene.active != 0 && scene.transition_enable != 0) {
             self.spline.advance(tick, &self.materials, &mut self.force)?;
         }
-        self.force.targets(driver)
+        self.force.targets()
     }
     ///174790 requests a final waveform interval;174870 restores actual base
     ///through the actual owner when the linked source no longer plays.

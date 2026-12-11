@@ -96,10 +96,9 @@ impl LoggingHost<'_> {
                         Ok(file) => ScriptFile::Read(file),
                         Err(_) => return Ok(NativeReturn::Value(0)),
                     }
-                } else if let Some(candidate) = self.resources.resolve(&name)
+                } else if let Some(file) = self.resources.open_routed_media(&name, None, 4 * 1024 * 1024 * 1024)
                     .map_err(|_| native_state_error("native 29 resource routing failed"))? {
-                    ScriptFile::Resource(self.resources.open_media_candidate(candidate, 4 * 1024 * 1024 * 1024)
-                        .map_err(|_| native_state_error("native 29 resource could not be opened"))?)
+                    ScriptFile::Resource(file.map_err(|_| native_state_error("native 29 resource could not be opened"))?)
                 } else {
                     return Ok(NativeReturn::Value(0));
                 };

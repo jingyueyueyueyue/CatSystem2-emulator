@@ -103,7 +103,9 @@ fn apply_graph_defaults(root: &PsbValue, variables: &mut BTreeMap<String, f64>) 
                 .filter(|n| n.is_finite() && n.fract() == 0.0
                     && *n >= i32::MIN as f64 && *n <= i32::MAX as f64)
                 .ok_or(EmoteError::InvalidResource("graph controller beginFrame"))?;
-            variables.entry(label.to_owned()).or_insert(f64::from(begin as i32 as f32));
+            if !variables.contains_key(label) {
+                variables.insert(label.to_owned(), f64::from(begin as i32 as f32));
+            }
         }
     }
     Ok(())
@@ -188,7 +190,7 @@ pub fn evaluate_emote_immediate_selectors(
                 .map(|v| v as f32)
                 .filter(|v| v.is_finite())
                 .ok_or(EmoteError::InvalidResource("PSB selector option scalar"))?;
-            variables.insert(label.to_owned(), f64::from(value));
+            super::m2timed::write_base_value(variables, label, f64::from(value));
         }
     }
     Ok(())

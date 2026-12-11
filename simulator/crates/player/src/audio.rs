@@ -1,6 +1,9 @@
 use super::read_entry_with_fallback;
 use crate::audio_control::{self, AudioParameters};
 use crate::audio_decode::{AudioCodec, AudioProbe, PreparedAudio, prepare_audio};
+use crate::audio_workers::Worker;
+#[cfg(any(windows, target_os = "android", test))]
+use crate::audio_workers;
 use crate::perf_detail::audio::{self as audio_profile, Stage};
 use cs2_runtime::{
     AudioChannel, AudioControl, AudioHost, AudioRequest, AudioStart, PlaybackState, ResourceIndex, RuntimeError,
@@ -8,7 +11,7 @@ use cs2_runtime::{
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, mpsc};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 #[path = "audio_start.rs"]
@@ -118,9 +121,9 @@ pub(super) fn begin_loaded_sound_range(
     host.begin_play(request)
 }
 
-fn join_worker(worker: &mut Option<JoinHandle<()>>) {
+fn join_worker(worker: &mut Option<Worker>) {
     if let Some(worker) = worker.take() {
-        let _ = worker.join();
+        worker.join();
     }
 }
 
@@ -176,8 +179,8 @@ impl DesktopAudioHost {
             return Ok(false);
         };
         let active = match backend {
-            AudioBackendHandle::Ogg(backend_handle, _) => self.ogg.is_active(backend_handle)?,
-            AudioBackendHandle::Wav(backend_handle, _) => self.wav.is_active(backend_handle)?,
+            AudioBackendHandle::Ogg(backend_handle, _) => self.ogg.reap_handle(backend_handle)?,
+            AudioBackendHandle::Wav(backend_handle, _) => self.wav.reap_handle(backend_handle)?,
         };
         if !active {
             self.handles.remove(&handle);
@@ -187,16 +190,13 @@ impl DesktopAudioHost {
 
     /// Reap completed channels even when the script never queries status.
     pub fn poll(&mut self) -> cs2_runtime::RuntimeResult<()> {
-        self.ogg.reap_retiring();
-        self.wav.reap_retiring();
-        let handles = self.handles.keys().copied().collect::<Vec<_>>();
-        let mut first_error = None;
-        for handle in handles {
-            if let Err(error) = self.is_active(handle) {
-                first_error.get_or_insert(error);
-            }
-        }
-        first_error.map_or(Ok(()), Err)
+        let ogg = self.ogg.reap_finished();
+        let wav = self.wav.reap_finished();
+        self.handles.retain(|_, backend| match *backend {
+            AudioBackendHandle::Ogg(handle, _) => self.ogg.active.contains_key(&handle),
+            AudioBackendHandle::Wav(handle, _) => self.wav.active.contains_key(&handle),
+        });
+        ogg.and(wav)
     }
 
 
@@ -228,7 +228,7 @@ impl DesktopAudioHost {
         let (commands, command_receiver) = mpsc::channel();
         let (started, receiver) = mpsc::sync_channel(1);
         let (done, finished) = mpsc::channel();
-        let worker = thread::spawn(move || {
+        let worker = audio_workers::submit(audio_workers::Kind::Playback, move || {
             let result = completion.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| Err(RuntimeError::Host("test driver disconnected or timed out".into())));
             let acknowledgement = result.as_ref().map(|_| ()).map_err(|cause| match cause {
                 RuntimeError::AudioStartTimeout(message) => RuntimeError::AudioStartTimeout(message.clone()),
@@ -249,7 +249,7 @@ impl DesktopAudioHost {
                 result
             } else { result };
             let _ = done.send(result);
-        });
+        }).map_err(|error| RuntimeError::Host(format!("start test WAV worker: {error}")))?;
         let prepared = Arc::new(PreparedAudio::from_pcm(crate::audio_decode::DecodedAudio {
             probe: AudioProbe { codec: AudioCodec::WavPcm, sample_rate: 44_100, channels: 1, frames: 0 },
             samples: Vec::new().into(),
@@ -513,10 +513,24 @@ struct ActiveWavPlayback {
     paused: bool,
     commands: mpsc::Sender<WavWorkerCommand>,
     finished: mpsc::Receiver<cs2_runtime::RuntimeResult<()>>,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<Worker>,
     _parameters: Arc<AudioParameters>,
     resource: String,
     prepared: Arc<PreparedAudio>,
+}
+
+impl ActiveWavPlayback {
+    fn try_finish(&mut self) -> Option<cs2_runtime::RuntimeResult<()>> {
+        let result = match self.finished.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Disconnected) => Err(RuntimeError::Host(
+                "WAV playback worker exited without a result".to_string(),
+            )),
+            Err(mpsc::TryRecvError::Empty) => return None,
+        };
+        join_worker(&mut self.thread);
+        Some(result)
+    }
 }
 
 impl Drop for ActiveWavPlayback {
@@ -630,7 +644,7 @@ impl WavAudioHost {
 
     fn reap_retiring(&mut self) {
         self.retiring.retain_mut(|playback| {
-            if playback.thread.as_ref().is_some_and(JoinHandle::is_finished) {
+            if playback.thread.as_ref().is_some_and(Worker::is_finished) {
                 join_worker(&mut playback.thread);
                 false
             } else { true }
@@ -645,30 +659,22 @@ impl WavAudioHost {
 
     fn reap_finished(&mut self) -> cs2_runtime::RuntimeResult<()> {
         self.reap_retiring();
-        let completed = self
-            .active
-            .iter()
-            .filter_map(|(&handle, playback)| match playback.finished.try_recv() {
-                Ok(result) => Some((handle, result)),
-                Err(mpsc::TryRecvError::Disconnected) => Some((
-                    handle,
-                    Err(RuntimeError::Host(
-                        "WAV playback worker exited without a result".to_string(),
-                    )),
-                )),
-                Err(mpsc::TryRecvError::Empty) => None,
-            })
-            .collect::<Vec<_>>();
         let mut first_error = None;
-        for (handle, result) in completed {
-            if let Some(mut playback) = self.active.remove(&handle) {
-                join_worker(&mut playback.thread);
-            }
+        self.active.retain(|_, playback| {
+            let Some(result) = playback.try_finish() else { return true; };
             if let Err(error) = result {
                 first_error.get_or_insert(error);
             }
-        }
+            false
+        });
         first_error.map_or(Ok(()), Err)
+    }
+
+    fn reap_handle(&mut self, handle: u64) -> cs2_runtime::RuntimeResult<bool> {
+        let Some(playback) = self.active.get_mut(&handle) else { return Ok(false); };
+        let Some(result) = playback.try_finish() else { return Ok(true); };
+        self.active.remove(&handle);
+        result.map(|()| false)
     }
 
     fn stop_playback(&mut self, handle: u64) -> cs2_runtime::RuntimeResult<()> {
@@ -1007,11 +1013,9 @@ impl WavAudioHost {
                 && matches!(request.channel, AudioChannel::Bgm | AudioChannel::Voice);
             let worker = {
                 let _timing = Stage::Spawn.begin();
-                thread::Builder::new()
-                    .name(format!("cs2-pcm-{handle}"))
-                    // Keep a control owner even if a very short worker finishes
-                    // before its handle is returned to the script thread.
-                    .spawn({
+                // Keep a control owner even if a very short worker finishes
+                // before its handle is returned to the script thread.
+                audio_workers::submit(audio_workers::Kind::Playback, {
                         let parameters = parameters.clone();
                         let resource = request.resource.clone();
                         move || {
@@ -1141,7 +1145,7 @@ mod tests {
         let (commands, receiver) = mpsc::channel();
         let (done, finished) = mpsc::channel();
         let (gate, driver) = mpsc::channel();
-        let worker = thread::spawn(move || {
+        let worker = audio_workers::submit(audio_workers::Kind::Playback, move || {
             while let Ok(command) = receiver.recv() {
                 let result = driver.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| Err(RuntimeError::Host("test driver timed out".into())));
                 match command {
@@ -1150,7 +1154,7 @@ mod tests {
                     _ => panic!("unexpected test driver command"),
                 }
             }
-        });
+        }).expect("start test WAV worker");
         host.wav.active.insert(handle, ActiveWavPlayback {
             channel: AudioChannel::SoundEffect, paused: false, commands, finished, thread: Some(worker),
             _parameters: parameters, resource: "effect.wav".into(),
@@ -1229,11 +1233,11 @@ mod tests {
         ] {
             let (commands, pending) = mpsc::channel();
             let (finished_sender, finished) = mpsc::channel();
-            let worker = thread::spawn(move || {
+            let worker = audio_workers::submit(audio_workers::Kind::Playback, move || {
                 pending.recv().unwrap();
                 drop(pending);
                 finished_sender.send(result).unwrap();
-            });
+            }).expect("start test WAV worker");
             host.active.insert(
                 handle,
                 ActiveWavPlayback {
@@ -1486,9 +1490,17 @@ mod pcm_worker {
         let mut deferred = policy.deferred;
         audio_profile::clear();
         let mut repeats = saved.map_or_else(|| PlaybackRepeats::new(&parameters), |s| s.repeats);
+        let mut refill_wait = Duration::from_millis(2);
+        let mut staged_chunk = Vec::new();
+        let mut staged_chunk_key = None;
         loop {
             if !restore_hold && !capture_hold { repeats.refresh(&parameters); }
-            match deferred.pop_front().map(Ok).unwrap_or_else(|| commands.recv_timeout(Duration::from_millis(2))) {
+            let timeout = if paused || suspended || restore_hold || capture_hold {
+                Duration::from_millis(50)
+            } else {
+                refill_wait
+            };
+            match deferred.pop_front().map(Ok).unwrap_or_else(|| commands.recv_timeout(timeout)) {
                 Ok(WavWorkerCommand::Stop(timing)) => {
                     return audio_profile::with_worker(timing, || output.stop());
                 }
@@ -1537,6 +1549,7 @@ mod pcm_worker {
                 continue;
             }
             signal.consumed(output.position_seconds()?, &parameters)?;
+            refill_wait = Duration::from_millis(2);
             loop {
                 // Updates can arrive while filling the bounded device queue,
                 // including while an earlier finite policy is draining.
@@ -1546,6 +1559,7 @@ mod pcm_worker {
                     silence.clear();
                     silence.resize(frames * usize::from(channels), 0);
                     if !output.submit(&silence)? {
+                        refill_wait = Duration::from_millis(5);
                         break;
                     }
                     silent_frames -= frames as u64;
@@ -1572,10 +1586,18 @@ mod pcm_worker {
                 let samples = source.read(cursor.position, end)
                     .map_err(|cause| decode_error(cursor.position, cause))?;
                 let (volume, pan) = parameters.values();
-                let chunk = apply_pcm_volume_pan(samples.to_vec(), channels, volume, pan);
-                if !output.submit(&chunk)? {
+                let key = (cursor.position, end, volume, pan);
+                if staged_chunk_key != Some(key) {
+                    staged_chunk.clear();
+                    staged_chunk.extend_from_slice(samples);
+                    staged_chunk = apply_pcm_volume_pan(staged_chunk, channels, volume, pan);
+                    staged_chunk_key = Some(key);
+                }
+                if !output.submit(&staged_chunk)? {
+                    refill_wait = Duration::from_millis(5);
                     break;
                 }
+                staged_chunk_key = None;
                 cursor.position = end;
                 signal.submitted(samples, channels, &parameters);
             }

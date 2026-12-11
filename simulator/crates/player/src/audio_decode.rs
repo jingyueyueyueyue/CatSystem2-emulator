@@ -65,7 +65,7 @@ enum AudioSource {
     Vorbis(vorbis_stream::IndexedVorbis),
     Wav {
         wave: crate::wav_decode::Wave,
-        encoded: Arc<[u8]>,
+        encoded: Arc<Vec<u8>>,
     },
 }
 
@@ -243,7 +243,7 @@ impl AudioReader<'_> {
 
 struct Entry {
     hash: u64,
-    encoded: Arc<[u8]>,
+    encoded: Arc<Vec<u8>>,
     audio: Arc<PreparedAudio>,
     // Encoded data is shared by the cache key and any indexed source.
     bytes: usize,
@@ -253,14 +253,19 @@ struct Entry {
 struct Cache {
     entries: VecDeque<Entry>,
     bytes: usize,
+    host_budget: Option<usize>,
 }
 
 impl Cache {
-    fn find(&mut self, hash: u64, encoded: &[u8]) -> Option<Arc<PreparedAudio>> {
-        let index = self
-            .entries
-            .iter()
-            .position(|entry| entry.hash == hash && entry.encoded.as_ref() == encoded)?;
+    fn evict_unpinned(&mut self) -> bool {
+        let Some(index) = self.entries.iter().position(Entry::evictable) else { return false; };
+        let Some(entry) = self.entries.remove(index) else { return false; };
+        self.bytes -= entry.bytes;
+        true
+    }
+
+    fn find(&mut self, matches: impl FnMut(&Entry) -> bool) -> Option<Arc<PreparedAudio>> {
+        let index = self.entries.iter().position(matches)?;
         let entry = self.entries.remove(index).expect("selected cache entry");
         let audio = entry.audio.clone();
         self.entries.push_back(entry);
@@ -269,6 +274,15 @@ impl Cache {
 }
 
 static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+
+#[cfg(target_os = "android")]
+pub(super) fn set_cache_budget(bytes: usize) {
+    let mut cache = CACHE.get_or_init(|| Mutex::new(Cache::default())).lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let budget = bytes.min(MAX_CACHE);
+    cache.host_budget = Some(budget);
+    while cache.bytes > budget && cache.evict_unpinned() {}
+}
 // Bound concurrent cold preparations without growing per-resource lock state.
 static PREPARATION: [Mutex<()>; 2] = [Mutex::new(()), Mutex::new(())];
 
@@ -300,14 +314,13 @@ fn content_hash(encoded: &[u8]) -> u64 {
     })
 }
 
-/// Cache hits require byte equality in addition to the hash; unrelated roots
-/// and intentional hash collisions can never select another resource's PCM.
+/// Distinct byte buffers must pass both hash and content checks.
 pub(super) fn prepare_audio(encoded: Vec<u8>) -> RuntimeResult<Arc<PreparedAudio>> {
-    prepare_audio_with_minimum(encoded, MIN_STREAM_BYTES)
+    prepare_audio_with_minimum(Arc::new(encoded), MIN_STREAM_BYTES)
 }
 
 pub(super) fn prepare_named_audio(
-    encoded: Vec<u8>,
+    encoded: impl Into<Arc<Vec<u8>>>,
     resource: &str,
 ) -> RuntimeResult<Arc<PreparedAudio>> {
     // Traditional dialogue resides in pcm_* archives. This classification
@@ -319,7 +332,7 @@ pub(super) fn prepare_named_audio(
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case("pcm_"))
     });
     prepare_audio_with_minimum(
-        encoded,
+        encoded.into(),
         if voice {
             MIN_VOICE_STREAM_BYTES
         } else {
@@ -329,20 +342,28 @@ pub(super) fn prepare_named_audio(
 }
 
 fn prepare_audio_with_minimum(
-    encoded: Vec<u8>,
+    encoded: Arc<Vec<u8>>,
     min_stream_bytes: usize,
 ) -> RuntimeResult<Arc<PreparedAudio>> {
     if encoded.is_empty() || encoded.len() > MAX_ENCODED {
         return Err(error("encoded sound must contain 1 byte to 64 MiB"));
     }
-    let hash = content_hash(&encoded);
     let shared_cache = CACHE.get_or_init(|| Mutex::new(Cache::default()));
     let lock_cache = || {
         shared_cache
             .lock()
             .map_err(|_| error("decoded audio cache was poisoned"))
     };
-    if let Some(audio) = lock_cache()?.find(hash, &encoded) {
+    if let Some(audio) = lock_cache()?.find(|entry| Arc::ptr_eq(&entry.encoded, &encoded)) {
+        return Ok(audio);
+    }
+    let hash = content_hash(&encoded);
+    let matches_content = |entry: &Entry| {
+        entry.hash == hash
+            && (Arc::ptr_eq(&entry.encoded, &encoded)
+                || entry.encoded.as_slice() == encoded.as_slice())
+    };
+    if let Some(audio) = lock_cache()?.find(matches_content) {
         return Ok(audio);
     }
     #[cfg(test)]
@@ -350,12 +371,18 @@ fn prepare_audio_with_minimum(
     let _preparation = PREPARATION[(hash >> 63) as usize]
         .lock()
         .map_err(|_| error("audio preparation lock was poisoned"))?;
-    if let Some(audio) = lock_cache()?.find(hash, &encoded) {
+    if let Some(audio) = lock_cache()?.find(matches_content) {
         return Ok(audio);
     }
     #[cfg(test)]
     notify_preparation_test(PreparationEvent::PreparationStart);
-    let encoded: Arc<[u8]> = encoded.into();
+    // Cache accounting uses the actual allocation size. Custom resolvers can
+    // supply a short payload in a much larger allocation.
+    let encoded = if encoded.capacity() == encoded.len() {
+        encoded
+    } else {
+        Arc::new(Arc::unwrap_or_clone(encoded).into_boxed_slice().into_vec())
+    };
     let audio = prepare_source(&encoded, min_stream_bytes)?;
     let AudioProbe {
         sample_rate,
@@ -368,22 +395,24 @@ fn prepare_audio_with_minimum(
             "decoded sound has an unsupported rate, channel count or sample alignment",
         ));
     }
-    let bytes = encoded.len() + audio.resident_bytes();
+    let bytes = encoded.capacity() + audio.resident_bytes();
     if bytes > MAX_CACHE {
         return Err(error("sound cache entry exceeds 128 MiB"));
     }
     let mut cache = lock_cache()?;
-    while cache.bytes + bytes > MAX_CACHE || cache.entries.len() >= 128 {
-        let index = cache
-            .entries
-            .iter()
-            .position(Entry::evictable)
-            .ok_or_else(|| error("128 MiB sound cache is pinned by loaded/playing channels"))?;
-        let evicted = cache
-            .entries
-            .remove(index)
-            .expect("selected unpinned cache entry");
-        cache.bytes -= evicted.bytes;
+    let budget = cache.host_budget.unwrap_or(MAX_CACHE);
+    if cache.host_budget.is_some() && bytes > budget {
+        return Ok(Arc::new(audio));
+    }
+    while cache.bytes + bytes > budget || cache.entries.len() >= 128 {
+        if !cache.evict_unpinned() {
+            if cache.host_budget.is_some() {
+                // Loaded and playing channels own their audio. An admission
+                // limit cannot turn a successful demand decode into failure.
+                return Ok(Arc::new(audio));
+            }
+            return Err(error("128 MiB sound cache is pinned by loaded/playing channels"));
+        }
     }
     let audio = Arc::new(audio);
     cache.bytes += bytes;
@@ -402,10 +431,14 @@ impl Entry {
     }
 }
 
-fn prepare_source(encoded: &Arc<[u8]>, min_stream_bytes: usize) -> RuntimeResult<PreparedAudio> {
+fn prepare_source(encoded: &Arc<Vec<u8>>, min_stream_bytes: usize) -> RuntimeResult<PreparedAudio> {
+    let remaining_cache = MAX_CACHE.saturating_sub(encoded.capacity());
     if encoded.starts_with(b"OggS") {
-        let index =
-            || vorbis_stream::IndexedVorbis::new(encoded.clone(), MAX_CACHE - encoded.len());
+        // PacketReader checks CRCs while reading. Check the archive-specific
+        // boundary rules once for both indexed and eager decoding.
+        cs2_formats::OggVorbis::validate_entry_structure(encoded)
+            .map_err(|cause| error(format!("probe Ogg/Vorbis: {cause}")))?;
+        let index = || vorbis_stream::IndexedVorbis::new(encoded.clone(), remaining_cache);
         let prefer_stream = encoded.len() >= min_stream_bytes;
         if prefer_stream && let Some(source) = index()? {
             return Ok(PreparedAudio::from_indexed_vorbis(source));
@@ -433,7 +466,7 @@ fn prepare_source(encoded: &Arc<[u8]>, min_stream_bytes: usize) -> RuntimeResult
         let wave = crate::wav_decode::Wave::parse(encoded)?;
         let probe = wave.probe;
         let size = probe.frames * u64::from(probe.channels) * size_of::<i16>() as u64;
-        if size > (64 * 1024 * 1024).min(MAX_CACHE - encoded.len()) as u64 {
+        if size > (64 * 1024 * 1024).min(remaining_cache) as u64 {
             return Ok(PreparedAudio {
                 probe,
                 source: AudioSource::Wav {
@@ -738,6 +771,40 @@ mod tests {
             .expect("cache hit while cold preparation was blocked")
             .expect("cached audio");
         assert!(Arc::ptr_eq(&cached, &hit));
+    }
+
+    #[test]
+    fn prepared_audio_reuses_shared_encoded_bytes() -> RuntimeResult<()> {
+        let _state = TestState::new();
+        let bytes = Arc::new(pcm_wav(&[12, 65]));
+        let audio = prepare_named_audio(bytes.clone(), "voice/shared.wav")?;
+        {
+            let mut cache = CACHE.get().unwrap().lock().unwrap();
+            let entry = cache.entries.iter_mut().find(|entry| Arc::ptr_eq(&entry.audio, &audio)).unwrap();
+            assert!(Arc::ptr_eq(&entry.encoded, &bytes));
+            // Change the stored key to ensure this exact allocation uses identity.
+            entry.hash ^= 1;
+        }
+        let same = prepare_named_audio(bytes, "voice/shared.wav")?;
+        let different = prepare_named_audio(pcm_wav(&[65, 12]), "voice/shared.wav")?;
+        assert!(Arc::ptr_eq(&same, &audio));
+        assert_eq!(audio.checkpoint_samples()?, [12, 65]);
+        assert_eq!(different.checkpoint_samples()?, [65, 12]);
+        Ok(())
+    }
+
+    #[test]
+    fn audio_cache_keeps_payloads_with_excess_resolver_capacity() -> RuntimeResult<()> {
+        let _state = TestState::new();
+        let mut encoded = pcm_wav(&[30, 269]);
+        encoded.reserve_exact(2048);
+        let length = encoded.len();
+        let audio = prepare_audio(encoded)?;
+        let cache = CACHE.get().unwrap().lock().unwrap();
+        let entry = cache.entries.iter().find(|entry| Arc::ptr_eq(&entry.audio, &audio)).unwrap();
+        assert_eq!(entry.encoded.capacity(), length);
+        assert_eq!(audio.checkpoint_samples()?, [30, 269]);
+        Ok(())
     }
 
     #[test]

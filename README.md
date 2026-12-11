@@ -38,7 +38,7 @@
   - 热路径对比可运行 `python -B -X utf8 scripts/tools/benchmark_hotpath_optimizations.py`；脚本归档样本并自动删除本次编译目录。2026-12-03 的前后数据保存在本地报告 `reports/hotpath_optimization_20261203.md`。
   - GPU 与真实游戏帧对比：`python -B -X utf8 scripts/tools/benchmark_render_regressions.py --label after --scene-thread 0`。使用相同 `perf` 优化配置构建，测量前检查没有编译进程；游戏样本与有 GPU 完成栅栏的专项压测分别记录，日志、隔离存档及截图归档至 `archive/2026-12/20261203_render_regression_benchmark/`。实测数据保存在本地报告 `reports/render_regression_optimization_20261203.md`。
   - 正式交互宿主默认在当前帧完成场景绘制后发布画面；可用 `CS2_ASYNC_RENDER_THREAD=1` 显式选择渲染工作线程，该模式也在返回完成前安装本帧。混有 CSS／MDL／Effekseer 的场景自动使用现有精确 GPU 计算格式，常规 Plane、文字与 E-mote 随同一格式绘制。
-  - Android 配对性能构建使用 `scripts/build/build_android_render_regression.py`：通过 `--before-source`／`--after-source` 指定两份 Rust 源码，`--media-apk` 指定可复用的媒体库 APK，`--output` 指向日期归档目录，`--cache` 指向 ASCII 编译目录。两版使用同一 Java／JNI 宿主和 FFmpeg 库，以 `release` 编译 Rust；设备采样入口为 `scripts/tools/sample_android_render_regression.py`，测试使用独立存档。用 `scripts/tools/compare_android_render_regression.py` 合并已呈现帧与未换画面的逻辑 tick，并按双方共有的逻辑帧比较；主线程与后台 worker 耗时分别报告，避免旧画布呈现掩盖后台开销。
+  - Android 配对性能构建使用 `scripts/build/build_android_render_regression.py`。通过 `--before-source`／`--after-source` 指定源码，`--media-apk` 复用同一份 FFmpeg 库，`--output` 指定日期归档，`--cache` 指定 ASCII 暂存目录，`--cargo-target` 可复用指定目标目录。各版以 `release` 编译 Rust，并打包各自协议签名匹配的 Java／JNI 宿主。`scripts/tools/sample_android_render_regression.py` 使用独立存档采样。`scripts/tools/compare_android_render_regression.py` 合并呈现帧和未换画面的逻辑 tick，按共有逻辑帧比较，分别报告主线程和后台 worker 耗时。
   - Android 剧情性能复跑使用 `scripts/tools/sample_android_render_regression.py` 的 `--game-dir` 和 `--checkpoint`，用 `--checkpoint-seconds <标签> 605` 测量持续十分钟的窗口。`compare_android_render_regression.py --checkpoint <标签>` 对比实际呈现时间戳、逻辑步进和 GPU 工作量。更换 Java／JNI 时，分别打包各自配套的宿主和 ARM64 核心。结果保存在本地报告 `reports/all_scene_60fps_20261203.md`。
 - **构建门禁回归**：Windows／Android 构建入口会自动运行 `scripts/tests/` 下的回归（共用转场、FES 图片、存档存储、文字菜单和 Android 音频断连），单项也可以直接运行，例如：
   ```powershell
@@ -73,6 +73,7 @@
 | `simulator/android/` | Android 应用界面、游戏库与播放宿主 |
 | `simulator/vendor/` | 锁定版本的第三方 Rust 依赖源（fontdue、lewton、ttf-parser、wgpu-hal），说明见 [第三方边界](simulator/THIRD_PARTY.md) |
 | `scripts/build/` | Windows 与 Android 的构建、依赖准备和宿主 ABI 生成入口 |
+| `scripts/analysis/` | Android 输入到首个画面呈现的延迟分析，供回归取样工具使用 |
 | `scripts/tests/` | 构建门禁调用的回归测试、静态架构检查和实现清点 |
 | `scripts/tools/` | 与具体游戏无关的性能基准和 Android 采样工具 |
 | `docs/` | 开发记录（[CHANGELOG](docs/CHANGELOG.md)） |

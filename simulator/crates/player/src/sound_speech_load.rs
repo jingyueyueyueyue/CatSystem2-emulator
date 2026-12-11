@@ -1,25 +1,84 @@
 //! Real generated PCM ownership for kind13 speech loads. No synthetic VM
 //! pointers, encoded placeholder files or decode-success without samples.
-use std::sync::Arc;
-use cs2_script::{NativeReturn, Result, Vm};
+use std::sync::{Arc, Mutex, Weak};
+use std::task::Poll;
+use cs2_script::{Result, Vm};
 use super::{LoggingHost, audio_script_error, read_u32};
 use super::audio_decode::{AudioCodec, AudioProbe, DecodedAudio, PreparedAudio};
+use super::sound_speech::{SpeechPcm, SpeechWork};
 
 pub(super) const RECORD_BYTES: usize = 292;
 pub(super) const MAX_TEXT: usize = 4096;
 pub(super) const MAX_RECORD: usize = RECORD_BYTES + MAX_TEXT + 1;
 const MAX_LIVE_PCM: usize = 128 * 1024 * 1024;
 
+type SpeechResult = Mutex<Option<cs2_runtime::RuntimeResult<SpeechPcm>>>;
+
+#[derive(Clone, Default)]
+pub(super) struct SpeechLoad {
+    pub(super) origin: Option<u32>,
+    pub(super) reclaim_state: Option<(u32, i64, Option<u32>)>,
+    preparing: Option<(SpeechWork, Arc<SpeechResult>, bool)>,
+}
+
+impl std::fmt::Debug for SpeechLoad {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("SpeechLoad").field("origin", &self.origin)
+            .field("preparing", &self.preparing.is_some()).finish()
+    }
+}
+
+struct Job {
+    work: SpeechWork,
+    result: Weak<SpeechResult>,
+}
+
+fn synthesize(job: Job) {
+    if job.result.strong_count() == 0 { return; }
+    let pcm = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.work.synthesize()))
+        .unwrap_or_else(|_| Err(cs2_runtime::RuntimeError::Host("speech provider worker panicked".into())));
+    if let Some(result) = job.result.upgrade() && let Ok(mut result) = result.lock() {
+        *result = Some(pcm);
+    }
+}
+
+impl SpeechLoad {
+    pub(super) fn poll(&mut self, host: &mut LoggingHost<'_>, text: &[u8]) -> Result<Poll<SpeechPcm>> {
+        if self.preparing.is_none() {
+            if !host.use_async_speech() {
+                return host.synthesize_sound_speech(text).map(Poll::Ready);
+            }
+            match host.prepare_sound_speech(text)? {
+                Ok(cached) => return Ok(Poll::Ready(cached)),
+                Err(work) => self.preparing = Some((work, Arc::default(), false)),
+            }
+        }
+        let Some((work, result, submitted)) = &mut self.preparing else { return Ok(Poll::Pending); };
+        if let Some(pcm) = result.try_lock().ok().and_then(|mut result| result.take()) {
+            let pcm = pcm.map_err(|cause| host.sound_host_error(cause));
+            if let Ok(pcm) = &pcm { host.remember_sound_speech(work, pcm); }
+            self.preparing = None;
+            return pcm.map(Poll::Ready);
+        }
+        if !*submitted {
+            let job = Job { work: work.clone(), result: Arc::downgrade(result) };
+            *submitted = crate::resource_workers::submit(
+                crate::resource_workers::Priority::Demand, job, synthesize,
+            ).is_ok();
+        }
+        Ok(Poll::Pending)
+    }
+}
+
 impl LoggingHost<'_> {
     /// Prepares an actual source but does not start its output device. The
     /// normal183/157 path consumes this exact Arc through PREPARED_REQUEST.
-    pub(super) fn load_sound_speech_pcm(
-        &mut self, channel: u32, text: &[u8], silence_millis: u32,
-    ) -> Result<NativeReturn> {
+    pub(super) fn install_sound_speech_pcm(
+        &mut self, channel: u32, pcm: SpeechPcm, silence_millis: u32,
+    ) -> Result<()> {
         if channel >= 64 {
             return Err(audio_script_error("speech physical channel is outside0..63"));
         }
-        let pcm = self.synthesize_sound_speech(text)?;
         if !matches!(pcm.channels, 1 | 2) || pcm.sample_rate == 0 || pcm.sample_rate > 192_000
             || pcm.samples.is_empty() || pcm.samples.len() % usize::from(pcm.channels) != 0
             || pcm.samples.len() > 32 * 1024 * 1024
@@ -66,7 +125,7 @@ impl LoggingHost<'_> {
             <= u64::from(prepared.probe.sample_rate) * 4;
         state.prepared_audio = Some(prepared);
         self.media.sound_channels.insert(channel, state);
-        Ok(NativeReturn::Value(1))
+        Ok(())
     }
 }
 

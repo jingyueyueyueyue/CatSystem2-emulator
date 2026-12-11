@@ -179,6 +179,7 @@ const DESCRIPTORS: &[Descriptor] = &[
 #[derive(Clone, Default)]
 pub(super) struct FrameEffects {
     tasks: BTreeMap<u32, Effect>,
+    work_canvas: Option<Canvas>,
 }
 
 #[derive(Clone)]
@@ -202,12 +203,12 @@ struct Effect {
     started: u32,
     end: u32,
     captures: [Option<Arc<RenderSurface>>; 2],
-    levels: Vec<Level>,
+    levels: Arc<Vec<Level>>,
     // Time is the original cache key, including duplicate/odd middle times.
     cached_time: Option<u32>,
     selected_side: usize,
     work: [Option<Arc<RenderSurface>>; 2],
-    geometry: Option<geometry::Geometry>,
+    geometry: Option<Arc<geometry::Geometry>>,
     current_geometry: Option<bool>,
     scale_profile: Option<resample::Profile>,
     flag: bool,
@@ -222,6 +223,10 @@ pub(super) fn supports_kind(kind: u32) -> bool {
 }
 
 impl FrameEffects {
+    pub(super) fn trim_work_canvas(&mut self) {
+        self.work_canvas = None;
+    }
+
     pub(super) fn contains(&self, id: u32) -> bool {
         self.tasks.contains_key(&id)
     }
@@ -237,7 +242,7 @@ impl FrameEffects {
                     .geometry
                     .clone()
                     .context("flip geometry owner is absent")?;
-                geometry.advance(now, task.started, task.end)?;
+                Arc::make_mut(&mut geometry).advance(now, task.started, task.end)?;
                 task.geometry = Some(geometry);
             }
             task.now = now;
@@ -265,12 +270,15 @@ impl FrameEffects {
             bail!("frame effect surface size changed without recreating its owner");
         }
         let far = task.depth()?;
-        let mut frame = Canvas::new(task.size[0], task.size[1])?;
+        let mut frame = match self.work_canvas.take().filter(|canvas| canvas.dimensions() == target.dimensions()) {
+            Some(canvas) => canvas,
+            None => Canvas::new(task.size[0], task.size[1])?,
+        };
         frame.clear(Color::rgba(0, 0, 0, 255));
         draw(&mut frame, 0., far)?;
         if let Some(geometry) = task.geometry.as_mut() {
             if task.kind == 52 && task.active != 0 {
-                geometry.advance(task.now, task.started, task.end)?;
+                Arc::make_mut(geometry).advance(task.now, task.started, task.end)?;
             }
             geometry.draw(&mut frame, sources)?;
         } else {
@@ -290,13 +298,12 @@ impl FrameEffects {
             pixels::composite(&mut frame, image, alpha, true)?;
         }
         draw(&mut frame, far, 1_000_000.)?;
-        task.check_capacity()?;
         super::verify_deferred_output(&frame)?;
         if task.now >= task.end {
             task.active = 0;
         }
         // Commit both pixels and activity only after both live ranges succeed.
-        *target = frame;
+        self.work_canvas = Some(std::mem::replace(target, frame));
         self.tasks.insert(id, task);
         Ok(())
     }
@@ -368,12 +375,12 @@ impl RenderTaskStore {
             started: 0,
             end: 0,
             captures: [None, None],
-            levels: Vec::new(),
+            levels: Arc::default(),
             cached_time: None,
             selected_side: 0,
             work: [None, None],
             geometry: if matches!(kind, 52 | 57 | 58) && !size.contains(&0) {
-                Some(geometry::Geometry::new(kind, size)?)
+                Some(Arc::new(geometry::Geometry::new(kind, size)?))
             } else {
                 None
             },
@@ -456,7 +463,7 @@ impl RenderTaskStore {
                     task.restart(now);
                 }
                 if let Some(geometry) = task.geometry.as_mut() {
-                    geometry.configure(&task.words, task.current_geometry, random)?;
+                    Arc::make_mut(geometry).configure(&task.words, task.current_geometry, random)?;
                 } else if task.kind == 50 {
                     if !self.prepare_effect_auxiliary(2, task.size, capture_policy)? {
                         task.available = false;
@@ -467,13 +474,13 @@ impl RenderTaskStore {
                     if task.captures[0].is_none() {
                         task.available = false;
                     } else {
-                        task.levels = build_levels(&task, 0, task.words[2] >> 1)?;
+                        task.levels = Arc::new(build_levels(&task, 0, task.words[2] >> 1)?);
                         task.work[0] = task.captures[0].clone();
                         task.registered = true;
                         claim_callback = true;
                     }
                 } else {
-                    task.levels = build_levels(&task, 0, task.words[2])?;
+                    task.levels = Arc::new(build_levels(&task, 0, task.words[2])?);
                     task.select_level(0)?;
                 }
             }
@@ -501,7 +508,7 @@ impl RenderTaskStore {
                     }
                     second.reverse();
                     check_retained(&task.levels, &second)?;
-                    task.levels.extend(second);
+                    Arc::make_mut(&mut task.levels).extend(second);
                     task.work[1] = task.captures[1].clone();
                     task.select_level(0)?;
                     // Both capture calls install the window callback. A
@@ -515,7 +522,7 @@ impl RenderTaskStore {
                 if scalar != 0 {
                     task.restart(now);
                     if let Some(geometry) = task.geometry.as_mut() {
-                        geometry.restart();
+                        Arc::make_mut(geometry).restart();
                     }
                 }
                 task.cached_time = None;
@@ -695,6 +702,7 @@ impl Effect {
             self.work[level.side] = Some(Arc::new(work.into()));
             self.selected_side = level.side;
             self.cached_time = Some(level.at);
+            self.check_capacity()?;
         }
         Ok(alpha)
     }

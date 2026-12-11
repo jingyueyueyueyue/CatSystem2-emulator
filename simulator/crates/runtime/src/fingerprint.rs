@@ -40,7 +40,7 @@ pub struct EngineFingerprint {
 }
 
 impl EngineFingerprint {
-    pub(crate) fn detect(root: &Path, resources: &ResourceIndex) -> RuntimeResult<Self> {
+    pub(crate) fn detect(root: &Path, resources: &ResourceIndex, include_audit_hashes: bool) -> RuntimeResult<Self> {
         let mut executables = resources
             .files()
             .iter()
@@ -76,11 +76,14 @@ impl EngineFingerprint {
             }
         });
         let primary_executable = primary_file
-            .map(|file| binary_fingerprint(root, file))
+            .map(|file| binary_fingerprint(root, file, true))
             .transpose()?;
         let engine_binaries = engine_files
             .iter()
-            .map(|file| binary_fingerprint(root, file))
+            .map(|file| match primary_executable.as_ref().filter(|primary| primary.relative_path == file.relative_path) {
+                Some(primary) => Ok(primary.clone()),
+                None => binary_fingerprint(root, file, include_audit_hashes),
+            })
             .collect::<RuntimeResult<Vec<_>>>()?;
 
         let family = if resources
@@ -100,7 +103,10 @@ impl EngineFingerprint {
         let variant = detect_variant(resources.files(), primary_executable.as_ref());
         let legacy_save_signature = previous_primary
             .filter(|file| primary_file.is_some_and(|primary| primary.relative_path != file.relative_path))
-            .map(|file| binary_fingerprint(root, file))
+            .map(|file| match engine_binaries.iter().find(|binary| binary.relative_path == file.relative_path) {
+                Some(binary) => Ok(binary.clone()),
+                None => binary_fingerprint(root, file, false),
+            })
             .transpose()?
             .map(|previous| signature(&family, &variant, &Some(previous), &engine_binaries));
         let signature = signature(&family, &variant, &primary_executable, &engine_binaries);
@@ -116,9 +122,9 @@ impl EngineFingerprint {
     }
 }
 
-fn binary_fingerprint(root: &Path, file: &DirectoryFile) -> RuntimeResult<BinaryFingerprint> {
+fn binary_fingerprint(root: &Path, file: &DirectoryFile, include_sha256: bool) -> RuntimeResult<BinaryFingerprint> {
     let path = root.join(&file.relative_path);
-    let (digest, sha256) = digest_file(&path).map_err(|source| crate::RuntimeError::Io {
+    let (digest, sha256) = digest_file(&path, include_sha256).map_err(|source| crate::RuntimeError::Io {
         path: path.clone(),
         source,
     })?;
@@ -130,7 +136,7 @@ fn binary_fingerprint(root: &Path, file: &DirectoryFile) -> RuntimeResult<Binary
     })
 }
 
-fn digest_file(path: &Path) -> std::io::Result<(String, String)> {
+fn digest_file(path: &Path, include_sha256: bool) -> std::io::Result<(String, String)> {
     let mut file = File::open(path)?;
     let mut state = [
         0xcbf29ce484222325_u64,
@@ -140,13 +146,15 @@ fn digest_file(path: &Path) -> std::io::Result<(String, String)> {
     ];
     let mut buffer = [0_u8; 64 * 1024];
     let mut position = 0_u64;
-    let mut sha256 = crate::sha256::Sha256::default();
+    let mut sha256 = include_sha256.then(cs2_script::Sha256::default);
     loop {
         let read = file.read(&mut buffer)?;
         if read == 0 {
             break;
         }
-        sha256.update(&buffer[..read]);
+        if let Some(sha256) = &mut sha256 {
+            sha256.update(&buffer[..read]);
+        }
         for byte in &buffer[..read] {
             for (lane, lane_state) in state.iter_mut().enumerate() {
                 let mixed = (*byte as u64)
@@ -163,7 +171,7 @@ fn digest_file(path: &Path) -> std::io::Result<(String, String)> {
     Ok((state
         .iter()
         .map(|lane| format!("{lane:016x}"))
-        .collect::<String>(), sha256.finish()))
+        .collect::<String>(), sha256.map_or_else(String::new, |sha256| sha256.finish())))
 }
 
 fn executable_rank(path: &Path) -> (u8, usize, String) {

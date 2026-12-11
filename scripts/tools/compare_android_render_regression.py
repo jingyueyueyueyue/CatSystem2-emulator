@@ -1,4 +1,4 @@
-"""Compare isolated Android startup captures or archived Shiori checkpoints.
+"""Compare isolated Android startup captures or archived story checkpoints.
 
 Frame timing rows include both posted frames and unchanged ticks. Worker elapsed
 time is reported separately because it may overlap the main thread or GPU waits.
@@ -20,10 +20,11 @@ def named(line: str) -> dict[str, int]:
     return {key: int(value) for key, value in re.findall(r"(\w+)=(\d+)", line)}
 
 
-def thermal(folder: Path) -> dict:
+def thermal(folder: Path, checkpoint: str | None = None) -> dict:
     result = {}
     for stage in ("start", "end"):
-        path = folder / f"thermal_{stage}.txt"
+        prefix = f"{checkpoint}_" if checkpoint else ""
+        path = folder / f"thermal_{prefix}{stage}.txt"
         if not path.exists():
             continue
         text = path.read_text(encoding="utf-8")
@@ -177,7 +178,7 @@ def compare(args: argparse.Namespace) -> None:
                            ("Encode elapsed sum ms", lambda data: data["encode_elapsed"]["sum_elapsed_ms"] if data["encode_elapsed"] else 0),
                            ("Max replaced previews", lambda data: data["max_replaced_previews"])):
         text.append(f"| {label} | {getter(result['before']['worker'])} | {getter(result['after']['worker'])} |")
-    text.extend(["", "Post-warmup presentation measurements (same 45-second startup workload, 1-second warmup):", "",
+    text.extend(["", "Post-warmup presentation measurements from the two startup receipts.", "",
                  "| Presentation metric | Before ms | After ms | Change |", "| --- | ---: | ---: | ---: |"])
     for metric in ("present", "interval"):
         for percentile in ("p50_ms", "p95_ms", "p99_ms"):
@@ -321,18 +322,18 @@ def compare_checkpoints(args: argparse.Namespace) -> None:
         "The 60 Hz window target uses the recorded FPS and interval percentiles. The sustained verdict requires ten minutes.",
         "Posted CPU phases and HUD values come from the checkpoint receipt. Raw GPU command totals between the first and last posted logical frames are divided by posted frame count.",
         "Static waits can suppress redundant presents. Read logic TPS and unchanged ticks alongside display FPS.",
-        "Thermal status and temperatures are capture endpoints from the current HAL readings.",
+        "Thermal status and temperatures are recorded at each checkpoint endpoint from the current HAL readings.",
     ]
     thermal_data = {"before": thermal(args.before), "after": thermal(args.after)}
     result = {
-        "workload": "Isolated Shiori story checkpoints",
+        "workload": "Isolated Android story checkpoints",
         "captures": {"before": str(args.before.resolve()), "after": str(args.after.resolve())},
         "method": method,
         "thermal": thermal_data,
         "checkpoints": {},
     }
     before_log, after_log = checkpoint_log(args.before), checkpoint_log(args.after)
-    text = ["# Android Shiori checkpoint comparison", "", *method, ""]
+    text = ["# Android story checkpoint comparison", "", *method, ""]
 
     def display(value: float | None) -> str:
         return "n/a" if value is None else f"{value:.3f}"
@@ -347,13 +348,20 @@ def compare_checkpoints(args: argparse.Namespace) -> None:
         if before["story"] != after["story"]:
             raise ValueError(f"Checkpoint {label} has different story tokens: {before['story']} vs {after['story']}")
         deltas = checkpoint_deltas(before, after)
-        result["checkpoints"][label] = {"before": before, "after": after, "deltas": deltas}
+        result["checkpoints"][label] = {"before": before, "after": after, "deltas": deltas,
+            "thermal": {"before": thermal(args.before, label), "after": thermal(args.after, label)}}
         story = " / ".join(map(str, before["story"])) if before["story"] else "no story token"
         text.extend([f"## {label}", "", f"Story {story}. 60 Hz window target {verdict(before)} before and {verdict(after)} after.", "",
                      "| Metric | Before | After | Change |", "| --- | ---: | ---: | ---: |"])
         for row in deltas:
             change = "n/a" if row["change_percent"] is None else f"{row['change_percent']:+.1f}%"
             text.append(f"| {row['metric']} | {display(row['before'])} | {display(row['after'])} | {change} |")
+        text.append("")
+        for side, stages in result["checkpoints"][label]["thermal"].items():
+            for stage, record in stages.items():
+                temperatures = ", ".join(f"{name} {value:g} °C" for name, value in record["current_hal_celsius"].items())
+                if temperatures:
+                    text.append(f"- {side} {stage}, thermal status {record['status']}, {temperatures}.")
         text.append("")
 
     text.extend(["## Thermal", "", "| Capture | Point | Status | Current HAL °C |",
@@ -377,7 +385,7 @@ def main() -> None:
     parser.add_argument("--first-frame", type=int, default=100)
     parser.add_argument("--last-frame", type=int, default=2500)
     parser.add_argument("--checkpoint", action="append", metavar="NAME",
-                        help="compare this Shiori checkpoint from both capture folders, repeat for more checkpoints")
+                        help="compare this story checkpoint from both capture folders, repeat for more checkpoints")
     args = parser.parse_args()
     if args.checkpoint:
         compare_checkpoints(args)

@@ -244,6 +244,11 @@ pub(super) struct SoundPrepareNativeDispatch {
     root_queried: bool,
     sound: Option<u32>,
     record: Option<Vec<u8>>,
+    speech: super::sound_speech_load::SpeechLoad,
+}
+
+impl SoundPrepareNativeDispatch {
+    pub(super) fn pending_speech_channel(&self) -> Option<u32> { self.speech.origin }
 }
 
 #[derive(Clone, Debug)]
@@ -3504,6 +3509,7 @@ impl LoggingHost<'_> {
                 root_queried: false,
                 sound: None,
                 record: None,
+                speech: Default::default(),
             });
         if pending.index != index || pending.arguments != args {
             self.data_services
@@ -3610,34 +3616,17 @@ impl LoggingHost<'_> {
             let sound = pending.sound.ok_or_else(|| {
                 invalid("legacy sound preparation has no real kind13 sound service")
             })?;
-            let mut output = 0;
             match command {
                 180 | 181 | 206..=209 => self.dispatch_sound_load_record(
                     sound,
                     command,
                     pending.record.as_deref_mut().expect("sound load record prepared"),
                 ),
-                225..=227 => {
-                    if !self.dispatch_sound_task_command(
-                        sound,
-                        cs2_runtime::TaskCommand {
-                            target: sound as i32,
-                            sender: caller as i32,
-                            code: command,
-                            data: [0; 3],
-                        },
-                        &mut cs2_runtime::TaskCommandBuffers {
-                            data0: None,
-                            data1: pending.record.as_deref_mut(),
-                        },
-                        &mut output,
-                    )? {
-                        return Err(invalid(
-                            "legacy sound preparation receiver did not consume its record",
-                        ));
-                    }
-                    Ok(NativeReturn::Value(output))
-                }
+                225..=227 => self.dispatch_speech_prepare(
+                    sound, command,
+                    pending.record.as_deref().ok_or_else(|| invalid("speech preparation lost its record"))?,
+                    &mut pending.speech,
+                ),
                 _ => Err(invalid(
                     "legacy sound preparation has no recovered receiver command",
                 )),
@@ -3924,19 +3913,8 @@ impl LoggingHost<'_> {
         if !self.advance_device_cursor_frame(budget)? {
             return Ok(false);
         }
+        self.sync_device_key_switches()?;
         for _ in 0..budget {
-            // Existing commands may alter the switches from inside a key
-            // handler. Their bool view must not normalize raw nonzero values.
-            for key in 0..80 {
-                let current = self.data_services.messages.key_scan.enabled()[key];
-                let enabled = self.execution.input_task.key_enabled[key];
-                if (current != 0) != enabled {
-                    self.data_services
-                        .messages
-                        .key_scan
-                        .set_enabled(key as u32, enabled as u32)?;
-                }
-            }
             match self.data_services.messages.key_scan.step() {
                 KeyScanStep::Sample { key, group } => {
                     let forced = self
@@ -3967,6 +3945,7 @@ impl LoggingHost<'_> {
                         return Ok(false);
                     };
                     self.data_services.messages.key_scan.dispatched(consumed)?;
+                    self.sync_device_key_switches()?;
                     if transition.pressed == 0 {
                         self.data_services
                             .messages
@@ -3990,6 +3969,18 @@ impl LoggingHost<'_> {
             }
         }
         Ok(false)
+    }
+
+    fn sync_device_key_switches(&mut self) -> Result<()> {
+        // A key callback can change later switches. Comparing the boolean
+        // views preserves the raw nonzero state of matching setters.
+        for (key, enabled) in self.execution.input_task.key_enabled.iter().copied().enumerate() {
+            let scan = &mut self.data_services.messages.key_scan;
+            if (scan.enabled()[key] != 0) != enabled {
+                scan.set_enabled(key as u32, u32::from(enabled))?;
+            }
+        }
+        Ok(())
     }
 
     fn advance_device_pointer_events(&mut self, budget: usize) -> Result<bool> {
@@ -6151,7 +6142,7 @@ impl HeadlessPlayer {
             };
             projections.push(super::message_backend::MessagePlaneSnapshot {
                 frame, node: node.clone(), offset: registered_offset,
-                registered_size, tint: u32::MAX, requires_cpu_target: false,
+                registered_size, tint: u32::MAX,
             });
         }
         let mut legacy_ids: Vec<_> = self

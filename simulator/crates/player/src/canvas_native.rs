@@ -108,7 +108,8 @@ mod tile_pixels_wire {
 struct AtlasUpdates {
     id: u64,
     version: u64,
-    dirty: std::collections::BTreeSet<u32>,
+    dirty: BTreeMap<u32, [u32; 4]>,
+    latest: Option<Arc<BTreeMap<u32, [u32; 4]>>>,
     versions: BTreeMap<u32, u64>,
 }
 
@@ -142,10 +143,20 @@ struct PackedRegion {
 impl VramOverflow {
     pub(crate) fn snapshot(&self) -> SceneOverflowSnapshot {
         #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
-        let gpu = { let (id, version) = self.gpu_version();
-            (id, version, self.texture_updates.borrow().versions.clone()) };
-        SceneOverflowSnapshot::new(self.tile, self.grid, self.pixels.clone(),
-            #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))] gpu)
+        let updates = {
+            self.gpu_version();
+            self.texture_updates.borrow()
+        };
+        let snapshot = SceneOverflowSnapshot::new(
+            self.tile, self.grid, self.pixels.clone(),
+            #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
+            (updates.id, updates.version, updates.versions.clone()),
+        );
+        #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
+        if let Some(rectangles) = &updates.latest {
+            return snapshot.with_gpu_dirty_rectangles(Arc::clone(rectangles));
+        }
+        snapshot
     }
     /// Per-render adapter uses the existing CPU/GPU samplers without sharing
     /// their RefCell caches across threads. Encoded tile storage stays leased.
@@ -155,8 +166,13 @@ impl VramOverflow {
             #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
             packed: Default::default(),
             #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
-            texture_updates: std::cell::RefCell::new(AtlasUpdates { id: source.gpu().0, version: source.gpu().1,
-                dirty: Default::default(), versions: source.gpu().2.clone() }),
+            texture_updates: std::cell::RefCell::new(AtlasUpdates {
+                id: source.gpu().0,
+                version: source.gpu().1,
+                dirty: BTreeMap::new(),
+                latest: source.gpu_dirty_rectangles().cloned(),
+                versions: source.gpu().2.clone(),
+            }),
         }
     }
     fn new(tile: [u32; 2], grid: [u32; 2]) -> Self {
@@ -184,27 +200,43 @@ impl VramOverflow {
         if !updates.dirty.is_empty() {
             updates.version += 1;
             let version = updates.version;
-            for tile in std::mem::take(&mut updates.dirty) { updates.versions.insert(tile, version); }
+            let dirty = std::mem::take(&mut updates.dirty);
+            for &tile in dirty.keys() {
+                updates.versions.insert(tile, version);
+            }
+            updates.latest = Some(Arc::new(dirty));
         }
         (updates.id, updates.version)
     }
 
     #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
-    pub(super) fn visit_gpu_tiles(&self, after: Option<u64>, mut visit: impl FnMut([u32; 2], [u32; 2], &[u8])) {
+    fn visit_gpu_tiles(&self, after: Option<u64>, visit: &mut dyn FnMut([u32; 2], [u32; 2])) {
         let updates = self.texture_updates.borrow();
-        for (&index, pixels) in &self.pixels {
+        if after.and_then(|version| version.checked_add(1)) == Some(updates.version)
+            && let Some(latest) = &updates.latest
+        {
+            for &[left, top, right, bottom] in latest.values() {
+                visit([left, top], [right - left, bottom - top]);
+            }
+            return;
+        }
+        for &index in self.pixels.keys() {
             if after.is_some_and(|version| updates.versions.get(&index).copied().unwrap_or(0) <= version) {
                 continue;
             }
             let origin = [(index % self.grid[0]) * self.tile[0], (index / self.grid[0]) * self.tile[1]];
-            visit(origin, self.tile, pixels);
+            visit(origin, self.tile);
         }
     }
 
     #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
-    fn mark_gpu_tile(&mut self, index: u32) {
+    fn mark_gpu_tile(&mut self, index: u32, rectangle: [u32; 4]) {
         let updates = self.texture_updates.get_mut();
-        if updates.id != 0 { updates.dirty.insert(index); }
+        if updates.id != 0 {
+            updates.dirty.entry(index)
+                .and_modify(|bounds| merge_rectangle(bounds, rectangle))
+                .or_insert(rectangle);
+        }
     }
 
     #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
@@ -323,6 +355,7 @@ impl VramOverflow {
         *self.texture_updates.get_mut() = AtlasUpdates::default();
     }
 
+    #[cfg(test)]
     fn set(&mut self, index: u32, x: u32, y: u32, color: Color, memory: ImageListMemory) -> Result<()> {
         if color == Color::TRANSPARENT && !self.pixels.contains_key(&index) {
             return Ok(());
@@ -342,7 +375,7 @@ impl VramOverflow {
         #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
         {
             self.packed.get_mut().all_dirty = true;
-            self.mark_gpu_tile(index);
+            self.mark_gpu_tile(index, [x, y, x + 1, y + 1]);
         }
         Ok(())
     }
@@ -393,7 +426,7 @@ impl cs2_renderer::SceneAtlas for VramOverflow {
     }
 
     fn visit_tiles(&self, after: Option<u64>, visitor: &mut dyn FnMut([u32; 2], [u32; 2])) {
-        self.visit_gpu_tiles(after, |origin, size, _| visitor(origin, size));
+        self.visit_gpu_tiles(after, visitor);
     }
 
     fn row_span(&self, x: u32, y: u32, width: u32) -> (u32, Option<&[u8]>) {
@@ -403,6 +436,21 @@ impl cs2_renderer::SceneAtlas for VramOverflow {
 
 fn tile_byte_offset(tile: [u32; 2], x: u32, y: u32) -> usize {
     ((y % tile[1]) as usize * tile[0] as usize + (x % tile[0]) as usize) * 4
+}
+
+#[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
+fn merge_rectangle(area: &mut [u32; 4], [left, top, right, bottom]: [u32; 4]) {
+    area[0] = area[0].min(left);
+    area[1] = area[1].min(top);
+    area[2] = area[2].max(right);
+    area[3] = area[3].max(bottom);
+}
+
+#[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
+fn changed_pixel_range(mut changed_bytes: impl DoubleEndedIterator<Item = usize>) -> Option<[u32; 2]> {
+    let first = changed_bytes.next()?;
+    let last = changed_bytes.next_back().unwrap_or(first);
+    Some([(first / 4) as u32, (last / 4) as u32 + 1])
 }
 
 #[derive(Default)]
@@ -450,6 +498,7 @@ impl CanvasNativeState {
         !self.initialized || (self.mode == 0 && self.enabled && self.active)
     }
 
+    #[cfg(test)]
     fn write_pixel(
         &mut self, target: &mut Canvas, overflow: &mut Option<VramOverflow>,
         x: i32, y: i32, mut color: Color,
@@ -533,6 +582,8 @@ impl CanvasNativeState {
                         atlas.remove_tile(index);
                         continue;
                     }
+                    #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
+                    let track_updates = atlas.texture_updates.get_mut().id != 0;
                     let Some(bytes) = atlas.pixels.get_mut(&index) else { continue };
                     // A no-op clear must preserve an already shared tile lease.
                     let stride = tile_width as usize * 4;
@@ -542,15 +593,13 @@ impl CanvasNativeState {
                         if left >= x1 { return false; }
                         let start = (left - tile_x) as usize * 4;
                         let row = (y - tile_y) as usize * stride;
-                        bytes[row + start..row + end].iter().any(|byte| *byte != 0)
+                        list_span_occupies_tile(&bytes[row + start..row + end], 32)
                     }) { continue; }
                     let bytes = Arc::make_mut(bytes);
                     // Only the part outside the viewport is owned by the
                     // sparse atlas. Clearing unused space never allocates it.
-                    let stride = tile_width as usize * 4;
-                    let end = (x1 - tile_x) as usize * 4;
                     #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
-                    let mut changed = false;
+                    let mut changed = None;
                     for y in y0..y1 {
                         let left = if y < viewport[1] { x0.max(viewport[0]) } else { x0 };
                         if left < x1 {
@@ -558,12 +607,22 @@ impl CanvasNativeState {
                             let row = (y - tile_y) as usize * stride;
                             let pixels = &mut bytes[row + start..row + end];
                             #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
-                            { changed |= list_span_occupies_tile(pixels, 32); }
+                            if track_updates && list_span_occupies_tile(pixels, 32) {
+                                let changed_bytes = pixels.iter().enumerate()
+                                    .filter_map(|(index, &byte)| (byte != 0).then_some(index));
+                                if let Some([first, end]) = changed_pixel_range(changed_bytes) {
+                                    let row = [left + first, y, left + end, y + 1];
+                                    match &mut changed {
+                                        Some(bounds) => merge_rectangle(bounds, row),
+                                        None => changed = Some(row),
+                                    }
+                                }
+                            }
                             pixels.fill(0);
                         }
                     }
                     #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
-                    if changed { atlas.mark_gpu_tile(index); }
+                    if let Some(bounds) = changed { atlas.mark_gpu_tile(index, bounds); }
                 }
             }
         }
@@ -611,15 +670,9 @@ impl CanvasNativeState {
         ];
         // Native 115/367's canvas path walks the decoded bitmap with a
         // positive pitch. RgbaFrame and the destination atlas are top-down.
-        for y in to[1]..to[3] {
-            for x in to[0]..to[2] {
-                let sx = source_at[0] + x - to[0];
-                let sy = source_at[1] + y - to[1];
-                let color = source.pixel(sx, sy)?;
-                self.write_pixel(target, overflow, x, y, color)?;
-            }
-        }
-        Ok(())
+        self.copy_list_rectangle(source, target, overflow,
+            Rect::new(source_at[0], source_at[1], (to[2] - to[0]) as u32, (to[3] - to[1]) as u32),
+            [to[0] - source_at[0], to[1] - source_at[1]])
     }
 
     pub(super) fn copy_list_rectangle(
@@ -650,13 +703,15 @@ impl CanvasNativeState {
 
         let destination_left = (source_left + offset_x) as u32;
         let destination_right = (source_right + offset_x) as u32;
-        target.try_pixels()?;
+        let (target_width, target_height) = target.dimensions();
+        if destination_left < target_width && (source_top + offset_y) < i64::from(target_height) {
+            target.try_pixels()?;
+        }
         #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
         if let Some(atlas) = overflow.as_mut() {
             atlas.invalidate_packed([destination_left, (source_top + offset_y) as u32],
                 [destination_right, (source_bottom + offset_y) as u32]);
         }
-        let (target_width, target_height) = target.dimensions();
         let source_stride = source.width() as usize * 4;
         let target_stride = target_width as usize * 4;
         for source_y in source_top..source_bottom {
@@ -694,15 +749,28 @@ impl CanvasNativeState {
                     || list_span_occupies_tile(input, depth)
                 {
                     let atlas = overflow.get_or_insert_with(|| VramOverflow::new(self.tile, self.grid));
+                    #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
+                    let track_updates = atlas.texture_updates.get_mut().id != 0;
                     let output = atlas.tile_pixels_mut(tile_index, self.memory)?;
                     let start = tile_byte_offset(self.tile, destination_x, destination_y);
                     let pixels = &mut output[start..start + byte_count];
                     #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
-                    let changed = if depth == 16 { pixels.iter().zip(input).any(|(&old, &new)| old != (new >> 4) * 17) }
-                        else { pixels != input };
+                    let changed = if track_updates && (depth == 16 || pixels != input) {
+                        let changed_bytes = pixels.iter().zip(input).enumerate()
+                            .filter_map(|(index, (&old, &new))| {
+                                let new = if depth == 16 { (new >> 4) * 17 } else { new };
+                                (old != new).then_some(index)
+                            });
+                        changed_pixel_range(changed_bytes)
+                    } else {
+                        None
+                    };
                     copy_list_span(pixels, input, depth);
                     #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
-                    if changed { atlas.mark_gpu_tile(tile_index); }
+                    if let Some([first, end]) = changed {
+                        atlas.mark_gpu_tile(tile_index,
+                            [destination_x + first, destination_y, destination_x + end, destination_y + 1]);
+                    }
                 }
                 destination_x = end;
             }
@@ -1039,17 +1107,15 @@ impl LoggingHost<'_> {
                 }
             }
         }
-        let order = self
-            .data_services
-            .planes
-            .draw_order_with_depths(self.scene.scene_nodes, &depths);
+        self.data_services.planes.draw_order_with_depths(
+            self.scene.scene_nodes, |id| depths.get(&id).copied(),
+        );
+        let order = self.data_services.planes.draw_order().to_vec();
         for id in order {
             let Some(node) = self.scene.scene_nodes.get(&id) else {
                 continue;
             };
-            let depth = depths.get(&id).copied().unwrap_or_else(|| {
-                super::plane_native::plane_depth(node, &self.data_services.planes)
-            });
+            let depth = self.data_services.planes.current_draw_depth(id);
             if depth < lower {
                 continue;
             }
@@ -1263,18 +1329,92 @@ mod tests {
         assert_eq!(view.dimensions(), [4, 2]);
         assert_eq!(view.version(), (id, 1));
         assert_eq!(view.row_span(2, 0, 2), (2, Some(&[40, 50, 60, 70, 0, 0, 0, 0][..])));
-        let mut visited = Vec::new();
-        view.visit_tiles(Some(0), &mut |origin, size| visited.push((origin, size)));
-        assert_eq!(visited, [([2, 0], [2, 2])]);
-        visited.clear();
-        view.visit_tiles(Some(1), &mut |origin, size| visited.push((origin, size)));
-        assert!(visited.is_empty());
+        assert_eq!(visit_atlas_rectangles(view, Some(0)), [([2, 0], [1, 1])]);
+        assert!(visit_atlas_rectangles(view, Some(1)).is_empty());
 
         let frozen = atlas.snapshot();
-        let gpu = frozen.gpu().clone();
+        atlas.set(0, 0, 1, Color::rgb(10, 20, 30), ImageListMemory::default())?;
+        atlas.set(1, 2, 1, Color::rgb(20, 30, 40), ImageListMemory::default())?;
+        atlas.set(1, 3, 1, Color::rgb(30, 40, 50), ImageListMemory::default())?;
+        assert_eq!(atlas.gpu_version(), (id, 2));
+        assert_eq!(visit_atlas_rectangles(&atlas, Some(1)), [([0, 1], [1, 1]), ([2, 1], [2, 1])]);
+        let full = [([0, 0], [2, 2]), ([2, 0], [2, 2])];
+        assert_eq!(visit_atlas_rectangles(&atlas, Some(0)), full);
+        assert_eq!(visit_atlas_rectangles(&atlas, None), full);
+
         let restored = VramOverflow::from_snapshot(&frozen);
-        assert_eq!(restored.gpu_version(), (gpu.0, gpu.1));
-        assert_eq!(restored.texture_updates.borrow().versions, gpu.2);
+        assert_eq!(restored.gpu_version(), (id, 1));
+        assert_eq!(restored.texture_updates.borrow().versions, frozen.gpu().2);
+        assert_eq!(visit_atlas_rectangles(&restored, Some(0)), [([2, 0], [1, 1])]);
+        let full_tile_snapshot = SceneOverflowSnapshot::new(
+            [2, 2], [2, 1], frozen.pixels().clone(), frozen.gpu().clone(),
+        );
+        assert_eq!(visit_atlas_rectangles(&VramOverflow::from_snapshot(&full_tile_snapshot), Some(0)),
+            [([2, 0], [2, 2])]);
+
+        let cloned = atlas.clone();
+        assert_ne!(cloned.gpu_version().0, id);
+        assert_eq!(visit_atlas_rectangles(&cloned, None), full);
+        atlas.remove_tile(1);
+        assert_ne!(atlas.gpu_version().0, id);
+        assert_eq!(visit_atlas_rectangles(&atlas, None), [([0, 0], [2, 2])]);
+        Ok(())
+    }
+
+    #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
+    fn visit_atlas_rectangles(atlas: &dyn cs2_renderer::SceneAtlas, after: Option<u64>) -> Vec<([u32; 2], [u32; 2])> {
+        let mut visited = Vec::new();
+        atlas.visit_tiles(after, &mut |origin, size| visited.push((origin, size)));
+        visited
+    }
+
+    #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
+    #[test]
+    fn overflow_list_copy_and_clear_only_publish_changed_pixels() -> Result<()> {
+        for depth in [16, 32] {
+            let mut target = Canvas::new(4, 1)?;
+            let mut overflow = Some(VramOverflow::new([4, 4], [2, 1]));
+            let mut state = CanvasNativeState {
+                initialized: true,
+                enabled: true,
+                active: true,
+                size: [4, 1],
+                tile: [4, 4],
+                grid: [2, 1],
+                tiles: vec![Some(Tile { depth, dirty: false }); 2],
+                ..CanvasNativeState::default()
+            };
+            let (id, revision) = overflow.as_ref().context("initial overflow")?.gpu_version();
+            assert_eq!(revision, 0);
+
+            let mut pixels = vec![0; 4 * 4 * 4];
+            pixels[20] = 0x30;
+            pixels[43] = 0x60;
+            let source = RgbaFrame::from_rgba8(4, 4, pixels.clone())?;
+            let rect = Rect::new(0, 0, 4, 4);
+            state.copy_list_rectangle(&source, &mut target, &mut overflow, rect, [4, 0])?;
+            let snapshot = overflow.as_ref().context("copied overflow")?.snapshot();
+            let restored = VramOverflow::from_snapshot(&snapshot);
+            assert_eq!(restored.gpu_version(), (id, 1));
+            assert_eq!(visit_atlas_rectangles(&restored, Some(0)), [([5, 1], [2, 2])]);
+
+            if depth == 16 {
+                for byte in &mut pixels { *byte |= 0x0f; }
+            }
+            let equivalent = RgbaFrame::from_rgba8(4, 4, pixels)?;
+            state.copy_list_rectangle(&equivalent, &mut target, &mut overflow, rect, [4, 0])?;
+            assert_eq!(overflow.as_ref().context("unchanged overflow")?.gpu_version(), (id, 1));
+
+            state.clear_rectangle(&mut target, &mut overflow, [4, 0, 2, 4])?;
+            let cleared = overflow.as_ref().context("partially cleared overflow")?;
+            assert_eq!(cleared.gpu_version(), (id, 2));
+            assert_eq!(visit_atlas_rectangles(cleared, Some(1)), [([5, 1], [1, 1])]);
+            assert_eq!(cleared.pixel(5, 1), Some(Color::TRANSPARENT));
+            assert_eq!(cleared.pixel(6, 2), Some(Color::rgba(0, 0, 0, if depth == 16 { 0x66 } else { 0x60 })));
+
+            state.clear_rectangle(&mut target, &mut overflow, [4, 0, 2, 4])?;
+            assert_eq!(overflow.as_ref().context("repeated clear")?.gpu_version(), (id, 2));
+        }
         Ok(())
     }
 
@@ -1584,7 +1724,7 @@ mod tests {
             fes_block_name: Vec::new(),
             fes_object_prefix: Vec::new(),
             fes_bank: 0,
-            fes_parameters: [0; 512],
+            fes_parameters: SceneNode::empty_fes_parameters(),
         };
         let mut planes = PlaneServices::default();
         let mut words = [0; 36];

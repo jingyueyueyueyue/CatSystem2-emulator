@@ -2,14 +2,14 @@ use crate::{
     CstDocument, FesDocument, FesLine, FesSection, MAX_SCRIPT_ITEMS, Result, ScriptError,
     cstl::CstlLocalization,
     expression::{
-        ExpressionState, eval_expression, eval_expression_fallback_with_text,
+        ExpressionState, ExpressionView, eval_expression,
         eval_expression_parameter,
     },
     inflate_exact, read_range, read_u32, trim_ascii,
 };
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 
 #[path = "fes_snapshot.rs"]
@@ -26,25 +26,49 @@ const FES_LINE_CACHE_BYTES: usize = 256 * 1024;
 
 #[derive(Default)]
 struct FesLineCache {
-    lines: HashSet<Arc<[u8]>>,
+    lines: HashMap<Arc<[u8]>, Arc<CachedFesLine>>,
     order: VecDeque<Arc<[u8]>>,
     bytes: usize,
 }
 
+struct CachedFesLine {
+    source: Arc<[u8]>,
+    has_shared_strings: bool,
+    parameters: Option<Vec<Vec<u8>>>,
+    cost: usize,
+}
+
 impl FesLineCache {
-    fn share(&mut self, bytes: &[u8]) -> Arc<[u8]> {
+    fn share(&mut self, bytes: &[u8]) -> Arc<CachedFesLine> {
         if let Some(line) = self.lines.get(bytes) { return Arc::clone(line); }
-        let line: Arc<[u8]> = Arc::from(bytes);
-        let cost = bytes.len() + 4 * size_of::<Arc<[u8]>>();
+        let source: Arc<[u8]> = Arc::from(bytes);
+        let has_shared_strings = bytes.windows(4).any(|part| part == b"$str");
+        let parameters = if !has_shared_strings && bytes.len() <= FES_LINE_CACHE_BYTES / 16
+            && bytes != b"else" && bytes != b"endif"
+            && !matches!(bytes.first(), Some(b'$' | b'\\'))
+            && matches!(split_fes_condition(bytes), Ok(None))
+        {
+            fes_parameters(bytes).ok().filter(|parameters| {
+                parameters.iter().all(|word| !word.windows(4).any(|part| part == b"$str"))
+            })
+        } else {
+            None
+        };
+        let parameter_bytes = parameters.as_ref().map_or(0, |parameters| {
+            parameters.capacity() * size_of::<Vec<u8>>() + parameters.iter().map(Vec::capacity).sum::<usize>()
+        });
+        let cost = bytes.len() + size_of::<CachedFesLine>() + 4 * size_of::<Arc<[u8]>>() + parameter_bytes;
+        let line = Arc::new(CachedFesLine { source: Arc::clone(&source), has_shared_strings, parameters, cost });
         if cost > FES_LINE_CACHE_BYTES { return line; }
         while self.order.len() >= FES_LINE_CACHE_ENTRIES || self.bytes + cost > FES_LINE_CACHE_BYTES {
             let Some(old) = self.order.pop_front() else { break; };
-            self.bytes -= old.len() + 4 * size_of::<Arc<[u8]>>();
-            self.lines.remove(old.as_ref());
+            if let Some(old) = self.lines.remove(old.as_ref()) {
+                self.bytes -= old.cost;
+            }
         }
         self.bytes += cost;
-        self.lines.insert(Arc::clone(&line));
-        self.order.push_back(Arc::clone(&line));
+        self.lines.insert(Arc::clone(&source), Arc::clone(&line));
+        self.order.push_back(source);
         line
     }
 }
@@ -1717,7 +1741,7 @@ struct FesInitializationCursor {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(crate = "serde")]
 pub struct FesInterpreter {
-    pub program: FesProgram,
+    pub program: Arc<FesProgram>,
     block: usize,
     pc: usize,
     calls: Vec<FesCallFrame>,
@@ -1726,7 +1750,7 @@ pub struct FesInterpreter {
     pending: Option<FesEvent>,
     command_parameters: Option<Vec<Vec<u8>>>,
     declarations_pending: bool,
-    initialization: FesInitializationPlan,
+    initialization: Arc<FesInitializationPlan>,
     initialization_cursor: FesInitializationCursor,
     pub return_value: i32,
 }
@@ -1770,7 +1794,7 @@ impl FesInterpreter {
         };
         Ok(Self {
             declarations_pending,
-            program,
+            program: Arc::new(program),
             block,
             pc: 0,
             calls: Vec::new(),
@@ -1779,7 +1803,7 @@ impl FesInterpreter {
             pending: None,
             command_parameters: None,
             return_value: 0,
-            initialization,
+            initialization: Arc::new(initialization),
             initialization_cursor: FesInitializationCursor {
                 subcommands_pending,
                 ..Default::default()
@@ -1913,6 +1937,15 @@ impl FesInterpreter {
         self.command_parameters.as_deref()
     }
 
+    pub fn take_pending_command(&mut self) -> Option<(FesLine, Vec<Vec<u8>>)> {
+        if !matches!(self.pending, Some(FesEvent::Command(_))) {
+            return None;
+        }
+        let parameters = self.command_parameters.take()?;
+        let Some(FesEvent::Command(line)) = self.pending.take() else { return None; };
+        Some((line, parameters))
+    }
+
     pub fn local_values(&self) -> &[i32] {
         &self.local
     }
@@ -1996,7 +2029,11 @@ impl FesInterpreter {
             // A bounded immutable source handle releases the borrow of the
             // mutable public program before expression/native state changes.
             let source = FES_LINES.with(|cache| cache.borrow_mut().share(&line.bytes));
-            let expanded_strings = expand_fes_command_strings(&source, &state.strings);
+            let expanded_strings = if source.has_shared_strings {
+                expand_fes_command_strings(&source.source, &state.strings)
+            } else {
+                Cow::Borrowed(source.source.as_ref())
+            };
             let macro_expanded = expand_fes_macros_cow(&expanded_strings, &self.program.macros)?;
             let mut bytes = macro_expanded.as_ref();
             if let Some((condition, tail)) = split_fes_condition(bytes)? {
@@ -2030,8 +2067,14 @@ impl FesInterpreter {
                 self.eval_fallback(&expand_strings_cow(bytes, &state.strings), state)?;
                 continue;
             }
-            let arguments = fes_parameters(bytes)?.into_iter()
-                .map(|word| expand_owned_strings(word, &state.strings)).collect::<Vec<_>>();
+            let arguments = if std::ptr::eq(bytes, source.source.as_ref())
+                && let Some(parameters) = source.parameters.as_deref()
+            {
+                Cow::Borrowed(parameters)
+            } else {
+                Cow::Owned(fes_parameters(bytes)?.into_iter()
+                    .map(|word| expand_owned_strings(word, &state.strings)).collect::<Vec<_>>())
+            };
             let Some(command) = arguments.first().map(Vec::as_slice) else {
                 continue;
             };
@@ -2051,7 +2094,7 @@ impl FesInterpreter {
                             // block after exit without declaring its empty body.
                             (command == b"next" && target == b"SLEEP"
                                 && self.program.blocks.len() < MAX_FES_BLOCKS)
-                                .then(|| self.program.push_empty_block(b"SLEEP"))
+                                .then(|| Arc::make_mut(&mut self.program).push_empty_block(b"SLEEP"))
                         });
                     if command == b"call" {
                         if self.calls.len() >= MAX_FES_CALL_DEPTH {
@@ -2183,9 +2226,13 @@ impl FesInterpreter {
                 _ => {
                     let event = FesEvent::Command(FesLine {
                         offset: line_offset,
-                        bytes: expand_strings(bytes, &state.strings),
+                        bytes: if std::ptr::eq(bytes, source.source.as_ref()) && !source.has_shared_strings {
+                            bytes.to_vec()
+                        } else {
+                            expand_strings(bytes, &state.strings)
+                        },
                     });
-                    self.command_parameters = Some(arguments);
+                    self.command_parameters = Some(arguments.into_owned());
                     self.pending = Some(event);
                     return Ok(FesStep::Event);
                 }
@@ -2364,24 +2411,14 @@ impl FesInterpreter {
         if source.is_empty() {
             return Ok(0);
         }
-        let current = state.current;
-        std::mem::swap(&mut self.local, &mut state.local);
-        std::mem::swap(&mut self.named, &mut state.named);
-        let result = eval_expression(source, state);
-        std::mem::swap(&mut self.named, &mut state.named);
-        std::mem::swap(&mut self.local, &mut state.local);
-        state.current = current;
+        let result = ExpressionView::new(&mut state.shared, &mut self.local, &self.named, state.current)
+            .evaluate(source);
         result.map_err(|error| self.expression_error_context(error))
     }
 
     pub fn eval_fallback(&mut self, source: &[u8], state: &mut ExpressionState) -> Result<i32> {
-        let current = state.current;
-        std::mem::swap(&mut self.local, &mut state.local);
-        std::mem::swap(&mut self.named, &mut state.named);
-        let result = eval_expression_fallback_with_text(source, state);
-        std::mem::swap(&mut self.named, &mut state.named);
-        std::mem::swap(&mut self.local, &mut state.local);
-        state.current = current;
+        let result = ExpressionView::new(&mut state.shared, &mut self.local, &self.named, state.current)
+            .evaluate_fallback_with_text(source);
         result.map_err(|error| self.expression_error_context(error))
     }
 
@@ -3381,8 +3418,9 @@ mod tests {
             assert_eq!(line.bytes, expected);
         }
         let block = interpreter.position().0;
-        interpreter.program.blocks[block].lines[0].bytes = b"VALUE $str2".to_vec();
-        interpreter.program.macros.insert(b"VALUE".to_vec(), b"beta".to_vec());
+        let program = std::sync::Arc::make_mut(&mut interpreter.program);
+        program.blocks[block].lines[0].bytes = b"VALUE $str2".to_vec();
+        program.macros.insert(b"VALUE".to_vec(), b"beta".to_vec());
         state.strings.insert(2, b"three".to_vec());
         assert!(interpreter.enter_block(b"START"));
         interpreter.run(&mut state, 8).unwrap();
@@ -3390,7 +3428,7 @@ mod tests {
         assert_eq!(line.bytes, b"beta three");
         let offset = interpreter.program.blocks[block].lines[0].offset;
         let error = crate::ScriptError::InvalidSceneControl { offset, message: "edited diagnostic" };
-        interpreter.program.diagnostics.push(error.clone());
+        std::sync::Arc::make_mut(&mut interpreter.program).diagnostics.push(error.clone());
         assert!(interpreter.enter_block(b"START"));
         assert_eq!(interpreter.run(&mut state, 8), Err(error));
     }

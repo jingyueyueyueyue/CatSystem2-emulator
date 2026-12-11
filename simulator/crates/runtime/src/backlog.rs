@@ -1,6 +1,6 @@
 //! Byte-oriented backlog tables, independently recovered from the public
 //! format contract and baseline PE instructions. No font/layout dependency.
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::Arc};
 use crate::message_object::ScriptTextEncoding;
 use cs2_formats::ConfigXml;
 use serde::{Deserialize, Serialize};
@@ -126,6 +126,7 @@ pub struct Backlog {
     line_start: u32,
     segment_bytes: usize,
     serialized_size: usize,
+    history_identity: Arc<()>,
 }
 
 /// Complete host object state. Ordinary850's body intentionally omits the
@@ -164,7 +165,8 @@ impl Backlog {
         settings.validate()?;
         Ok(Self { settings, limit: 100, sources: Vec::new(), segments: VecDeque::new(), encodings: VecDeque::new(),
             lines: VecDeque::new(), names: Vec::new(), segment_start: 0, line_start: 0,
-            segment_bytes: LEGACY_SEGMENT_BYTES, serialized_size: 40 })
+            segment_bytes: LEGACY_SEGMENT_BYTES, serialized_size: 40,
+            history_identity: Arc::new(()) })
     }
 
     pub fn settings(&self) -> &Settings { &self.settings }
@@ -175,6 +177,16 @@ impl Backlog {
     pub fn names(&self) -> &[Vec<u8>] { &self.names }
     pub fn segment_start(&self) -> u32 { self.segment_start }
     pub fn line_start(&self) -> u32 { self.line_start }
+
+    /// Identity of the retained row/segment/source relationships. Changing
+    /// display text leaves these relationships intact.
+    pub fn history_identity(&self) -> &Arc<()> { &self.history_identity }
+
+    fn change_history_identity(&mut self) {
+        if Arc::get_mut(&mut self.history_identity).is_none() {
+            self.history_identity = Arc::new(());
+        }
+    }
 
     /// Replace display bytes in the retained rows, without laying out or
     /// appending history again. None leaves a spacer/unresolved row intact.
@@ -239,6 +251,7 @@ impl Backlog {
     }
 
     pub fn clear(&mut self) {
+        self.change_history_identity();
         self.sources.clear(); self.segments.clear(); self.lines.clear(); self.names.clear();
         self.encodings.clear();
         self.segment_bytes = LEGACY_SEGMENT_BYTES;
@@ -385,6 +398,7 @@ impl Backlog {
         if self.serialized_size.saturating_add(addition) > MAX_BYTES {
             return Err(BacklogError::TooLarge);
         }
+        self.change_history_identity();
         let source_id = intern(&mut self.sources, source)?;
         let name_id = if name.is_empty() { u32::MAX } else {
             intern(&mut self.names, &formatted_name)?
@@ -408,6 +422,7 @@ impl Backlog {
 
     fn trim(&mut self) {
         if self.limit == u32::MAX { return; }
+        if self.segments.len() > self.limit as usize { self.change_history_identity(); }
         while self.segments.len() > self.limit as usize {
             let Some(segment) = self.segments.pop_front() else { break; };
             self.encodings.pop_front();

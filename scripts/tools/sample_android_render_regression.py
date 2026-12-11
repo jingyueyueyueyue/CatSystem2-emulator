@@ -16,6 +16,48 @@ from xml.etree import ElementTree
 from android_phase_metrics import FRAME_SCHEMAS, report, summary
 
 
+def launch_isolated_library_game(adb, output: Path, title: str) -> None:
+    def select(text: str, *, hold: bool = False) -> None:
+        deadline = time.monotonic() + 40
+        while time.monotonic() < deadline:
+            adb("shell", "uiautomator", "dump", "/data/local/tmp/cs2-regression-ui.xml")
+            xml = adb("shell", "cat", "/data/local/tmp/cs2-regression-ui.xml")
+            (output / "ui.xml").write_text(xml, encoding="utf-8")
+            for node in ElementTree.fromstring(xml).iter("node"):
+                if node.get("text") == text:
+                    x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.attrib["bounds"]))
+                    x, y = str((x1 + x2) // 2), str((y1 + y2) // 2)
+                    if hold:
+                        adb("shell", "input", "swipe", x, y, x, y, "900")
+                    else:
+                        adb("shell", "input", "tap", x, y)
+                    return
+            time.sleep(1)
+        raise RuntimeError(f"Visible Android UI did not offer {text!r}; inspect {output / 'ui.xml'}")
+
+    select(title, hold=True)
+    select("\u9694\u79bb\u542f\u52a8")
+    select("\u9694\u79bb\u542f\u52a8")
+
+
+def archive_isolated_profile(prefix: list[str], output: Path, package: str, lines: str) -> str | None:
+    isolated = re.search(
+        rf"saves=/data/(?:user/0|data)/{re.escape(package)}/cache/isolated-profiles/(run-[A-Za-z0-9._-]+)",
+        lines,
+    )
+    if isolated is None:
+        return None
+    profile = isolated.group(1)
+    archive = output / f"{profile}.tar"
+    root = "cache/isolated-profiles"
+    with archive.open("wb") as stream:
+        subprocess.run([*prefix, "exec-out", "run-as", package, "tar", "-C", root, "-cf", "-", profile],
+                       stdout=stream, timeout=30, check=True)
+    subprocess.run([*prefix, "shell", "run-as", package, "rm", "-rf", f"{root}/{profile}"],
+                   timeout=30, check=True)
+    return str(archive.resolve())
+
+
 def sample(args: argparse.Namespace) -> None:
     args.output.mkdir(parents=True, exist_ok=True)
     prefix = ["adb", "-s", args.serial]
@@ -23,25 +65,6 @@ def sample(args: argparse.Namespace) -> None:
         result = subprocess.run([*prefix, *command], capture_output=True, encoding="utf-8",
                                 errors="replace", timeout=60, check=check)
         return result.stdout
-    def tree() -> ElementTree.Element:
-        adb("shell", "uiautomator", "dump", "/data/local/tmp/cs2-regression-ui.xml")
-        text = adb("shell", "cat", "/data/local/tmp/cs2-regression-ui.xml")
-        (args.output / "ui.xml").write_text(text, encoding="utf-8")
-        return ElementTree.fromstring(text)
-    def select(text: str, *, long: bool = False) -> None:
-        deadline = time.monotonic() + 40
-        while time.monotonic() < deadline:
-            for node in tree().iter("node"):
-                if node.get("text") == text:
-                    x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.attrib["bounds"]))
-                    x, y = str((x1 + x2) // 2), str((y1 + y2) // 2)
-                    if long:
-                        adb("shell", "input", "swipe", x, y, x, y, "900")
-                    else:
-                        adb("shell", "input", "tap", x, y)
-                    return
-            time.sleep(1)
-        raise RuntimeError(f"Visible Android UI did not offer {text!r}; inspect {args.output / 'ui.xml'}")
     install = adb("install", "-r", str(args.apk.resolve()))
     (args.output / "install.txt").write_text(install, encoding="utf-8")
     adb("shell", "am", "force-stop", "org.catsystem2.player")
@@ -59,9 +82,7 @@ def sample(args: argparse.Namespace) -> None:
             "CS2Perf:I", "CS2Gpu:I", "CS2Story:I", "CS2Player:I", "CS2Diag:I", "*:S"],
             stdout=log, stderr=subprocess.STDOUT)
         try:
-            select(args.game, long=True)
-            select("\u9694\u79bb\u542f\u52a8")
-            select("\u9694\u79bb\u542f\u52a8")
+            launch_isolated_library_game(adb, args.output, args.game)
             start = time.monotonic()
             print(f"Capturing {args.game} for {args.seconds:g}s", flush=True)
             while time.monotonic() - start < args.seconds:
@@ -130,15 +151,9 @@ def sample(args: argparse.Namespace) -> None:
     result["last_engine_state"] = next((line for line in reversed(lines)
         if line.startswith("session=") and "phase=" in line), None)
     result["last_scene_state"] = next((line for line in reversed(lines) if line.startswith("cst ")), None)
-    isolated = re.search(r"saves=((?:/data/user/0|/data/data)/org\.catsystem2\.player/cache/isolated-profiles/(run-[A-Za-z0-9._-]+))", "\n".join(lines))
-    if isolated:
-        profile = isolated.group(2)
-        profile_archive = args.output / (profile + ".tar")
-        with profile_archive.open("wb") as stream:
-            subprocess.run([*prefix, "exec-out", "run-as", "org.catsystem2.player", "tar", "-C",
-                            "cache/isolated-profiles", "-cf", "-", profile], stdout=stream, check=True)
-        adb("shell", "run-as", "org.catsystem2.player", "rm", "-rf", "cache/isolated-profiles/" + profile)
-        result["isolated_profile_archived"] = str(profile_archive.resolve())
+    profile = archive_isolated_profile(prefix, args.output, result["package"], "\n".join(lines))
+    if profile:
+        result["isolated_profile_archived"] = profile
     (args.output / "summary.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(result, ensure_ascii=True), flush=True)
 
@@ -157,15 +172,17 @@ def main() -> None:
     parser.add_argument("--checkpoint", action="append", nargs=4, metavar=("LABEL", "SCENE", "GROUP", "RECORD"))
     parser.add_argument("--checkpoint-seconds", action="append", nargs=2, default=[], metavar=("LABEL", "SECONDS"))
     parser.add_argument("--paired-coverage", action="store_true")
-    parser.add_argument("--async-submit", action="store_true")
+    parser.add_argument("--async-submit", action=argparse.BooleanOptionalAction,
+                        help="Override the E-mote mesh worker default for the Shiori benchmark")
     parser.add_argument("--trim-copy", action="store_true")
     parser.add_argument("--property", action="append", nargs=2, default=[], metavar=("DEBUG_PROPERTY", "VALUE"))
     parser.add_argument("--light-telemetry", action="store_true",
                         help="Measure the Shiori surface without per-tick native profiling")
     args = parser.parse_args()
-    if args.game_dir:
+    if args.game_dir or args.checkpoint:
         from sample_shiori_render_regression import sample as sample_shiori
-        sample_shiori(args)
+        sample_shiori(args, launch_library_game=None if args.game_dir else launch_isolated_library_game,
+                      archive_profile=archive_isolated_profile)
     else:
         sample(args)
 

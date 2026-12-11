@@ -17,7 +17,9 @@ use super::fes_driver::{
     FesDriverCommand, FesDriverEffect, FesDriverInput, FesDriverTarget, FesScriptDriver,
 };
 use super::fes_tasks::FesTaskView;
+use super::fes_common::intersect_clip;
 use super::{FesRuntime, HeadlessPlayer, InputRegionState, LoggingHost, ScriptTextEncoding};
+use crate::resource_preload::ResourceStamp;
 
 type Key = (u32, Vec<u8>, i32);
 const MAX_BANKS: usize = 65_536;
@@ -91,6 +93,8 @@ struct Bank {
     lower: Option<u32>,
     buttons: legacy_scroll::Buttons,
     drag_origin: Option<[i32; 2]>,
+    #[serde(skip)]
+    scroll_pixels: legacy_scroll::Pixels,
     #[serde(with = "crate::fes_tasks::state::frame")]
     control_image: Option<RgbaFrame>,
     initial_region: bool,
@@ -147,6 +151,7 @@ impl Bank {
             lower: None,
             buttons: legacy_scroll::Buttons::default(),
             drag_origin: None,
+            scroll_pixels: Default::default(),
             control_image: None,
             initial_region: false,
             requested_position: 0,
@@ -1845,30 +1850,16 @@ fn update_store(
     driver: &FesScriptDriver,
     lower_only: Option<u32>,
 ) -> Result<()> {
-    let keys: Vec<_> = store
-        .banks
-        .keys()
-        .filter(|key| {
-            key.0 == view.id && lower_only.is_none_or(|task| store.banks[*key].lower == Some(task))
-        })
-        .cloned()
-        .collect();
-    for key in &keys {
-        let object = store
-            .banks
-            .get_mut(key)
-            .context("control update bank disappeared")?;
-        if object.kind == Kind::Viewport {
+    let start = || (view.id, Vec::new(), i32::MIN);
+    for (_, object) in store.banks.range_mut(start()..).take_while(|(key, _)| key.0 == view.id) {
+        if object.kind == Kind::Viewport && lower_only.is_none_or(|task| object.lower == Some(task)) {
             object
                 .viewport
                 .update(|reference| read_metadata(host, reference))?;
         }
     }
-    for key in &keys {
-        let Some(object) = store.banks.get_mut(key) else {
-            continue;
-        };
-        if object.kind == Kind::Viewport {
+    for (_, object) in store.banks.range_mut(start()..).take_while(|(key, _)| key.0 == view.id) {
+        if object.kind == Kind::Viewport || lower_only.is_some_and(|task| object.lower != Some(task)) {
             continue;
         }
         if object.kind == Kind::Scroll && (object.display == 0 || object.enabled == 0 || view.paused != 0) {
@@ -1978,28 +1969,27 @@ fn update_store(
     if lower_only.is_none() {
         update_viewport_consumers(store, host, view, driver)?;
     }
-    for key in keys {
-        let Some(object) = store.banks.get(&key) else {
-            continue;
-        };
-        if object.kind == Kind::Viewport {
+    let mut updates = Vec::new();
+    let result = (|| -> Result<()> {
+    for (key, object) in store.banks.range(start()..).take_while(|(key, _)| key.0 == view.id) {
+        if object.kind == Kind::Viewport || lower_only.is_some_and(|task| object.lower != Some(task)) {
             continue;
         }
         // Selecting a missing slider state zeros the frame wrapper. The
         // independent image-list entry retains its last nonzero pixels.
-        let image = object.control_image.clone().or_else(|| {
+        let image = object.control_image.as_ref().or_else(|| {
             (object.is_slider() && object.source.is_some())
                 .then(|| {
                     object
                         .projection
                         .as_ref()
-                        .map(|projection| projection.frame.clone())
+                        .map(|projection| &projection.frame)
                 })
                 .flatten()
         });
         let Some(image) = image else {
-            if let Some(object) = store.banks.get_mut(&key) {
-                object.projection = None;
+            if object.projection.is_some() {
+                updates.push((key.clone(), None));
             }
             continue;
         };
@@ -2059,22 +2049,33 @@ fn update_store(
         if let Some(plane) = &plane_name {
             apply_store_layer_clip(store, view.id, plane, &mut options);
         }
-        let projection = ControlProjection {
-            frame: image,
+        if object.projection.as_ref().is_some_and(|previous| {
+            previous.priority == object.priority && previous.list == object.list_override
+                && super::list_native::options_equal(&previous.options, &options)
+                && super::list_native::same_render_frame(&previous.frame, image)
+        }) {
+            continue;
+        }
+        updates.push((key.clone(), Some(ControlProjection {
+            frame: image.clone(),
             options,
             priority: object.priority,
             owner: key.0,
             list: object.list_override,
             name: key.1.clone(),
             bank: key.2,
-        };
+        })));
+    }
+    Ok(())
+    })();
+    for (key, projection) in updates {
         store
             .banks
             .get_mut(&key)
             .context("control projection bank disappeared")?
-            .projection = Some(projection);
+            .projection = projection;
     }
-    Ok(())
+    result
 }
 
 fn update_viewport_consumers(
@@ -2086,9 +2087,9 @@ fn update_viewport_consumers(
     // Each consumer's last successful bounds are retained across errors.
     let consumers: Vec<_> = store
         .consumers
-        .keys()
-        .filter(|(owner, _, _)| *owner == view.id)
-        .cloned()
+        .range((view.id, Vec::new(), i32::MIN)..)
+        .take_while(|(key, _)| key.0 == view.id)
+        .map(|(key, _)| key.clone())
         .collect();
     for key in consumers {
         let consumer = &store.consumers[&key];
@@ -2148,6 +2149,7 @@ fn prepare_control_source(
 ) -> Result<()> {
     if object.is_slider() {
         object.control_image = None;
+        object.scroll_pixels = Default::default();
         object.projection = None;
         object.source = None;
         object.source_bytes.clear();
@@ -2299,13 +2301,12 @@ fn prepare_slider(object: &mut Bank, reloaded: bool) -> Result<()> {
 pub(super) fn projections(
     data: &super::data_services::DataServices,
     owner: u32,
-) -> Vec<ControlProjection> {
+) -> impl Iterator<Item = &ControlProjection> {
     data.fes_controls
         .banks
-        .iter()
-        .filter(|((id, _, _), _)| *id == owner)
-        .filter_map(|(_, bank)| bank.projection.clone())
-        .collect()
+        .range((owner, Vec::new(), i32::MIN)..)
+        .take_while(move |((id, _, _), _)| *id == owner)
+        .filter_map(|(_, bank)| bank.projection.as_ref())
 }
 
 /// The text service can consume the same resolved viewport without sharing
@@ -2337,45 +2338,36 @@ pub(super) fn apply_layer_clip(
     apply_store_layer_clip(&data.fes_controls, owner, layer, options);
 }
 
+pub(super) fn layer_clip(data: &super::data_services::DataServices, owner: u32, layer: &str) -> Option<Rect> {
+    store_layer_clip(&data.fes_controls, owner, layer)
+}
+
+pub(super) fn intersect_layer_clip(options: &mut ImageDrawOptions, clip: Rect) {
+    options.clip = Some(options.clip.map_or(clip, |original| intersect_clip(original, clip)));
+}
+
 fn apply_store_layer_clip(
     store: &FesControlStore,
     owner: u32,
     layer: &str,
     options: &mut ImageDrawOptions,
 ) {
-    if let Some(consumer) = store
-        .consumers
-        .iter()
-        .find_map(|((id, _, bank), consumer)| {
-            (*id == owner
-                && (consumer.layer_key == layer
-                    || (*bank == 0 && format!("{}[0]", consumer.layer_key) == layer)))
-                .then_some(consumer)
-        })
-    {
-        if let Some(bounds) = lookup_viewport(store, owner, &consumer.reference).or(consumer.last) {
-            let clip = rect_from_bounds(bounds);
-            options.clip = Some(match options.clip {
-                Some(original) => intersect_clip(original, clip),
-                None => clip,
-            });
-        }
+    if let Some(clip) = store_layer_clip(store, owner, layer) {
+        intersect_layer_clip(options, clip);
     }
 }
 
-fn intersect_clip(left: Rect, right: Rect) -> Rect {
-    let x = i64::from(left.x).max(i64::from(right.x));
-    let y = i64::from(left.y).max(i64::from(right.y));
-    let end_x = (i64::from(left.x) + i64::from(left.width))
-        .min(i64::from(right.x) + i64::from(right.width));
-    let end_y = (i64::from(left.y) + i64::from(left.height))
-        .min(i64::from(right.y) + i64::from(right.height));
-    Rect::new(
-        x as i32,
-        y as i32,
-        (end_x - x).max(0) as u32,
-        (end_y - y).max(0) as u32,
-    )
+fn store_layer_clip(store: &FesControlStore, owner: u32, layer: &str) -> Option<Rect> {
+    let consumer = store
+        .consumers
+        .range((owner, Vec::new(), i32::MIN)..)
+        .take_while(|(key, _)| key.0 == owner)
+        .find_map(|((_, _, bank), consumer)| {
+            (consumer.layer_key == layer
+                || (*bank == 0 && layer.strip_suffix("[0]") == Some(consumer.layer_key.as_str())))
+                .then_some(consumer)
+        })?;
+    lookup_viewport(store, owner, &consumer.reference).or(consumer.last).map(rect_from_bounds)
 }
 
 pub(super) fn bind_viewport_consumer(
@@ -2627,18 +2619,23 @@ fn update_regions(host: &mut LoggingHost<'_>, object: &mut Bank, paused: u32) ->
         let Some(id) = id else {
             continue;
         };
+        let bounds = bounds.map(|value| value as u32);
         if let Some(region) = host
             .execution.input_task
             .regions
             .iter_mut()
             .find(|region| region.id() == id)
         {
-            region.words[3..7].copy_from_slice(&bounds.map(|value| value as u32));
-            region.words[8] = enabled;
-            if enabled == 0 {
-                region.words[7] = 0;
+            if region.words[3..7] != bounds || region.words[8] != enabled
+                || (enabled == 0 && region.words[7] != 0)
+            {
+                region.words[3..7].copy_from_slice(&bounds);
+                region.words[8] = enabled;
+                if enabled == 0 {
+                    region.words[7] = 0;
+                }
+                host.mark_input_geometry_dirty();
             }
-            host.mark_input_geometry_dirty();
         } else {
             if !object.initial_region {
                 // A rectangle/enable update still invalidates input's cached
@@ -2649,19 +2646,19 @@ fn update_regions(host: &mut LoggingHost<'_>, object: &mut Bank, paused: u32) ->
                 bail!("control input region limit exceeded");
             }
             let mut words = [0; 15];
+            let priority = priority.wrapping_add(index as i32);
             words[0] = id;
-            words[1] = priority.wrapping_add(index as i32) as u32;
+            words[1] = priority as u32;
             words[2] = 7;
-            words[3..7].copy_from_slice(&bounds.map(|value| value as u32));
+            words[3..7].copy_from_slice(&bounds);
             words[8] = enabled;
             words[9] = 1;
             words[14] = 1;
-            host.execution.input_task.regions.push(InputRegionState { words });
+            let regions = &mut host.execution.input_task.regions;
+            regions.push(InputRegionState { words });
+            regions.sort_by_key(|region| std::cmp::Reverse(region.words[1] as i32));
         }
     }
-    host.execution.input_task
-        .regions
-        .sort_by_key(|region| std::cmp::Reverse(region.words[1] as i32));
     object.initial_region = false;
     Ok(())
 }
@@ -2723,25 +2720,61 @@ pub(super) fn metadata_reference(bytes: &[u8], _encoding: ScriptTextEncoding) ->
     })
 }
 
+type FrameBounds = ([i32; 2], [i32; 2]);
+type HgDirectory = BTreeMap<u32, FrameBounds>;
+
+#[derive(Default)]
+pub(super) struct HgMetadataCache {
+    entries: std::cell::RefCell<VecDeque<(ResourceStamp, HgDirectory)>>,
+}
+
 pub(super) fn read_metadata(
     host: &LoggingHost<'_>,
     reference: &MetadataReference,
-) -> RuntimeResult<Option<([i32; 2], [i32; 2])>> {
+) -> RuntimeResult<Option<FrameBounds>> {
     let result = (|| -> Result<_> {
         let name = expand_resource_name(host, &reference.name)?;
-        let bytes = optional_image(host, &name)?;
-        let Some(bytes) = bytes else { return Ok(None) };
+        let Some(candidate) = optional_image_candidate(host, &name)? else { return Ok(None) };
+        let stamp = ResourceStamp::observe(candidate);
+        let mut cache = host.data_services.fes_hg_metadata.entries.borrow_mut();
+        if let Some(directory) = stamp.as_ref().and_then(|stamp| {
+            cache.iter().find_map(|(cached, directory)| (stamp == cached).then_some(directory))
+        }) {
+            return Ok(directory.get(&reference.frame).copied());
+        }
+        let Some(bytes) = host.resources.read_candidate_bounded(candidate, MAX_IMAGE as usize)? else {
+            bail!("FES control image resource exceeds 64 MiB");
+        };
         let image = HgFile::parse(&bytes)?;
-        Ok(image
-            .frames
-            .iter()
-            .find(|frame| frame.id == reference.frame)
-            .map(|frame| (frame.offset, [frame.width as i32, frame.height as i32])))
+        let bounds = |frame: &cs2_formats::hg::HgFrame| {
+            (frame.offset, [frame.width as i32, frame.height as i32])
+        };
+        let result = image.frames.iter().find(|frame| frame.id == reference.frame).map(bounds);
+        if image.frames.len() <= 8192
+            && let Some(stamp) = stamp.filter(|stamp| ResourceStamp::observe(candidate).as_ref() == Some(stamp))
+        {
+            let mut directory = HgDirectory::new();
+            for frame in &image.frames {
+                directory.entry(frame.id).or_insert_with(|| bounds(frame));
+            }
+            if cache.len() == 32 { cache.pop_front(); }
+            cache.push_back((stamp, directory));
+        }
+        Ok(result)
     })();
     result.map_err(|error| RuntimeError::Host(error.to_string()))
 }
 
 fn optional_image(host: &LoggingHost<'_>, name: &[u8]) -> Result<Option<std::sync::Arc<Vec<u8>>>> {
+    let Some(candidate) = optional_image_candidate(host, name)? else { return Ok(None) };
+    let bytes = host.read_encoded_image_candidate(candidate)?;
+    if bytes.len() as u64 > MAX_IMAGE {
+        bail!("FES control image resource exceeds 64 MiB");
+    }
+    Ok(Some(bytes))
+}
+
+fn optional_image_candidate<'a>(host: &'a LoggingHost<'_>, name: &[u8]) -> Result<Option<&'a cs2_runtime::ResourceCandidate>> {
     if name.is_empty() {
         return Ok(None);
     }
@@ -2754,11 +2787,7 @@ fn optional_image(host: &LoggingHost<'_>, name: &[u8]) -> Result<Option<std::syn
             if resource.size > MAX_IMAGE {
                 bail!("FES control image resource exceeds 64 MiB");
             }
-            let bytes = host.read_encoded_image_candidate(resource)?;
-            if bytes.len() as u64 > MAX_IMAGE {
-                bail!("FES control image resource exceeds 64 MiB");
-            }
-            return Ok(Some(bytes));
+            return Ok(Some(resource));
         }
     }
     Ok(None)
@@ -3116,22 +3145,7 @@ fn eval_optional(
 }
 
 fn split_target(bytes: &[u8], encoding: ScriptTextEncoding) -> Result<(&[u8], Option<&[u8]>)> {
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'[' {
-            if !bytes.ends_with(b"]") {
-                bail!("control target bank is not closed");
-            }
-            return Ok((&bytes[..index], Some(&bytes[index + 1..bytes.len() - 1])));
-        }
-        let lead = match encoding {
-            ScriptTextEncoding::Cp932 => matches!(bytes[index], 0x81..=0x9f | 0xe0..=0xfc),
-            ScriptTextEncoding::Gbk => matches!(bytes[index], 0x81..=0xfe),
-            ScriptTextEncoding::Utf8 => false,
-        };
-        index += if lead { 2 } else { 1 };
-    }
-    Ok((bytes, None))
+    super::fes_common::split_target(bytes, Some(encoding), "control target bank is not closed")
 }
 
 fn runtime_name(name: &[u8], bank: i32, encoding: ScriptTextEncoding) -> Result<String> {
@@ -3144,16 +3158,7 @@ fn runtime_name(name: &[u8], bank: i32, encoding: ScriptTextEncoding) -> Result<
 }
 
 fn decode(bytes: &[u8], encoding: ScriptTextEncoding) -> Result<String> {
-    let codec = match encoding {
-        ScriptTextEncoding::Cp932 => encoding_rs::SHIFT_JIS,
-        ScriptTextEncoding::Gbk => encoding_rs::GBK,
-        ScriptTextEncoding::Utf8 => encoding_rs::UTF_8,
-    };
-    let (text, failed) = codec.decode_without_bom_handling(bytes);
-    if failed {
-        bail!("control name is invalid in the explicitly selected script encoding");
-    }
-    Ok(text.into_owned())
+    super::fes_common::decode_name(bytes, encoding, "control name is invalid in the explicitly selected script encoding")
 }
 
 fn bounded(bytes: &[u8], maximum: usize) -> Result<()> {

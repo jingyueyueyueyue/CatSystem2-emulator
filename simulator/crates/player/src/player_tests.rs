@@ -83,6 +83,41 @@
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    #[test]
+    fn unchanged_stateless_planes_keep_the_completed_revision() -> Result<()> {
+        let temp = TempDir::new();
+        let mut player = HeadlessPlayer::open_with_save_root(&temp.0, temp.0.join("profile"))?;
+        player.capture_script_evidence = false;
+        player.canvas = Canvas::new(8, 4)?;
+        player.graphics_canvas = Canvas::new(8, 4)?;
+        let mut plane = SceneNode::new(91, 2, 0, "foreground".into());
+        plane.initialized = true;
+        plane.visible = true;
+        plane.size = [2.0, 4.0];
+        plane.color = 0xffff_0000;
+        player.scene_nodes.insert(plane.id, plane);
+
+        assert!(player.render_scene()?);
+        let revision = player.stable_frame_revision();
+        assert!(revision.is_some());
+        assert_eq!(player.canvas.pixel(0, 0)?, Color::rgb(255, 0, 0));
+        let pixels = player.canvas.content_revision();
+        assert!(player.render_scene()?);
+        assert_eq!(player.stable_frame_revision(), revision);
+        assert_eq!(player.canvas.content_revision(), pixels);
+
+        player.scene_nodes.get_mut(&91).unwrap().position[0] = 4.0;
+        assert!(player.render_scene()?);
+        assert_ne!(player.stable_frame_revision(), revision);
+        assert_eq!(player.canvas.pixel(0, 0)?, Color::rgb(0, 0, 0));
+        assert_eq!(player.canvas.pixel(4, 0)?, Color::rgb(255, 0, 0));
+
+        player.data_services.frame_capture.enabled = 1;
+        assert!(player.render_scene()?);
+        assert_eq!(player.stable_frame_revision(), None);
+        Ok(())
+    }
+
     #[cfg(all(windows, feature = "gpu-raster"))]
     #[test]
     fn scene_readback_failure_retains_completed_canvas_and_allows_next_frame() -> Result<()> {
@@ -276,7 +311,7 @@
     fn async_audio_independent_tasks_complete_without_global_barrier() {
         let (_temp, mut player, root_completion) = gated_audio_player(AudioChannel::SoundEffect);
         let child = player.with_host(|host| Ok(host.create_unloaded_ordinary_task(0, b"")?)).unwrap();
-        let mut code = player.vm.as_ref().unwrap().program().unwrap().code.to_vec();
+        let mut code = player.vm.as_ref().unwrap().program().unwrap().code().to_vec();
         code[2..6].copy_from_slice(&7u32.to_le_bytes());
         player.register_task_vm(child, Vm::from_program(KcsProgram::from_code(&code, vec![0; 256], 64).unwrap()).unwrap()).unwrap();
         let (completion, gate) = std::sync::mpsc::channel();
@@ -544,6 +579,74 @@
     }
 
     #[test]
+    fn async_backlog_import_preserves_order_limit_and_error_prefix() -> Result<()> {
+        let root = TempDir::new();
+        fs::create_dir(root.0.join("scene"))?;
+        fs::write(root.0.join("startup.xml"), concat!(
+            "<?xml version='1.0' encoding='UTF-8'?>",
+            "<document><INT><int00><name>scene</name><int>scene.int</int>",
+            "<dir>scene</dir><ext>cst</ext></int00></INT></document>"
+        ))?;
+        let mut history = Vec::new();
+        for (index, line) in [b"first", b"again", b"third", b"fourx", b"fifth", b"sixth", b"error"]
+            .into_iter().enumerate()
+        {
+            let name = format!("row{index}.cst");
+            let mut encoded = packed_cst(&[vec![(0x20, line), (2, b"")]]);
+            if index == 6 {
+                encoded[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
+            }
+            fs::write(root.0.join("scene").join(&name), encoded)?;
+            let mut field = [0; 32];
+            field[..name.len()].copy_from_slice(name.as_bytes());
+            history.push(CstRegistration {
+                name: field, value: 2, attachments: Vec::new(), data: Vec::new(),
+            });
+        }
+        let mut player = HeadlessPlayer::open_with_save_root(&root.0, root.0.join("profile"))?;
+        let compare = |player: &mut HeadlessPlayer, asynchronous: bool| -> Result<_> {
+            let mut vm = Vm::new();
+            vm.bind_external(vec![0; 4096])?;
+            player.with_host(|host| {
+                let NativeReturn::Value(context) = host.call(323, &[], &mut vm)? else {
+                    anyhow::bail!("missing CST context");
+                };
+                host.storage.cst_contexts.get_mut(&context).unwrap().history = history.clone();
+                let NativeReturn::Value(backlog) = host.call(696, &[], &mut vm)? else {
+                    anyhow::bail!("missing backlog");
+                };
+                host.storage.backlogs.get_mut(&backlog).unwrap().set_limit(5);
+                let args = [backlog, context, 0x8000_0000, 0x8000_0000]
+                    .iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<_>>();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let mut retries = 0;
+                let failure = loop {
+                    match host.call(699, &args, &mut vm) {
+                        Ok(NativeReturn::Retry) => {
+                            retries += 1;
+                            anyhow::ensure!(std::time::Instant::now() < deadline, "history import stalled");
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        Ok(result) => anyhow::bail!("expected bad scene failure, got {result:?}"),
+                        Err(error) => break error.to_string(),
+                    }
+                };
+                assert!(failure.contains("backlog CST resource is malformed"), "{failure}");
+                assert!(if asynchronous { retries >= 2 } else { retries == 0 });
+                assert!(host.data_services.backlog_imports.is_empty());
+                let backlog = &host.storage.backlogs[&backlog];
+                assert_eq!(backlog.sources().first().map(Vec::as_slice), Some(b"row2.cst".as_slice()));
+                assert_eq!(backlog.sources().last().map(Vec::as_slice), Some(b"row5.cst".as_slice()));
+                Ok(backlog.serialize()?)
+            })
+        };
+        let synchronous = compare(&mut player, false)?;
+        player.enable_host_async_images();
+        assert_eq!(synchronous, compare(&mut player, true)?);
+        Ok(())
+    }
+
+    #[test]
     fn cst_language_modes_choose_valid_scenes_with_preload() -> Result<()> {
         use cs2_runtime::resource_router::GameLanguage;
 
@@ -593,12 +696,12 @@
                 host.call(436, &[], &mut vm)?;
                 let cached = host.data_services.ordinary.cached_resource_with_source("scene.int/opening.cst")
                     .context("expected preloaded scene")?;
-                assert_eq!(cached.bytes, translated);
+                assert_eq!(cached.bytes.as_slice(), translated);
 
                 let expected = if language == GameLanguage::Japanese { &original } else { &translated };
                 for name in [b"opening".as_slice(), b"scene.int/opening.cst"] {
                     let (_, scene) = host.cst_resource_with_source(b"scene", name)?.context("scene is missing")?;
-                    assert_eq!(&scene.bytes, expected);
+                    assert_eq!(scene.bytes.as_slice(), expected.as_slice());
                     assert_eq!(host.cst_scene_encoding_override(&scene), (language != GameLanguage::Japanese)
                         .then_some(ScriptTextEncoding::Gbk));
                 }
@@ -608,7 +711,7 @@
                     (b"scene\\extra.cst", &original_text),
                 ] {
                     let (_, scene) = host.cst_resource_with_source(b"scene", name)?.context("scene is missing")?;
-                    assert_eq!(&scene.bytes, expected);
+                    assert_eq!(scene.bytes.as_slice(), expected.as_slice());
                     assert_eq!(host.cst_scene_encoding_override(&scene), None);
                 }
                 Ok(())
@@ -637,7 +740,7 @@
                 host.call(436, &[], &mut vm)?;
                 let cached = host.data_services.ordinary.cached_resource_with_source("scene.int/opening.cst")
                     .context("expected preloaded scene")?;
-                assert_eq!(&cached.bytes, invalid_loose);
+                assert_eq!(cached.bytes.as_slice(), invalid_loose);
                 for (name, expected) in [(b"opening.cst".as_slice(), &original), (b"official.cst", &update)] {
                     let (_, scene) = host.cst_resource(b"scene", name)?.context("fallback is missing")?;
                     assert_eq!(&scene, expected);
@@ -787,7 +890,7 @@
         let mut current_parameter = 0;
         let mut string_values = BTreeMap::new();
         let mut next_task_id = 1;
-        let mut task_parents = BTreeMap::new();
+        let mut task_parents = native_tasks::TaskParentLinks::default();
         let mut scene_nodes = BTreeMap::new();
         let mut image_handles = BTreeMap::new();
         let script_replacements = BTreeMap::new();
@@ -799,7 +902,7 @@
         let mut motion_snapshots = BTreeMap::new();
         let mut message_wait_address = None;
         let mut audio_host =
-            OggAudioHost::new(|_| Err(RuntimeError::Host("unexpected audio resolution".into())));
+            DesktopAudioHost::new(|_| Err(RuntimeError::Host("unexpected audio resolution".into())));
         let mut sound_channels = BTreeMap::new();
         let mut script_random = ScriptRandom::default();
         let mut vm = Vm::new();
@@ -1290,7 +1393,7 @@
         let mut current_parameter = 0;
         let mut string_values = BTreeMap::new();
         let mut next_task_id = 1;
-        let mut task_parents = BTreeMap::new();
+        let mut task_parents = native_tasks::TaskParentLinks::default();
         let mut scene_nodes = BTreeMap::new();
         let mut image_handles = BTreeMap::new();
         let script_replacements = BTreeMap::new();
@@ -1302,7 +1405,7 @@
         let mut motion_snapshots = BTreeMap::new();
         let mut message_wait_address = None;
         let mut audio_host =
-            OggAudioHost::new(|_| Err(RuntimeError::Host("unexpected audio resolution".into())));
+            DesktopAudioHost::new(|_| Err(RuntimeError::Host("unexpected audio resolution".into())));
         let mut sound_channels = BTreeMap::new();
         let mut script_random = ScriptRandom::default();
         let mut vm =
@@ -1961,3 +2064,6 @@
         let error = player.load_entry("data.bin").unwrap_err().to_string();
         assert!(error.contains("not a supported KCS/CST/FES"));
     }
+
+#[path = "player_tests_native_constants.rs"]
+mod native_constants;

@@ -64,17 +64,9 @@ pub(super) struct Family {
 }
 
 impl Family {
-    pub(super) fn uses_family(pe: &cs2_runtime::particle_plugin_pe::ParticlePluginPe<'_>, sha256: &str) -> bool {
-        Self::identify(pe, sha256).is_some()
-    }
-
-    pub(super) fn load(pe: &cs2_runtime::particle_plugin_pe::ParticlePluginPe<'_>, sha256: &str,
-        count: u32, image: [f32; 2]) -> Result<Option<Self>> {
-        let Some(profile) = Self::identify(pe, sha256) else { return Ok(None); };
-        Self::new(profile, count, image).map(Some)
-    }
-
-    fn identify(pe: &cs2_runtime::particle_plugin_pe::ParticlePluginPe<'_>, sha256: &str) -> Option<profiles::Profile> {
+    pub(super) fn identify<'a>(
+        pe: &cs2_runtime::particle_plugin_pe::ParticlePluginPe<'_>, sha256: impl FnOnce() -> &'a str,
+    ) -> Option<profiles::Profile> {
         use super::plugin_layout::{self, DarkField};
 
         if plugin_layout::is_sakura(pe) {
@@ -93,11 +85,11 @@ impl Family {
         } else if let Some(effect) = plugin_layout::sprite_effect(pe) {
             Some(profiles::Profile { sha256: "", model: Model::Sprite(effect) })
         } else {
-            profiles::identify(sha256).copied()
+            profiles::identify(sha256()).copied()
         }
     }
 
-    fn new(profile: profiles::Profile, count: u32, image: [f32;2]) -> Result<Self> {
+    pub(super) fn new(profile: profiles::Profile, count: u32, image: [f32;2]) -> Result<Self> {
         if matches!(profile.model,Model::Path(profiles::PathProfile {kind:profiles::PathKind::Star|profiles::PathKind::StarLegacy,..}))
             && count/7>1 && count/(count/7)>7 {
             return Err(super::super::native_state_error("star emitter count exceeds the recovered seven-color table"));

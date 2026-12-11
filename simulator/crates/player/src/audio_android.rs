@@ -112,10 +112,7 @@ struct Pending {
     offset: usize,
 }
 
-enum StagedDevice {
-    Open,
-    Started(i32),
-}
+
 
 pub(crate) struct Output {
     stream: Option<NonNull<AAudioStream>>,
@@ -137,7 +134,7 @@ pub(crate) struct Output {
     startup_padding: VecDeque<Range<u64>>,
     // The first positive program-frame counter may arrive after PLAY's ack.
     first_consumption: Option<(crate::perf_detail::audio::Shared, u64, &'static str)>,
-    staged_device: Option<StagedDevice>,
+    staged_device: bool,
     paused: bool,
     started: bool,
     failed: Option<String>,
@@ -206,7 +203,7 @@ impl Output {
             consumed_padding: 0,
             startup_padding: VecDeque::new(),
             first_consumption: None,
-            staged_device: None,
+            staged_device: false,
             paused: true,
             started: false,
             failed: None,
@@ -295,7 +292,7 @@ impl Output {
         if let Some(stream) = self.stream.take() {
             // A disconnected stream still owns its final frame counters.
             // Keep the last confirmed cursor if the driver cannot return them.
-            if self.staged_device.is_none() { let _ = self.read_counters(stream); }
+            if !self.staged_device { let _ = self.read_counters(stream); }
             let closed = unsafe { AAudioStream_close(stream.as_ptr()) };
             if closed != OK && closed != ERROR_DISCONNECTED {
                 return Err(self.device_error("close disconnected output", closed));
@@ -332,7 +329,7 @@ impl Output {
     /// Nonblocking writes may consume only a prefix. Keep that exact cursor;
     /// never report false after accepting samples or repeat a written prefix.
     fn pump(&mut self) -> RuntimeResult<()> {
-        if self.staged_device.is_some() {
+        if self.staged_device {
             // Program PCM remains private until activation validates the
             // silent device's origin and allows the first real write.
             return Ok(());
@@ -371,7 +368,7 @@ impl Output {
     }
 
     fn counters(&mut self) -> RuntimeResult<(u64, u64)> {
-        if self.staged_device.is_some() {
+        if self.staged_device {
             return Ok((0, 0));
         }
         let stream = self.validate_device()?;
@@ -458,27 +455,8 @@ impl Output {
 
     fn start(&mut self, acknowledge: &mut dyn FnMut() -> bool) -> RuntimeResult<bool> {
         let mut route = if self.started { "resume" } else { "cold" };
-        if let Some(staged) = self.staged_device.take() {
-            if let StagedDevice::Started(xruns) = staged
-                && self.can_activate_standby(xruns)
-            {
-                self.observe_start(0, "started");
-                self.pump()?;
-                let stream = self.validate_device()?;
-                if unsafe { AAudioStream_getXRunCount(stream.as_ptr()) } != xruns {
-                    // Programming PCM has already been offered. Restarting
-                    // it could duplicate an audible prefix, and the lost
-                    // device origin can no longer prove exact progress.
-                    let cause = "AAudio standby lost its device clock during activation".to_owned();
-                    self.failed = Some(cause.clone());
-                    return Err(cs2_runtime::RuntimeError::AudioStartTimeout(cause));
-                }
-                if !acknowledge() { return Ok(false); }
-                self.wait_state(STARTED, Some(0))?;
-                self.paused = false;
-                return Ok(true);
-            }
-            if !matches!(staged, StagedDevice::Open) || !self.can_activate_opened() {
+        if std::mem::take(&mut self.staged_device) {
+            if !self.can_activate_opened() {
                 // No program PCM has reached the expired or disconnected
                 // standby. Transfer the exact staged PCM to a fresh device.
                 let mut fresh = Self::open_pcm(self.rate, self.channels)?;
@@ -695,7 +673,7 @@ impl Output {
             return self.start(&mut || true).map(|_| ());
         }
         self.first_consumption = None;
-        if self.staged_device.is_some() { return Ok(()); }
+        if self.staged_device { return Ok(()); }
         let stream = self.validate_device()?;
         if self.paused {
             return Ok(());

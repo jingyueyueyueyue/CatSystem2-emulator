@@ -1,8 +1,9 @@
 //! PLANE movie commands and ordinary-native adapters. No reference implementation is linked.
 use crate::movie_native::record_host_error;
-use crate::movie_plane::{PlaneCamera, PlaneMovieKind};
+use crate::movie_plane::{PendingPlaneLoad, PlaneCamera, PlaneLoadPhase, PlaneMovieKind};
 use crate::{LoggingHost, expand_kcs_format, native_state_error, read_f32_matrix, read_u32};
 use cs2_renderer::{BlendMode, Rect};
+use cs2_runtime::{MovieHost, MovieLoadResult, MovieRequest, TaskCommand};
 use cs2_script::{NativeReturn, Vm};
 
 #[path = "movie_plane_commands.rs"]
@@ -370,6 +371,7 @@ impl LoggingHost<'_> {
     pub(super) fn release_movie_plane_target(&mut self, target: u32) -> cs2_script::Result<()> {
         let events = &mut *self.observation.events;
         if let Some(host) = self.media.movie_host.as_deref_mut() {
+            host.planes.pending_loads.remove(&target);
             if let Some(handle) = host.plane_target_handle(target) {
                 self.media.movie_resources.remove(&handle);
                 self.media.movie_playbacks.remove(&handle);
@@ -392,21 +394,16 @@ impl LoggingHost<'_> {
 
     pub(super) fn load_movie_plane_name(
         &mut self,
-        target: u32,
+        command: TaskCommand,
         kind: PlaneMovieKind,
         name: &str,
         at: [f32; 3],
-    ) -> cs2_script::Result<()> {
-        self.record_movie_plane_command(
-            target,
-            if kind == PlaneMovieKind::Movie {
-                43
-            } else {
-                44
-            },
-        );
+    ) -> cs2_script::Result<bool> {
+        let target = command.target as u32;
+        let owner = self.execution.current_task_id;
+        let asynchronous = self.async_image_records();
         let Some(node) = self.scene.scene_nodes.get(&target) else {
-            return Ok(());
+            return Ok(true);
         };
         if node.kind != 2 {
             return Err(native_state_error(
@@ -419,10 +416,52 @@ impl LoggingHost<'_> {
             .message_task_state(target)
             .is_some_and(|(_, deleted, _)| deleted != 0)
         {
-            return Ok(());
+            return Ok(true);
+        }
+        let pending = self.media.movie_host.as_deref_mut()
+            .and_then(|host| host.planes.pending_loads.remove(&target));
+        if let Some(mut pending) = pending {
+            let events = &mut *self.observation.events;
+            let host = self.media.movie_host.as_deref_mut()
+                .ok_or_else(|| native_state_error("PLANE movie lost its host"))?;
+            if pending.owner != owner || pending.command != command {
+                host.planes.pending_loads.insert(target, pending);
+                return Ok(false);
+            }
+            match &mut pending.phase {
+                PlaneLoadPhase::Release(handle) => {
+                    if host.is_plane_movie(*handle) && !host.movie_player_mut(*handle).poll_unload() {
+                        host.planes.pending_loads.insert(target, pending);
+                        return Ok(false);
+                    }
+                }
+                PlaneLoadPhase::Probe { player, ticket, .. } => {
+                    let result = player.poll_load(ticket).map_err(|cause| record_host_error(events, cause))?;
+                    let Some(result) = result else {
+                        host.planes.pending_loads.insert(target, pending);
+                        return Ok(false);
+                    };
+                    let PlaneLoadPhase::Probe { resource, player, .. } = pending.phase else {
+                        return Err(native_state_error("PLANE movie probe lost its continuation"));
+                    };
+                    return self.commit_loaded_movie_plane(target, kind, resource, at, player, result);
+                }
+            }
+        } else {
+            self.record_movie_plane_command(target, command.code);
+            if asynchronous && let Some(host) = self.media.movie_host.as_deref_mut()
+                && let Some(handle) = host.plane_target_handle(target)
+                && host.movie_player_mut(handle).begin_unload()
+            {
+                host.planes.pending_loads.insert(target, PendingPlaneLoad {
+                    owner, command, phase: PlaneLoadPhase::Release(handle),
+                });
+                return Ok(false);
+            }
         }
         self.release_movie_plane_target(target)?;
-        self.scene.scene_nodes.get_mut(&target).unwrap().initialized = false;
+        self.scene.scene_nodes.get_mut(&target)
+            .ok_or_else(|| native_state_error("movie target disappeared before load"))?.initialized = false;
         let category: &[u8] = if kind == PlaneMovieKind::Movie {
             b"movie"
         } else {
@@ -435,34 +474,52 @@ impl LoggingHost<'_> {
         };
         let names = self.movie_resource_candidates(category, prefix, name)?;
         let Some(resource) = names.into_iter().next() else {
-            return Ok(());
+            return Ok(true);
         };
-        let handle = *self.storage.next_xml_handle;
-        let next = handle
-            .checked_add(1)
-            .filter(|_| handle != 0)
-            .ok_or_else(|| native_state_error("movie-plane resource handle space exhausted"))?;
         let events = &mut *self.observation.events;
         let host = self
             .media.movie_host
             .as_deref_mut()
             .ok_or_else(|| native_state_error("PLANE movie has no real movie host"))?;
-        let size = host
-            .load_plane(handle, target, kind, resource.clone(), at)
-            .map_err(|cause| record_host_error(events, cause))?;
-        if let Some(size) = size {
-            *self.storage.next_xml_handle = next;
-            self.media.movie_resources.insert(handle, resource);
-            let node = self.scene.scene_nodes.get_mut(&target).unwrap();
-            node.size = size;
-            node.position = [0.; 3];
-            node.scale = [1.; 3];
-            node.color = u32::MAX;
-            node.overlay_color = 0;
-            node.initialized = true;
-            node.visible = false; // Drawable is hidden until ordinary display command.
+        let Some(mut player) = host.prepare_plane_player(target, kind)
+            .map_err(|cause| record_host_error(events, cause))? else { return Ok(true) };
+        let request = MovieRequest { resource: resource.clone(), looped: false, muted: false };
+        if asynchronous {
+            let mut ticket = player.begin_load(request);
+            player.poll_load(&mut ticket).map_err(|cause| record_host_error(events, cause))?;
+            host.planes.pending_loads.insert(target, PendingPlaneLoad {
+                owner, command, phase: PlaneLoadPhase::Probe { resource, player: Box::new(player), ticket },
+            });
+            return Ok(false);
         }
-        Ok(())
+        let result = player.load(request).map_err(|cause| record_host_error(events, cause))?;
+        self.commit_loaded_movie_plane(target, kind, resource, at, Box::new(player), result)
+    }
+
+    fn commit_loaded_movie_plane(
+        &mut self, target: u32, kind: PlaneMovieKind, resource: String, at: [f32; 3],
+        player: Box<crate::movie::MpegMovieHost>, result: MovieLoadResult,
+    ) -> cs2_script::Result<bool> {
+        let MovieLoadResult::Ready(metadata) = result else { return Ok(true) };
+        let handle = *self.storage.next_xml_handle;
+        let next = handle.checked_add(1).filter(|_| handle != 0)
+            .ok_or_else(|| native_state_error("movie-plane resource handle space exhausted"))?;
+        let node = self.scene.scene_nodes.get_mut(&target)
+            .ok_or_else(|| native_state_error("movie target disappeared before registration"))?;
+        let host = self.media.movie_host.as_deref_mut()
+            .ok_or_else(|| native_state_error("PLANE movie lost its host"))?;
+        host.synchronize_idle_host_pause(&player);
+        node.size = host.install_plane_movie(handle, target, kind, at, player, metadata)
+            .map_err(|cause| record_host_error(self.observation.events, cause))?;
+        *self.storage.next_xml_handle = next;
+        self.media.movie_resources.insert(handle, resource);
+        node.position = [0.; 3];
+        node.scale = [1.; 3];
+        node.color = u32::MAX;
+        node.overlay_color = 0;
+        node.initialized = true;
+        node.visible = false; // Drawable is hidden until ordinary display command.
+        Ok(true)
     }
 
     fn record_movie_plane_command(&mut self, target: u32, command: u32) {

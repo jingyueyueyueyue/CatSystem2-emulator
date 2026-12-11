@@ -222,6 +222,34 @@ fn recover(sample: Option<MapSample>) {
 
 #[cfg(target_os = "android")]
 impl Raster {
+    pub(super) fn apply_android_cache_budget(&mut self, bytes: usize, severe: bool) {
+        let sources = (bytes / 4).min(super::SOURCE_CACHE_BYTES);
+        self.native.set_cache_budget(sources, bytes / 2, severe);
+        if severe || sources < self.source_cache_budget && self.source_bytes > sources {
+            self.bindings.clear();
+            while self.source_bytes > sources {
+                let Some(source) = self.sources.pop_front() else { break; };
+                self.source_bytes -= source.bytes;
+            }
+        }
+        self.source_cache_budget = sources;
+        if severe {
+            self.discard_atlas();
+            self.uploads = Default::default();
+            self.trim_android_work_caches(0);
+        }
+    }
+
+    fn trim_android_work_caches(&mut self, retained_spares: usize) {
+        if let Some(effekseer) = &mut self.effekseer { effekseer.trim(); }
+        // Published frames lease their buffers independently of these caches.
+        self.model_mesh = None;
+        self.spares.truncate(retained_spares);
+        self.packed_bridge_buffers.trim();
+        if let Some(emote) = &mut self.emote { emote.trim_android_caches(); }
+        let _ = self.device.poll(wgpu::PollType::Poll);
+    }
+
     fn maintain_android_memory(&mut self, sample: Option<MapSample>) -> bool {
         let action = self.memory.observe(sample, Instant::now());
         if action == MaintenanceAction::None { return false; }
@@ -229,16 +257,10 @@ impl Raster {
         let Ok(maps) = sample.maps else { return false; };
         self.bindings.clear();
         self.native.trim();
-        if let Some(effekseer) = &mut self.effekseer { effekseer.trim(); }
-        // Immutable published model frames own their output buffer; cached
-        // geometry/depth can be released independently under VMA pressure.
-        self.model_mesh=None;
         for _ in 0..(self.sources.len() / 2).min(16) {
             if let Some(source) = self.sources.pop_front() { self.source_bytes -= source.bytes; }
         }
-        self.spares.truncate(2);
-        if let Some(emote) = &mut self.emote { emote.trim_android_caches(); }
-        let _ = self.device.poll(wgpu::PollType::Poll);
+        self.trim_android_work_caches(2);
         report(&format!("memory_reclaim maps_sampled={maps} age_us={} retired={}",
             sample.completed_at.elapsed().as_micros(), self.memory.retired));
         if action != MaintenanceAction::Retire { return false; }

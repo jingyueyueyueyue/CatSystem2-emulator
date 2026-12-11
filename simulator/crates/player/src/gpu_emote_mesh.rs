@@ -7,8 +7,10 @@ use crate::perf_detail::emote_gpu_encode_elapsed;
 const OVERLAP_BINS: usize = 32;
 const MAX_BATCH_RUNS: usize = 128;
 const MAX_BATCHED_POSES: usize = 4;
+pub(super) const MAX_BATCHED_TINTS: usize = MAX_BATCHED_POSES;
 const MAX_IN_FLIGHT_MESH_BATCHES: usize = 4;
 const MAX_UPLOAD_SLOTS: usize = MAX_BATCHED_POSES * MAX_IN_FLIGHT_MESH_BATCHES;
+const MAX_REUSABLE_RASTERS: usize = 16;
 const MAX_BATCHED_POSE_UPLOAD: usize = 2 * 1024 * 1024;
 const SLOW_MESH_BATCH_PHASE: Duration = Duration::from_millis(8);
 const MAX_EXTRA_COVERAGE_BYTES: u64 = 16 * 1024 * 1024;
@@ -775,7 +777,10 @@ pub(super) struct MeshRaster {
     pub(super) coverage_stamp: u32,
     poses: u64,
     packed: Option<PackedMesh>,
+    payload: PackedPayload,
     index_cache: std::collections::VecDeque<(Arc<Vec<u32>>, wgpu::Buffer)>,
+    raster_cache: std::collections::VecDeque<IndexedRaster>,
+    composite_bindings: std::collections::VecDeque<MeshCompositeBinding>,
 }
 
 struct MeshUpload {
@@ -783,6 +788,15 @@ struct MeshUpload {
     vertices: wgpu::Buffer,
     prior_vertices: Vec<u32>,
     resident_geometry: Weak<IndexedGeometry>,
+}
+
+struct MeshCompositeBinding {
+    commands: wgpu::Buffer,
+    coverage: wgpu::TextureView,
+    output: Weak<wgpu::Buffer>,
+    output_bytes: u64,
+    stencil: wgpu::Buffer,
+    binding: wgpu::BindGroup,
 }
 
 struct PackedMesh {
@@ -1003,7 +1017,8 @@ fn mesh_submit_worker() -> Option<&'static mpsc::SyncSender<GpuSubmitWork>> {
 #[cfg(target_os = "android")]
 pub(super) fn android_async_submit_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| super::super::android_property(c"debug.cs2.emote_async", |value| value == b"1").unwrap_or(false))
+    *ENABLED.get_or_init(|| super::super::android_property(c"debug.cs2.emote_async", |value| value != b"0").unwrap_or(true))
+        && mesh_submit_worker().is_some()
 }
 
 pub(super) fn atlas_upload_enabled() -> bool {
@@ -1021,11 +1036,15 @@ pub(super) fn enqueue_atlas_upload(work: super::AtlasUploadWork) -> bool {
     mesh_submit_worker().is_some_and(|worker| worker.try_send(GpuSubmitWork::Atlas(work)).is_ok())
 }
 
-#[cfg(windows)]
 pub(super) fn mesh_async_encode_enabled() -> bool {
+    #[cfg(target_os = "android")]
+    return BACKGROUND_BATCH.get() && android_async_submit_enabled();
+    #[cfg(windows)]
+    {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("CS2_EMOTE_ASYNC_ENCODE").is_some_and(|value| value == "1"))
         && mesh_submit_worker().is_some()
+    }
 }
 
 #[derive(Debug)]
@@ -1076,6 +1095,19 @@ struct PackedPageCommands {
     offset: u32,
     dispatch: [u32; 2],
     first_run: u32,
+}
+
+#[derive(Debug)]
+pub(super) struct MeshTintCommands {
+    pub(super) pipeline: wgpu::ComputePipeline,
+    pub(super) binding: wgpu::BindGroup,
+    pub(super) size: [u32; 2],
+}
+
+impl MeshTintCommands {
+    fn record(&self, encoder: &mut wgpu::CommandEncoder) {
+        encode_fade(encoder, &self.pipeline, &self.binding, self.size);
+    }
 }
 
 impl MeshPoseCommands {
@@ -1178,8 +1210,7 @@ impl PackedPoseCommands {
 #[derive(Debug)]
 enum MeshBatchCommands {
     Recording(wgpu::CommandEncoder),
-    #[cfg(windows)]
-    Deferred { device: wgpu::Device, poses: Vec<MeshPoseCommands> },
+    Deferred { device: wgpu::Device, poses: Vec<MeshPoseCommands>, tints: Vec<MeshTintCommands> },
 }
 
 #[derive(Debug)]
@@ -1188,6 +1219,7 @@ struct MeshCommandBatch {
     outputs: Vec<Arc<wgpu::Buffer>>,
     uploads: u32,
     poses: usize,
+    tints: usize,
     coverage_passes: usize,
     coverage_raster_passes: usize,
     coverage_extra_bytes: u64,
@@ -1198,15 +1230,9 @@ struct MeshCommandBatch {
 
 impl MeshCommandBatch {
     fn new(device: &wgpu::Device, defer_recording: bool) -> Self {
-        #[cfg(windows)]
         let commands = if defer_recording {
-            MeshBatchCommands::Deferred { device: device.clone(), poses: Vec::new() }
+            MeshBatchCommands::Deferred { device: device.clone(), poses: Vec::new(), tints: Vec::new() }
         } else {
-            MeshBatchCommands::Recording(crate::gpu_raster::profiled_command_encoder(&device, &Default::default()))
-        };
-        #[cfg(not(windows))]
-        let commands = {
-            let _ = defer_recording;
             MeshBatchCommands::Recording(crate::gpu_raster::profiled_command_encoder(&device, &Default::default()))
         };
         Self {
@@ -1214,6 +1240,7 @@ impl MeshCommandBatch {
             outputs: Vec::new(),
             uploads: 0,
             poses: 0,
+            tints: 0,
             coverage_passes: 0,
             coverage_raster_passes: 0,
             coverage_extra_bytes: 0,
@@ -1226,7 +1253,6 @@ impl MeshCommandBatch {
     fn defer_recording(&self) -> bool {
         match &self.commands {
             MeshBatchCommands::Recording(_) => false,
-            #[cfg(windows)]
             MeshBatchCommands::Deferred { .. } => true,
         }
     }
@@ -1238,12 +1264,23 @@ impl MeshCommandBatch {
                 pose.record(encoder);
                 started.elapsed()
             }
-            #[cfg(windows)]
             MeshBatchCommands::Deferred { poses, .. } => {
                 poses.push(pose);
                 Duration::ZERO
             }
         }
+    }
+
+    fn record_tint(&mut self, tint: MeshTintCommands) {
+        match &mut self.commands {
+            MeshBatchCommands::Recording(encoder) => {
+                let started = Instant::now();
+                tint.record(encoder);
+                self.encode_time += started.elapsed();
+            }
+            MeshBatchCommands::Deferred { tints, .. } => tints.push(tint),
+        }
+        self.tints += 1;
     }
 
     fn submit(self, queue: &wgpu::Queue) -> (wgpu::SubmissionIndex, Duration, Duration) {
@@ -1256,11 +1293,11 @@ impl MeshCommandBatch {
         let deferred = self.defer_recording();
         let (encoder, record_time) = match self.commands {
             MeshBatchCommands::Recording(encoder) => (encoder, Duration::ZERO),
-            #[cfg(windows)]
-            MeshBatchCommands::Deferred { device, poses } => {
+            MeshBatchCommands::Deferred { device, poses, tints } => {
                 let started = Instant::now();
                 let mut encoder = crate::gpu_raster::profiled_command_encoder(&device, &Default::default());
                 for pose in poses { pose.record(&mut encoder); }
+                for tint in tints { tint.record(&mut encoder); }
                 (encoder, started.elapsed())
             }
         };
@@ -1286,8 +1323,8 @@ impl MeshCommandBatch {
             )));
         if self.sample_log || slow {
             report(&format!(
-                "emote_mesh_batch poses={} cpu_encode_us={} cpu_submit_us={} submits=1 cpu_record_us={} cpu_finish_us={} slow={} coverage_passes={} deferred_recording={} coverage_raster_passes={} coverage_compute_passes={} coverage_extra_bytes={}",
-                self.poses, (record_time_total + finish_time).as_micros(), submit_time.as_micros(),
+                "emote_mesh_batch poses={} tints={} cpu_encode_us={} cpu_submit_us={} submits=1 cpu_record_us={} cpu_finish_us={} slow={} coverage_passes={} deferred_recording={} coverage_raster_passes={} coverage_compute_passes={} coverage_extra_bytes={}",
+                self.poses, self.tints, (record_time_total + finish_time).as_micros(), submit_time.as_micros(),
                 record_time_total.as_micros(), finish_time.as_micros(), u32::from(slow), self.coverage_passes,
                 u32::from(deferred), self.coverage_raster_passes, self.coverage_passes, self.coverage_extra_bytes,
             ));
@@ -1351,6 +1388,20 @@ impl<F> MeshSubmission<F> {
 }
 
 impl MeshSubmission {
+    pub(super) fn record_tint(&self, source: &Arc<wgpu::Buffer>, output: &Arc<wgpu::Buffer>,
+        build: impl FnOnce(usize) -> MeshTintCommands,
+    ) -> bool {
+        let mut pending = self.lock_pending();
+        let Some(batch) = pending.batch.as_mut().filter(|batch| batch.tints < MAX_BATCHED_TINTS
+            && batch.outputs.iter().any(|buffer| Arc::ptr_eq(buffer, source))) else { return false; };
+        let tint = build(batch.tints);
+        batch.record_tint(tint);
+        // Both leases outlive recording and stay out of the reusable pools
+        // until the shared submission consumes these commands.
+        batch.outputs.push(output.clone());
+        true
+    }
+
     fn retire(&self, device: &wgpu::Device, wait: Duration) -> MeshPollOutcome {
         self.retire_with(wait, |submission, wait| gpu_submission_finished(device, submission, wait))
     }
@@ -1462,6 +1513,50 @@ struct MeshMaterial<'a> {
     stencil: Stencil,
     reference: u8,
     operation: Option<CpuStencilWrite>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RasterMaterial {
+    texture: usize,
+    opacity: u64,
+    stencil: Stencil,
+    reference: u8,
+    operation: Option<CpuStencilWrite>,
+}
+
+impl MeshMaterial<'_> {
+    fn raster_material(&self) -> RasterMaterial {
+        RasterMaterial {
+            texture: std::ptr::from_ref(self.texture) as usize, opacity: self.opacity.to_bits(),
+            stencil: self.stencil, reference: self.reference, operation: self.operation,
+        }
+    }
+}
+
+struct IndexedRaster {
+    model: Weak<CpuMotionModel>,
+    geometry: Weak<IndexedGeometry>,
+    coverage_mode: [bool; 2],
+    materials: Vec<RasterMaterial>,
+    frame: cs2_runtime::emote::EmoteFrameIdentity,
+}
+
+impl IndexedRaster {
+    fn reuse(&self, model: &Arc<CpuMotionModel>, geometry: &Arc<IndexedGeometry>,
+        materials: &[MeshMaterial<'_>], coverage_mode: [bool; 2],
+    ) -> Option<EmoteRasterFrame> {
+        // The model owns each texture. The geometry identity covers the viewport,
+        // exact XY/UV bits and primitive order, including mask runs.
+        if !std::ptr::eq(self.model.as_ptr(), Arc::as_ptr(model))
+            || !std::ptr::eq(self.geometry.as_ptr(), Arc::as_ptr(geometry))
+            || self.coverage_mode != coverage_mode
+            || !self.materials.iter().copied()
+                .eq(geometry.active_draws().map(|index| materials[index].raster_material()))
+        {
+            return None;
+        }
+        self.frame.upgrade().filter(EmoteRasterFrame::is_valid)
+    }
 }
 
 impl MeshRaster {
@@ -1582,8 +1677,20 @@ impl MeshRaster {
             uploads: vec![MeshUpload::new(device)], submission: Arc::default(),
             geometry: GeometryCache::default(), geometry_upload_bytes: 0, encoding_counts: [0; 3],
             coverage: None, coverage_region_width: 0, coverage_stamp: 0, poses: 0,
-            packed, index_cache: Default::default(),
+            packed, index_cache: Default::default(), raster_cache: Default::default(),
+            payload: PackedPayload::default(),
+            composite_bindings: Default::default(),
         })
+    }
+
+    pub(super) fn evict_atlas_bindings(&mut self, view: &wgpu::TextureView) {
+        if let Some(packed) = &mut self.packed {
+            packed.atlas_bindings.retain(|(views, _)| !views.contains(view));
+        }
+    }
+
+    pub(super) fn prune_output_bindings(&mut self) {
+        self.composite_bindings.retain(|entry| entry.output.strong_count() != 0);
     }
 
     pub(super) fn ensure_coverage(&mut self, device: &wgpu::Device, width: u32, height: u32, limit: u32, pair: bool) -> bool {
@@ -1614,6 +1721,7 @@ impl MeshRaster {
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
+        self.composite_bindings.clear();
         self.coverage_region_width = padded_width;
         self.coverage = Some((texture, view));
         true
@@ -1669,6 +1777,7 @@ impl MeshUpload {
     }
 }
 
+#[derive(Default)]
 struct PackedPayload {
     words: Vec<u32>,
     offsets: Vec<u32>,
@@ -1677,17 +1786,33 @@ struct PackedPayload {
 }
 
 impl PackedPayload {
-    fn new(
-        plan: &PackedCoverage, runs: &[(usize, &IndexedRun)], materials: &[(&MeshMaterial<'_>, &IndexedDraw)],
+    fn encode(
+        &mut self, plan: &PackedCoverage, runs: &[(usize, &IndexedRun)], materials: &[(&MeshMaterial<'_>, &IndexedDraw)],
         atlas_indices: &[usize], origin: [u32; 2], size: [u32; 2], alignment: usize,
-        stencil: bool,
-    ) -> Self {
+        stencil: bool, max_binding_bytes: u64,
+    ) -> bool {
         let transforms = runs.len() * 4;
-        let binding_words = plan.pages.iter().map(|page| {
+        let page_words = |page: &PackedCoveragePage| {
             PACKED_PAGE_WORDS + page.runs.len() * PACKED_RUN_WORDS + page.tiles.len()
-        }).max().unwrap().next_power_of_two();
-        let mut words = vec![0; transforms];
-        let mut offsets = Vec::with_capacity(plan.pages.len());
+        };
+        let Some((last, earlier)) = plan.pages.split_last() else { return false };
+        let binding_words = earlier.iter().map(page_words).fold(page_words(last), usize::max).next_power_of_two();
+        let binding_bytes = (binding_words * 4) as u64;
+        let last_offset = earlier.iter().fold(transforms, |end, page| end.next_multiple_of(alignment) + page_words(page))
+            .next_multiple_of(alignment);
+        // All pages share a binding whose size must fit even at the last
+        // dynamic offset. Earlier pages read only their own tile/run tables.
+        let word_count = last_offset + binding_words;
+        if word_count > COMMAND_WORDS || binding_bytes > max_binding_bytes {
+            return false;
+        }
+        let words = &mut self.words;
+        let offsets = &mut self.offsets;
+        words.clear();
+        words.reserve_exact(word_count);
+        words.resize(transforms, 0);
+        offsets.clear();
+        offsets.reserve(plan.pages.len());
         for (page_index, page) in plan.pages.iter().enumerate() {
             let offset = words.len().next_multiple_of(alignment);
             words.resize(offset, 0);
@@ -1722,10 +1847,10 @@ impl PackedPayload {
             }
             words.extend_from_slice(&page.tiles);
         }
-        // All pages share a binding whose size must fit even at the last
-        // dynamic offset. Earlier pages read only their own tile/run tables.
-        words.resize(offsets.last().copied().unwrap() as usize / 4 + binding_words, 0);
-        Self { words, offsets, transforms: (transforms * 4) as u64, binding_bytes: (binding_words * 4) as u64 }
+        words.resize(word_count, 0);
+        self.transforms = (transforms * 4) as u64;
+        self.binding_bytes = binding_bytes;
+        true
     }
 }
 
@@ -1851,13 +1976,13 @@ impl EmoteRaster {
             texture: draw.mesh.texture, opacity: draw.mesh.opacity,
             stencil: draw.stencil, reference: draw.reference, operation: draw.operation,
         }).collect();
-        self.render_indexed_materials(device, queue, model, materials, failed, started, evaluated, geometry, preparation_started)
+        self.render_indexed_materials(device, queue, model, materials, failed, started, evaluated, geometry, preparation_started, false)
     }
 
     pub(super) fn render_prepared_indexed(&mut self, device: &wgpu::Device, queue: &wgpu::Queue,
         model: &Arc<CpuMotionModel>, draws: &[OwnedDraw],
         failed: &Arc<AtomicBool>, started: Option<Instant>, evaluated: Option<Instant>,
-        geometry: Arc<IndexedGeometry>,
+        geometry: Arc<IndexedGeometry>, reuse_raster: bool,
     ) -> Result<EmoteRasterFrame> {
         let preparation_started = Instant::now();
         #[cfg(test)]
@@ -1867,14 +1992,26 @@ impl EmoteRaster {
             Ok(MeshMaterial { texture, opacity, stencil: draw.stencil,
                 reference: draw.reference, operation: draw.operation })
         }).collect::<cs2_runtime::emote::Result<Vec<_>>>()?;
-        self.render_indexed_materials(device, queue, model, materials, failed, started, evaluated, geometry, preparation_started)
+        self.render_indexed_materials(device, queue, model, materials, failed, started, evaluated, geometry, preparation_started, reuse_raster)
     }
 
     fn render_indexed_materials(&mut self, device: &wgpu::Device, queue: &wgpu::Queue,
         model: &Arc<CpuMotionModel>, materials: Vec<MeshMaterial<'_>>,
         failed: &Arc<AtomicBool>, started: Option<Instant>, evaluated: Option<Instant>,
-        geometry: Arc<IndexedGeometry>, preparation_started: Instant,
+        geometry: Arc<IndexedGeometry>, preparation_started: Instant, reuse_raster: bool,
     ) -> Result<EmoteRasterFrame> {
+        let coverage_mode = [packed_coverage_enabled(), paired_coverage_enabled()];
+        if reuse_raster {
+            let mesh = self.mesh.as_mut().context("mesh_pipeline_unavailable")?;
+            if let Some((index, frame)) = mesh.raster_cache.iter().enumerate().rev().find_map(|(index, cached)| {
+                cached.reuse(model, &geometry, &materials, coverage_mode).map(|frame| (index, frame))
+            }) && let Some(entry) = mesh.raster_cache.remove(index) {
+                mesh.raster_cache.push_back(entry);
+                mesh.geometry_upload_bytes = 0;
+                mesh.encoding_counts = [0; 3];
+                return Ok(frame);
+            }
+        }
         let active: Vec<_> = materials.iter().zip(&geometry.draws).filter(|(_, info)| !info.runs.is_empty()).collect();
         if active.is_empty() { return Ok(EmoteRasterFrame::new(1, 1, [0, 0], vec![0; 4])?); }
         let [x, y, right, bottom] = geometry.bounds;
@@ -1916,7 +2053,7 @@ impl EmoteRaster {
         let batches = &geometry.coverage.ranges;
         let stencil_needed = active.iter().any(|(draw, _)| draw.stencil.serial != 0);
         let rebuilt;
-        let plan = if !packed_coverage_enabled() || mesh.packed.is_none() || batches.len() <= 1 {
+        let plan = if !coverage_mode[0] || mesh.packed.is_none() || batches.len() <= 1 {
             None
         } else if let Some(prepared) = &geometry.packed
             && prepared.atlas_indices == binding_indices
@@ -1931,15 +2068,14 @@ impl EmoteRaster {
             );
             rebuilt.as_ref()
         };
-        let packed = plan
-            .filter(|plan| plan.pages.len() < batches.len())
-            .map(|plan| {
-                let payload = PackedPayload::new(plan, &runs, &active, &binding_indices, [x, y], [width, height], alignment, stencil_needed);
-                (plan, payload)
-            }).filter(|(_, payload)| payload.words.len() <= COMMAND_WORDS
-                && payload.binding_bytes <= u64::from(limits.max_storage_buffer_binding_size));
-        let mut headers = Vec::new();
+        let packed = plan.filter(|plan| plan.pages.len() < batches.len() && mesh.payload.encode(
+            plan, &runs, &active, &binding_indices, [x, y], [width, height], alignment,
+            stencil_needed, u64::from(limits.max_storage_buffer_binding_size),
+        ));
         if packed.is_none() {
+            let headers = &mut mesh.payload.words;
+            headers.clear();
+            headers.reserve_exact(run_count * stride);
             headers.resize(run_count * stride, 0);
             for (index, (draw, run)) in runs.iter().enumerate() {
                 let (draw, info) = active[*draw];
@@ -1952,7 +2088,7 @@ impl EmoteRaster {
                 headers[offset + 14] = coverage_stamp;
             }
         }
-        let header_words = packed.as_ref().map_or(headers.len(), |(_, payload)| payload.words.len());
+        let header_words = mesh.payload.words.len();
         let header_bytes = (header_words * 4) as u64;
         let output_started = started.map(|_| Instant::now());
         let (output, output_reused) = self.acquire_output(device, bytes);
@@ -1966,10 +2102,7 @@ impl EmoteRaster {
         let upload_words = header_words + geometry.vertices.len() + geometry.indices.len();
         let defer = batching() && !CAPTURING.get() && batch_submissions_enabled()
             && upload_words <= MAX_BATCHED_POSE_UPLOAD / size_of::<u32>();
-        #[cfg(windows)]
         let defer_recording = defer && mesh_async_encode_enabled();
-        #[cfg(not(windows))]
-        let defer_recording = false;
         let mut pending = submission.lock_pending();
         let batch_full = pending.batch.as_ref().is_some_and(|batch| batch.poses == MAX_BATCHED_POSES);
         if (!defer || batch_full) && let Some(batch) = pending.batch.take() {
@@ -2000,28 +2133,29 @@ impl EmoteRaster {
         }
         if stencil_needed && mesh.stencil.size() < bytes {
             mesh.stencil = buffer(device, bytes, UPLOAD);
+            mesh.composite_bindings.clear();
         }
         let (index_buffer, index_upload_bytes) = mesh.index_buffer(device, queue, &geometry.indices);
         let mut coverage_allocated = false;
         let mut second_region_x = 0;
         if packed.is_none() {
             coverage_allocated = mesh.ensure_coverage(device, width, height, limits.max_texture_dimension_2d,
-                batches.len() > 1 && paired_coverage_enabled());
+                batches.len() > 1 && coverage_mode[1]);
             second_region_x = mesh.coverage.as_ref().unwrap().0.width() - mesh.coverage_region_width;
         }
         if second_region_x != 0 {
             for batch in batches.iter().skip(1).step_by(2) {
                 for index in geometry.coverage.runs(batch) {
-                    headers[index * stride + 15] = second_region_x;
+                    mesh.payload.words[index * stride + 15] = second_region_x;
                 }
             }
         }
         let upload = &mut mesh.uploads[slot];
         if upload.commands.size() < header_bytes {
+            mesh.composite_bindings.retain(|entry| entry.commands != upload.commands);
             upload.commands = buffer(device, header_bytes.next_power_of_two(), UPLOAD | wgpu::BufferUsages::VERTEX);
         }
-        let data = packed.as_ref().map_or(headers.as_slice(), |(_, payload)| payload.words.as_slice());
-        queue.write_buffer(&upload.commands, 0, words_as_bytes(data));
+        queue.write_buffer(&upload.commands, 0, words_as_bytes(&mesh.payload.words));
         mesh.geometry_upload_bytes = index_upload_bytes + upload.upload_geometry(device, queue, &geometry);
         let triangle_count = geometry.indices.len() / 3;
         mesh.poses += 1;
@@ -2035,15 +2169,16 @@ impl EmoteRaster {
         let composite_binding;
         let mut pack_passes = 0;
         let mut coverage_clears = usize::from(clear_coverage);
-        let packed_commands = if let Some((plan, payload)) = packed {
+        let packed_commands = if let Some(plan) = packed {
             let packed = mesh.packed.as_mut().unwrap();
+            let payload = &mesh.payload;
             coverage_allocated = packed.ensure_coverage(device, plan);
             let (texture, coverage) = packed.coverage.back().unwrap();
             coverage_bytes = u64::from(texture.width()) * u64::from(texture.height()) * PACKED_BYTES_PER_PIXEL;
             extra_coverage_bytes = coverage_bytes.saturating_sub(u64::from(width) * u64::from(height) * 16);
             let coverage = coverage.clone();
             let binding = packed.bind_composite(device, &upload.commands, &output, &mesh.stencil, payload.binding_bytes);
-            let pages = plan.pages.iter().zip(payload.offsets).map(|(page, offset)| {
+            let pages = plan.pages.iter().zip(payload.offsets.iter().copied()).map(|(page, offset)| {
                 let atlas = packed.bind_atlases(device, page.atlases.iter().map(|&index| atlas_bindings[index].2.clone()).collect());
                 let draws = page.runs.clone().map(|index| {
                     let run = runs[index].1;
@@ -2069,19 +2204,42 @@ impl EmoteRaster {
             coverage_bytes = u64::from(texture.width()) * u64::from(texture.height()) * 16;
             extra_coverage_bytes = u64::from(second_region_x) * u64::from(texture.height()) * 16;
             coverage_view = Some(coverage.clone());
-            composite_binding = Some(crate::gpu_raster::profiled_bind_group(&device, &wgpu::BindGroupDescriptor {
-                label: Some("CS2 E-mote mesh composite"), layout: &mesh.composite_layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &upload.commands, offset: 0, size: NonZeroU64::new(64),
-                    }) },
-                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(coverage) },
-                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &output, offset: 0, size: NonZeroU64::new(bytes),
-                    }) },
-                    wgpu::BindGroupEntry { binding: 6, resource: mesh.stencil.as_entire_binding() },
-                ],
-            }));
+            let cached = mesh.composite_bindings.iter().position(|entry| {
+                entry.commands == upload.commands && entry.coverage == *coverage
+                    && std::ptr::eq(entry.output.as_ptr(), Arc::as_ptr(&output))
+                    && entry.output_bytes == bytes && entry.stencil == mesh.stencil
+            });
+            composite_binding = if let Some(entry) = cached.and_then(|index| mesh.composite_bindings.remove(index)) {
+                let binding = entry.binding.clone();
+                mesh.composite_bindings.push_back(entry);
+                Some(binding)
+            } else {
+                let binding = crate::gpu_raster::profiled_bind_group(device, &wgpu::BindGroupDescriptor {
+                    label: Some("CS2 E-mote mesh composite"), layout: &mesh.composite_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &upload.commands, offset: 0, size: NonZeroU64::new(64),
+                        }) },
+                        wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(coverage) },
+                        wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &output, offset: 0, size: NonZeroU64::new(bytes),
+                        }) },
+                        wgpu::BindGroupEntry { binding: 6, resource: mesh.stencil.as_entire_binding() },
+                    ],
+                });
+                // The output pool retains reusable buffers. A binding should not
+                // extend the lifetime of a one-off allocation after this pose.
+                if Arc::strong_count(&output) > 1 {
+                    if mesh.composite_bindings.len() == 2 * MAX_UPLOAD_SLOTS {
+                        mesh.composite_bindings.pop_front();
+                    }
+                    mesh.composite_bindings.push_back(MeshCompositeBinding {
+                        commands: upload.commands.clone(), coverage: coverage.clone(), output: Arc::downgrade(&output),
+                        output_bytes: bytes, stencil: mesh.stencil.clone(), binding: binding.clone(),
+                    });
+                }
+                Some(binding)
+            };
             None
         };
         let coverage_passes = if pack_passes == 0 { batches.len() } else { pack_passes };
@@ -2099,7 +2257,7 @@ impl EmoteRaster {
                 let offset = index * stride;
                 MeshRunCommand {
                     indices: run.indices.clone(), scissor: [left - x, top - y, right - left, bottom - top],
-                    stamp: headers[offset + 14], atlas: binding_indices[*draw], command_offset: (offset * 4) as u32,
+                    stamp: mesh.payload.words[offset + 14], atlas: binding_indices[*draw], command_offset: (offset * 4) as u32,
                 }
             }).collect() },
             packed: packed_commands,
@@ -2117,7 +2275,8 @@ impl EmoteRaster {
         command_batch.encode_time += encode_time;
         command_batch.sample_log |= sample_log;
         submission.needs_flush.store(true, Ordering::Release);
-        let submitted = !defer || (command_batch.poses == MAX_BATCHED_POSES && !command_batch.defer_recording());
+        // The final pose can still append its tint before the batch is sealed.
+        let submitted = !defer;
         let (finish_time, submit_time) = if submitted {
             let batch = pending.batch.take().unwrap();
             let uploads = batch.uploads;
@@ -2155,17 +2314,64 @@ impl EmoteRaster {
         if !REPORTED.swap(true, Ordering::Relaxed) { report("draw=emote_mesh backend=indexed scanline_commands=0"); }
         #[cfg(test)]
         eprintln!("emote_mesh draws={draw_count} triangles={triangle_count} runs={run_count} preview=true");
-        Ok(EmoteRasterFrame::from_device(width, height, [x as i32, y as i32], Arc::new(DevicePose {
+        let frame = EmoteRasterFrame::from_device(width, height, [x as i32, y as i32], Arc::new(DevicePose {
             buffer: output, device: device.clone(), queue: queue.clone(), bytes, failed: failed.clone(), fade_alpha: None,
             readback_buffers: self.readback_buffers.clone(),
             mesh_submission: (!submitted).then_some(submission),
-        }))?)
+        }))?;
+        if reuse_raster {
+            // Keep the output pool's ownership rules. Only live scene or
+            // surface references retain the completed pose's pixels.
+            let old = if let Some(index) = mesh.raster_cache.iter().position(|entry| entry.geometry.strong_count() == 0) {
+                mesh.raster_cache.remove(index)
+            } else if mesh.raster_cache.len() == MAX_REUSABLE_RASTERS {
+                mesh.raster_cache.pop_front()
+            } else {
+                None
+            };
+            let mut materials = old.map_or_else(Vec::new, |entry| entry.materials);
+            materials.clear();
+            materials.extend(active.iter().map(|(draw, _)| draw.raster_material()));
+            mesh.raster_cache.push_back(IndexedRaster {
+                model: Arc::downgrade(model), geometry: Arc::downgrade(&geometry), coverage_mode,
+                materials, frame: frame.diagnostic_identity(),
+            });
+        }
+        Ok(frame)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_raster_material_tracks_atlas_opacity_and_stencil() -> Result<()> {
+        let first = CpuTexture::from_rgba(1, 1, vec![255; 4])?;
+        let second = CpuTexture::from_rgba(1, 1, vec![255; 4])?;
+        let mut material = MeshMaterial {
+            texture: &first, opacity: 0.0, stencil: Stencil { serial: 1, clear: 2 },
+            reference: 3, operation: Some(CpuStencilWrite::IncrementWrapping),
+        };
+        let original = material.raster_material();
+        material.texture = &second;
+        assert!(material.raster_material() != original);
+        material.texture = &first;
+        material.opacity = -0.0;
+        assert!(material.raster_material() != original);
+        material.opacity = 0.0;
+        material.stencil.clear = 4;
+        assert!(material.raster_material() != original);
+        material.stencil.clear = 2;
+        material.reference = 4;
+        assert!(material.raster_material() != original);
+        material.reference = 3;
+        material.operation = Some(CpuStencilWrite::DecrementWrapping);
+        assert!(material.raster_material() != original);
+        material.operation = Some(CpuStencilWrite::IncrementWrapping);
+        assert!(material.raster_material() == original);
+        Ok(())
+    }
 
     #[test]
     fn interactive_admission_keeps_an_unfinished_worker_receipt_without_waiting() {
@@ -2339,6 +2545,47 @@ mod tests {
         let page = &plan.pages[0];
         assert_eq!(page.extent, [2048, 1800]);
         assert_eq!(&page.tiles[page.tiles[0] as usize..page.tiles[1] as usize], [0, 1]);
+    }
+
+    #[test]
+    fn packed_payload_reuses_storage_and_clears_padding_between_poses() -> Result<()> {
+        let texture = CpuTexture::from_rgba(1, 1, vec![255; 4])?;
+        let material = MeshMaterial {
+            texture: &texture, opacity: 1.0, stencil: Stencil { serial: 0, clear: 0 },
+            reference: 0, operation: None,
+        };
+        let mut payload = PackedPayload::default();
+        let mut encode = |bounds: &[[u32; 4]], size: [u32; 2], stencil: bool| {
+            let atlases = vec![0; bounds.len()];
+            let plan = PackedCoverage::new(bounds, &atlases, [0, 0], PACKED_PAGE_SIDE).unwrap();
+            let draw = IndexedDraw {
+                bounds: bounds[0], base: [-3.0, 2.0],
+                runs: bounds.iter().map(|&bounds| IndexedRun { indices: 0..3, bounds }).collect(),
+            };
+            let runs = draw.runs.iter().map(|run| (0, run)).collect::<Vec<_>>();
+            assert!(!payload.encode(&plan, &runs, &[(&material, &draw)], &atlases, [0, 0], size, 64, stencil, 1));
+            let mut fresh = PackedPayload::default();
+            assert!(payload.encode(&plan, &runs, &[(&material, &draw)], &atlases, [0, 0], size, 64, stencil, u64::MAX));
+            assert!(fresh.encode(&plan, &runs, &[(&material, &draw)], &atlases, [0, 0], size, 64, stencil, u64::MAX));
+            assert_eq!(payload.words, fresh.words);
+            assert_eq!(payload.offsets, fresh.offsets);
+            assert_eq!(payload.transforms, (runs.len() * 16) as u64);
+            let mut previous_end = runs.len() * 4;
+            for (page, &offset) in plan.pages.iter().zip(&payload.offsets) {
+                assert_eq!(offset % 256, 0);
+                let offset = offset as usize / 4;
+                assert!(payload.words[previous_end..offset].iter().all(|&word| word == 0));
+                previous_end = offset + PACKED_PAGE_WORDS + page.runs.len() * PACKED_RUN_WORDS + page.tiles.len();
+            }
+            assert!(payload.words[previous_end..].iter().all(|&word| word == 0));
+            (payload.words.as_ptr(), payload.offsets.len())
+        };
+        let (first, pages) = encode(&[[0, 0, PACKED_PAGE_SIDE, 600]; 5], [PACKED_PAGE_SIDE, 600], true);
+        assert!(pages > 1);
+        let (second, pages) = encode(&[[2, 3, 31, 42]], [48, 64], false);
+        assert_eq!(pages, 1);
+        assert_eq!(first, second);
+        Ok(())
     }
 
     #[test]

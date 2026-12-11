@@ -72,11 +72,59 @@ impl ExpressionState {
             current: 0,
         }
     }
+
+    pub fn view(&mut self) -> ExpressionView<'_> {
+        ExpressionView::new(&mut self.shared, &mut self.local, &self.named, self.current)
+    }
 }
 
 impl Default for ExpressionState {
     fn default() -> Self {
         Self::new(2048)
+    }
+}
+
+pub struct ExpressionView<'a> {
+    shared: &'a mut [i32],
+    local: &'a mut [i32],
+    named: &'a BTreeMap<String, BTreeMap<i32, i32>>,
+    current: i32,
+}
+
+impl<'a> ExpressionView<'a> {
+    pub fn new(shared: &'a mut [i32], local: &'a mut [i32],
+        named: &'a BTreeMap<String, BTreeMap<i32, i32>>, current: i32,
+    ) -> Self {
+        Self { shared, local, named, current }
+    }
+
+    pub fn from_shared_words(shared: &'a mut [u32], local: &'a mut [i32],
+        named: &'a BTreeMap<String, BTreeMap<i32, i32>>, current: i32,
+    ) -> Self {
+        // i32 and u32 have identical alignment, width and valid bit patterns.
+        // The returned slice exclusively borrows these same VM words.
+        let shared = unsafe { std::slice::from_raw_parts_mut(shared.as_mut_ptr().cast(), shared.len()) };
+        Self::new(shared, local, named, current)
+    }
+
+    pub(crate) fn evaluate(&mut self, source: &[u8]) -> Result<i32> {
+        evaluate_root(cached_expression(source, 0, || Expression::parse(source).map(|expression| expression.0))?.as_ref(), self)
+    }
+
+    pub(crate) fn evaluate_fallback_with_text(&mut self, source: &[u8]) -> Result<i32> {
+        evaluate_root(cached_expression(source, 1, || parse_fallback_with_text(source, false))?.as_ref(), self)
+    }
+
+    pub fn evaluate_kcs_parameter(&mut self, source: &[u8]) -> Result<i32> {
+        eval_kcs_parameter(source, self)
+    }
+
+    pub fn evaluate_fallback(&mut self, source: &[u8]) -> Result<i32> {
+        if source.len() > MAX_EXPRESSION_BYTES {
+            return Err(expression_error(0, "expression is too long"));
+        }
+        let node = cached_expression(source, 3, || FallbackParser::parse(source, false))?;
+        evaluate_root(&node, self)
     }
 }
 
@@ -87,14 +135,14 @@ enum Place {
 }
 
 impl Place {
-    fn get(self, state: &ExpressionState) -> i32 {
+    fn get(self, state: &ExpressionView<'_>) -> i32 {
         match self {
             Self::Shared(index) => state.shared[index],
             Self::Local(index) => state.local[index],
         }
     }
 
-    fn put(self, state: &mut ExpressionState, value: i32) {
+    fn put(self, state: &mut ExpressionView<'_>, value: i32) {
         match self {
             Self::Shared(index) => state.shared[index] = value,
             Self::Local(index) => state.local[index] = value,
@@ -109,7 +157,7 @@ enum Value {
 }
 
 impl Value {
-    fn load(self, state: &ExpressionState) -> i32 {
+    fn load(self, state: &ExpressionView<'_>) -> i32 {
         match self {
             Self::Number(value) => value,
             Self::Reference(place) => place.get(state),
@@ -168,21 +216,21 @@ impl Expression {
     }
 
     pub fn evaluate(&self, state: &mut ExpressionState) -> Result<i32> {
-        evaluate_root(&self.0, state)
+        evaluate_root(&self.0, &mut state.view())
     }
 }
 
 pub fn eval_expression(source: &[u8], state: &mut ExpressionState) -> Result<i32> {
-    evaluate_root(cached_expression(source, 0, || Expression::parse(source).map(|expression| expression.0))?.as_ref(), state)
+    state.view().evaluate(source)
 }
 
 pub fn eval_expression_parameter(source: &[u8], state: &mut ExpressionState) -> Result<i32> {
-    eval_parameter(source, state, false)
+    eval_parameter(source, &mut state.view(), false)
 }
 
 fn eval_parameter(
     source: &[u8],
-    state: &mut ExpressionState,
+    state: &mut ExpressionView<'_>,
     allow_incomplete_comma: bool,
 ) -> Result<i32> {
     if source.len() > MAX_EXPRESSION_BYTES {
@@ -200,6 +248,10 @@ fn eval_parameter(
 }
 
 pub fn eval_kcs_expression_parameter(source: &[u8], state: &mut ExpressionState) -> Result<i32> {
+    state.view().evaluate_kcs_parameter(source)
+}
+
+fn eval_kcs_parameter(source: &[u8], state: &mut ExpressionView<'_>) -> Result<i32> {
     // Native 213 treats a standalone list of channel numbers, such as
     // `[0,1]` in a CST sound command, as zero in a scalar expression.
     let scalar = source.strip_suffix(b"%").unwrap_or(source);
@@ -237,13 +289,6 @@ pub fn eval_kcs_expression_parameter(source: &[u8], state: &mut ExpressionState)
     }
 }
 
-pub(crate) fn eval_expression_fallback_with_text(
-    source: &[u8],
-    state: &mut ExpressionState,
-) -> Result<i32> {
-    evaluate_root(cached_expression(source, 1, || parse_fallback_with_text(source, false))?.as_ref(), state)
-}
-
 fn parse_fallback_with_text(source: &[u8], allow_incomplete_comma: bool) -> Result<Node> {
     if source.len() > MAX_EXPRESSION_BYTES {
         return Err(expression_error(0, "expression is too long"));
@@ -266,18 +311,14 @@ fn parse_fallback_with_text(source: &[u8], allow_incomplete_comma: bool) -> Resu
 }
 
 pub fn eval_expression_fallback(source: &[u8], state: &mut ExpressionState) -> Result<i32> {
-    if source.len() > MAX_EXPRESSION_BYTES {
-        return Err(expression_error(0, "expression is too long"));
-    }
-    let node = cached_expression(source, 3, || FallbackParser::parse(source, false))?;
-    evaluate_root(&node, state)
+    state.view().evaluate_fallback(source)
 }
 
 fn expression_error(offset: usize, message: impl Into<String>) -> ScriptError {
     ScriptError::InvalidExpression { offset, message: message.into() }
 }
 
-fn evaluate_root(node: &Node, state: &mut ExpressionState) -> Result<i32> {
+fn evaluate_root(node: &Node, state: &mut ExpressionView<'_>) -> Result<i32> {
     let value = evaluate(node, state)?.load(state);
     if matches!(node, Node::Unary("+", ..)) {
         Ok(0)
@@ -286,11 +327,11 @@ fn evaluate_root(node: &Node, state: &mut ExpressionState) -> Result<i32> {
     }
 }
 
-fn evaluate(node: &Node, state: &mut ExpressionState) -> Result<Value> {
+fn evaluate(node: &Node, state: &mut ExpressionView<'_>) -> Result<Value> {
     evaluate_access(node, state, "read")
 }
 
-fn evaluate_access(node: &Node, state: &mut ExpressionState, access: &'static str) -> Result<Value> {
+fn evaluate_access(node: &Node, state: &mut ExpressionView<'_>, access: &'static str) -> Result<Value> {
     Ok(match node {
         Node::Number(value) => Value::Number(*value),
         Node::Current => Value::Number(state.current),
@@ -913,13 +954,24 @@ mod tests {
         }
         let mut reference = state.clone();
         for _ in 0..8 {
-            let expected = evaluate_root(&parse_fallback_with_text(b"#1=#1+3", false).unwrap(), &mut reference).unwrap();
+            let expected = evaluate_root(&parse_fallback_with_text(b"#1=#1+3", false).unwrap(), &mut reference.view()).unwrap();
             assert_eq!(eval_expression_parameter(b"#1=#1+3", &mut state).unwrap(), expected);
         }
         assert_eq!(state, reference);
         assert_eq!(eval_kcs_expression_parameter(b"7+($0=6, )*2", &mut state).unwrap(), 7);
         assert!(eval_expression_parameter(b"7+($0=6, )*2", &mut state).is_err());
         assert_eq!(eval_kcs_expression_parameter(b"7+($0=6, )*2", &mut state).unwrap(), 7);
+    }
+
+    #[test]
+    fn expression_view_writes_signed_values_into_borrowed_vm_words() {
+        let mut shared = [u32::MAX, 0];
+        let mut local = [0];
+        let named = BTreeMap::new();
+        let mut view = ExpressionView::from_shared_words(&mut shared, &mut local, &named, 0);
+        assert_eq!(view.evaluate(b"#0").unwrap(), -1);
+        assert_eq!(view.evaluate_kcs_parameter(b"#1=#0-6").unwrap(), -7);
+        assert_eq!(shared, [u32::MAX, (-7i32) as u32]);
     }
 
     #[test]

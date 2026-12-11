@@ -6,20 +6,26 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 type Work = Box<dyn FnOnce() + Send + 'static>;
 #[derive(Clone, Copy)]
-pub(super) enum Priority { Demand, Prefetch }
+pub(super) enum Priority { Demand, Explicit, Ahead, Prefetch }
 #[derive(Default)]
-struct Queue { demand: VecDeque<Work>, prefetch: VecDeque<Work>, speculative: usize }
+struct Queue { demand: VecDeque<Work>, explicit: VecDeque<Work>, ahead: VecDeque<Work>, prefetch: VecDeque<Work>, speculative: usize }
 impl Queue {
     fn next(&mut self) -> Option<(Work, bool)> {
         if let Some(work) = self.demand.pop_front() { return Some((work, false)); }
-        if self.speculative == 0 && let Some(work) = self.prefetch.pop_front() {
+        if self.speculative == 0 && let Some(work) = self.explicit.pop_front()
+            .or_else(|| self.ahead.pop_front()).or_else(|| self.prefetch.pop_front()) {
             self.speculative += 1; return Some((work, true));
         }
         None
     }
     fn admits(&self, priority: Priority) -> bool {
-        self.demand.len() + self.prefetch.len() < MAX_QUEUED
-            && (!matches!(priority, Priority::Prefetch) || self.prefetch.len() < MAX_PREFETCH)
+        self.demand.len() + self.explicit.len() + self.ahead.len() + self.prefetch.len() < MAX_QUEUED
+            && match priority {
+                Priority::Demand => true,
+                Priority::Explicit => self.explicit.len() < MAX_PREFETCH,
+                Priority::Ahead => self.ahead.len() < MAX_PREFETCH,
+                Priority::Prefetch => self.prefetch.len() < MAX_PREFETCH,
+            }
     }
 }
 struct Pool { queue: Mutex<Queue>, changed: Condvar }
@@ -55,6 +61,8 @@ fn pool() -> Option<&'static Arc<Pool>> {
     }).as_ref()
 }
 
+pub(super) fn start() { let _ = pool(); }
+
 /// Returns the original value when admission fails, so a demand invocation
 /// can retry without losing its immutable request or byte-budget charge.
 pub(super) fn submit<T: Send + 'static>(priority: Priority, value: T, run: fn(T)) -> Result<(), T> {
@@ -62,7 +70,12 @@ pub(super) fn submit<T: Send + 'static>(priority: Priority, value: T, run: fn(T)
     let mut queue = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
     if !queue.admits(priority) { return Err(value); }
     let work: Work = Box::new(move || run(value));
-    match priority { Priority::Demand => queue.demand.push_back(work), Priority::Prefetch => queue.prefetch.push_back(work) }
+    match priority {
+        Priority::Demand => queue.demand.push_back(work),
+        Priority::Explicit => queue.explicit.push_back(work),
+        Priority::Ahead => queue.ahead.push_back(work),
+        Priority::Prefetch => queue.prefetch.push_back(work),
+    }
     pool.changed.notify_one();
     Ok(())
 }

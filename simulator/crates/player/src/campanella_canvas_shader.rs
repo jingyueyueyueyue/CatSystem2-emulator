@@ -5,7 +5,7 @@ use std::sync::Arc;
 use cs2_renderer::RgbaFrame;
 use cs2_runtime::ResourceIndex;
 use super::{mesh::Material, string, word};
-#[path = "particle_canvas_texture.rs"]
+#[path = "campanella_canvas_texture.rs"]
 mod texture;
 
 #[derive(Clone, Copy, Debug)]

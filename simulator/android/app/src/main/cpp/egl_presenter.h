@@ -34,8 +34,7 @@ typedef struct {
 
 // The player worker owns the EGL context and calls these on the same thread.
 enum Cs2EglResult cs2_egl_prepare(ANativeWindow *window, int width, int height);
-uint8_t *cs2_egl_pixels(void);
-bool cs2_egl_draw(void);
+bool cs2_egl_draw(const uint8_t *pixels);
 bool cs2_egl_swap(void);
 enum Cs2EglResult cs2_egl_disable(void);
 bool cs2_egl_close(void);

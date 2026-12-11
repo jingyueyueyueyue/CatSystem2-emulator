@@ -295,7 +295,7 @@ impl FesRuntimeAdapter {
         Self::default()
     }
 
-    pub fn dispatch(&mut self, event: FesEvent) -> RuntimeResult<FesDispatch> {
+    fn require_runnable(&self) -> RuntimeResult<()> {
         if !matches!(
             self.status,
             FesRuntimeStatus::Ready | FesRuntimeStatus::Running
@@ -309,6 +309,11 @@ impl FesRuntimeAdapter {
                 ),
             ));
         }
+        Ok(())
+    }
+
+    pub fn dispatch(&mut self, event: FesEvent) -> RuntimeResult<FesDispatch> {
+        self.require_runnable()?;
         match event {
             FesEvent::Declarations(sections) => {
                 let result = self.dispatch_declarations(sections)?;
@@ -371,6 +376,21 @@ impl FesRuntimeAdapter {
         let result = self.dispatch(event)?;
         self.last_command_parameters = parameters;
         Ok(result)
+    }
+
+    /// Execute a command immediately by transferring the interpreter's owned buffers.
+    pub fn take_pending_inline_command(
+        &mut self,
+        interpreter: &mut cs2_script::FesInterpreter,
+    ) -> RuntimeResult<(cs2_script::FesLine, Vec<Vec<u8>>)> {
+        self.require_runnable()?;
+        let command = interpreter.take_pending_command().ok_or_else(|| {
+            scene_error("FES dispatch", None, "interpreter has no structured pending command".to_string())
+        })?;
+        self.last_command = None;
+        self.last_command_parameters = None;
+        self.status = FesRuntimeStatus::Running;
+        Ok(command)
     }
 
     /// Consume one host frame while waiting.

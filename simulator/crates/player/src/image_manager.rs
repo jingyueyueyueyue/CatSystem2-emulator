@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use cs2_formats::{ConfigXml, HgFile, HgFrame};
-use cs2_renderer::{AnimationFrameSelection, FrameMetadata, HgFrameAttributes, HgFrameDecoder, RgbaFrame};
+use cs2_renderer::{AnimationFrameSelection, FrameMetadata, HgFrameAttributes, HgFrameDecoder, HgInspection, RendererError, RgbaFrame};
 use cs2_runtime::{ResourceCandidate, RuntimeError};
 use cs2_script::{NativeReturn, Result, Vm};
 
@@ -52,16 +52,31 @@ mod resource_surface;
 mod island_patch;
 #[path = "image_material_async.rs"]
 mod material_async;
+pub(super) use material_async::PendingSnapshot as PendingImageSnapshot;
+pub(super) use material_async::ImageRecordDestination;
+#[path = "image_gallery_load.rs"]
+mod gallery_load;
+pub(crate) use gallery_load::GalleryImageLoad;
+#[path = "image_animation_frames.rs"]
+mod animation_frames;
 #[path = "image_cache_recency.rs"]
 mod recency;
 #[path = "image_cache_key.rs"]
 mod cache_key;
 use recency::ImageCacheRecency;
-pub(super) use state::{ImageCacheSnapshot, PreparedImageCache, PreparedResourceLayers, capture_frame, restore_frame, restore_list_frame};
+pub(super) use state::{ImageCacheSnapshot, PreparedImageCache, PreparedResourceLayers, capture_frame,
+    restore_frame, restore_owned_frame, restore_list_frame};
+
+pub(super) struct PreparedImageLoads(material_async::Loads);
+
+#[cfg(target_os = "android")]
+pub(super) fn set_material_pool_budget(bytes: usize) {
+    material_async::set_pool_budget(bytes);
+}
 
 pub(super) struct ImageManager {
     /// Interactive host policy, deliberately absent from saved image state.
-    /// Offline/default players retain deterministic synchronous native710.
+    /// Offline/default players retain deterministic synchronous natives.
     async_enabled: bool,
     image_loads: material_async::Loads,
     prepared_material: Option<material_async::Ready>,
@@ -71,6 +86,7 @@ pub(super) struct ImageManager {
     /// Constructor initializes +0x108 to one. Native 682 stores all bits.
     force_cache: u32,
     resident_byte_budget: bool,
+    host_cache_limit: Option<usize>,
     fast_forward: bool,
     bytes: usize,
     rgba_bytes: usize,
@@ -102,6 +118,7 @@ impl Default for ImageManager {
             image_loads: Default::default(), prepared_material: None,
             initialized: false, enabled: false, capacity: 0, force_cache: 1,
             resident_byte_budget: false, fast_forward: false,
+            host_cache_limit: None,
             bytes: 0, rgba_bytes: 0, frames: BTreeMap::new(), recency: ImageCacheRecency::default(),
             animation_aliases: Default::default(), aliases_initialized: false,
             resource_layers: BTreeMap::new(),
@@ -112,10 +129,11 @@ impl Default for ImageManager {
 }
 
 impl super::HeadlessPlayer {
-    /// Prepare native710 images off-thread and resume the same logical frame.
+    /// Prepare image natives off-thread and resume the same logical frame.
     /// Offline players keep the synchronous native contract unless opted in.
     pub fn enable_host_async_images(&mut self) {
         self.data_services.image_manager.async_enabled = true;
+        self.data_services.ordinary.enable_async_preloads();
     }
 }
 
@@ -123,6 +141,15 @@ impl ImageManager {
     pub(super) fn enable_resident_byte_budget(&mut self) {
         self.resident_byte_budget = true;
         self.trim_resident(0);
+    }
+
+    pub(super) fn set_host_cache_limit(&mut self, bytes: usize) {
+        self.host_cache_limit = Some(bytes);
+        self.enable_resident_byte_budget();
+    }
+
+    fn resident_capacity(&self) -> usize {
+        self.capacity.min(self.host_cache_limit.unwrap_or(MAX_CACHE))
     }
 
     pub(super) fn set_fast_forward(&mut self, active: bool) {
@@ -138,13 +165,32 @@ impl ImageManager {
     }
 
     fn trim_resident(&mut self, incoming: usize) {
-        while self.rgba_bytes.saturating_add(incoming) > self.capacity {
+        let capacity = self.resident_capacity();
+        while self.rgba_bytes.saturating_add(incoming) > capacity {
             if !self.evict_oldest() { break; }
         }
     }
 
     pub(super) fn pending_image_owners(&self) -> impl Iterator<Item = u32> + '_ { self.image_loads.owners() }
-    pub(super) fn has_pending_image_loads(&self) -> bool { self.image_loads.has_pending() }
+    pub(crate) fn pending_image_snapshots(&self, programs: &BTreeMap<u32, &Vm>, ordinary: &crate::ordinary_native::OrdinaryNativeServices)
+        -> anyhow::Result<BTreeMap<u32, PendingImageSnapshot>>
+    {
+        self.image_loads.snapshots(programs, ordinary)
+    }
+
+    pub(crate) fn prepare_pending_image_restore(&self, saved: BTreeMap<u32, PendingImageSnapshot>,
+        program_matches: impl Fn(u32, u32, usize) -> bool, data: &crate::cst_state::PreparedScriptDataObjects,
+        save_root: &std::path::Path,
+    ) -> anyhow::Result<PreparedImageLoads> {
+        material_async::Loads::prepare_snapshots(saved, program_matches, |handle| data.shared_raw_image(handle),
+            save_root, self.aliases_initialized.then(|| self.animation_aliases.clone()), self.initialized,
+            &self.frames.keys().cloned().collect()).map(PreparedImageLoads)
+    }
+
+    pub(crate) fn install_pending_image_restore(&mut self, prepared: PreparedImageLoads) {
+        self.image_loads = prepared.0;
+    }
+
     pub(super) fn cancel_image_load(&mut self, owner: u32) { self.image_loads.cancel(owner); }
     /// 69aa68..69aa77 uses the same wrapper as both a sole static source and
     /// the current image. Current-only writes must reach that retained source
@@ -203,10 +249,11 @@ impl ImageManager {
         let cost = cache_cost(frame)?;
         if self.resident_byte_budget {
             let rgba = frame.pixels().len();
-            if rgba > self.capacity || cost > MAX_CACHE { return Ok(()); }
+            let capacity = self.resident_capacity();
+            if rgba > capacity || cost > MAX_CACHE { return Ok(()); }
             // Keep the pre-skip working set. Explicit cache requests may
             // still populate unused space without evicting a resident image.
-            if self.fast_forward && self.rgba_bytes.saturating_add(rgba) > self.capacity {
+            if self.fast_forward && self.rgba_bytes.saturating_add(rgba) > capacity {
                 return Ok(());
             }
             self.trim_resident(rgba);
@@ -233,6 +280,37 @@ impl ImageManager {
 }
 
 impl LoggingHost<'_> {
+    pub(super) fn async_image_records(&self) -> bool {
+        self.data_services.image_manager.async_enabled
+    }
+
+    pub(super) fn queue_image_records(&mut self, name: String, destination: ImageRecordDestination) -> Result<NativeReturn> {
+        let owner = self.execution.current_task_id;
+        let manager = &self.data_services.image_manager;
+        let aliases = manager.aliases_initialized.then(|| manager.animation_aliases.clone());
+        let cached = manager.frames.keys().cloned().collect();
+        let warm = self.data_services.ordinary.image_predecode_snapshot();
+        let ahead = self.data_services.ordinary.image_ahead_snapshot();
+        self.data_services.image_manager.image_loads.begin_records(owner, name, destination, aliases, cached, warm, ahead)?;
+        self.take_image_material(owner)?;
+        Ok(NativeReturn::Retry)
+    }
+
+    pub(super) fn resume_image_records(&mut self, vm: &mut Vm) -> Result<Option<NativeReturn>> {
+        let owner = self.execution.current_task_id;
+        if !self.data_services.image_manager.image_loads.saved(owner, material_async::Operation::Records) {
+            return Ok(None);
+        }
+        let Some(mut ready) = self.take_image_material(owner)? else { return Ok(Some(NativeReturn::Retry)); };
+        let ((name, _), destination) = ready.name.take().zip(ready.records.take())
+            .ok_or_else(|| native_state_error("native 703 image preparation lost its destination"))?;
+        ready.prefer_live_preloads(|name| self.data_services.ordinary.cached_resource_with_source(name).is_some());
+        self.data_services.image_manager.prepared_material = Some(ready);
+        let result = self.commit_image_records(&name, destination, vm);
+        self.data_services.image_manager.prepared_material = None;
+        result.map(Some)
+    }
+
     pub(super) fn with_encoded_image_batch<T>(&mut self, operation: impl FnOnce(&mut Self) -> T) -> T {
         let batch = self.data_services.image_manager.encoded_batch.get_mut();
         if batch.is_some() {
@@ -247,13 +325,21 @@ impl LoggingHost<'_> {
     pub(super) fn read_encoded_image_candidate(
         &self, candidate: &ResourceCandidate,
     ) -> cs2_runtime::RuntimeResult<Arc<Vec<u8>>> {
+        self.read_encoded_image_with(candidate, || self.resources.read_candidate(candidate).map(Some))?
+            .ok_or_else(|| RuntimeError::Archive("image resource exceeds 64 MiB".into()))
+    }
+
+    fn read_encoded_image_with(
+        &self, candidate: &ResourceCandidate,
+        read: impl FnOnce() -> cs2_runtime::RuntimeResult<Option<Vec<u8>>>,
+    ) -> cs2_runtime::RuntimeResult<Option<Arc<Vec<u8>>>> {
         let mut batch = self.data_services.image_manager.encoded_batch.borrow_mut();
         if let Some(batch) = batch.as_ref()
             && let Some((_, bytes)) = batch.assets.iter().find(|(source, _)| source == candidate)
         {
-            return Ok(bytes.clone());
+            return Ok(Some(bytes.clone()));
         }
-        let bytes = Arc::new(self.resources.read_candidate(candidate)?);
+        let Some(bytes) = read()?.map(Arc::new) else { return Ok(None); };
         if let Some(batch) = batch.as_mut()
             && batch.assets.len() < 256
             && batch.bytes + bytes.len() <= 24 * 1024 * 1024
@@ -261,7 +347,7 @@ impl LoggingHost<'_> {
             batch.bytes += bytes.len();
             batch.assets.push((candidate.clone(), bytes.clone()));
         }
-        Ok(bytes)
+        Ok(Some(bytes))
     }
 
     /// Ordinary710 shares the category, HG decoder and layer compositor with
@@ -269,8 +355,9 @@ impl LoggingHost<'_> {
     pub(super) fn load_image_resource_native710(&mut self, args: &[u8], vm: &Vm) -> Result<NativeReturn> {
         let entered = std::time::Instant::now();
         let owner = self.execution.current_task_id;
-        if self.data_services.image_manager.image_loads.saved(owner) {
-            return self.poll_image_resource710();
+        let operation = material_async::Operation::Resource;
+        if self.data_services.image_manager.image_loads.saved(owner, operation) {
+            return self.poll_image_material(operation);
         }
         if args.len() != 4 {
             return Err(native_state_error("native 710 requires exactly one filename address"));
@@ -300,25 +387,49 @@ impl LoggingHost<'_> {
             let name = super::sound_native::decode_name(super::ScriptTextEncoding::Cp932, &name)?;
             return self.commit_image_resource710(&name, id);
         }
-        let warm = self.data_services.ordinary.image_predecode_snapshot();
-        let manager = &mut self.data_services.image_manager;
-        let aliases = manager.aliases_initialized.then(|| manager.animation_aliases.clone());
-        let cached = manager.frames.keys().cloned().collect();
-        manager.image_loads.begin(owner, decoded, self.storage.save_root.to_owned(), aliases, manager.initialized, cached, warm)?;
-        // Even a very fast worker cannot complete in the initial invocation.
-        // Retain the KCS native PC and evaluated filename before any I/O.
-        let resources = self.data_services.sound_async.resources.get_or_insert_with(|| Arc::new(self.resources.clone())).clone();
-        self.data_services.image_manager.image_loads.poll(owner, resources)?;
+        self.queue_image_material(operation, decoded)?;
         super::perf_detail::visual_note("image_material", format!("event=queued owner={owner} enqueue_us={}", entered.elapsed().as_micros()));
         Ok(NativeReturn::Retry)
     }
 
-    fn poll_image_resource710(&mut self) -> Result<NativeReturn> {
+    fn queue_image_material(&mut self, operation: material_async::Operation, name: String) -> Result<()> {
+        let owner = self.execution.current_task_id;
+        let warm = self.data_services.ordinary.image_predecode_snapshot();
+        let ahead = self.data_services.ordinary.image_ahead_snapshot();
+        let manager = &mut self.data_services.image_manager;
+        let aliases = manager.aliases_initialized.then(|| manager.animation_aliases.clone());
+        let cached = manager.frames.keys().cloned().collect();
+        manager.image_loads.begin(owner, operation, name, self.storage.save_root.to_owned(), aliases, manager.initialized, cached, warm, ahead)?;
+        // Even a very fast worker cannot complete in the initial invocation.
+        // Retain the KCS native PC and evaluated filename before any I/O.
+        self.take_image_material(owner)?;
+        Ok(())
+    }
+
+    fn take_image_material(&mut self, owner: u32) -> Result<Option<material_async::Ready>> {
+        let resources = self.data_services.sound_async.resources.get_or_insert_with(|| Arc::new(self.resources.clone())).clone();
+        self.data_services.image_manager.image_loads.poll(owner, resources)
+    }
+
+    fn poll_image_material(&mut self, operation: material_async::Operation) -> Result<NativeReturn> {
         let started = std::time::Instant::now();
         let owner = self.execution.current_task_id;
-        let resources = self.data_services.sound_async.resources.get_or_insert_with(|| Arc::new(self.resources.clone())).clone();
-        let Some(mut ready) = self.data_services.image_manager.image_loads.poll(owner, resources)? else { return Ok(NativeReturn::Retry); };
+        let Some(mut ready) = self.take_image_material(owner)? else { return Ok(NativeReturn::Retry); };
+        if let Some(raw) = ready.raw.take() {
+            let frame = self.patch_decoded_image_frame(&raw.bytes, raw.id, raw.decoded?)?;
+            return self.commit_raw_image_wrapper364(frame);
+        }
+        if let Some(list) = ready.list.take() {
+            ready.prefer_live_preloads(|name| self.data_services.ordinary.cached_resource_with_source(name).is_some());
+            self.data_services.image_manager.prepared_material = Some(ready);
+            let result = self.commit_image_list111(list);
+            self.data_services.image_manager.prepared_material = None;
+            return result;
+        }
         let Some((name, id)) = ready.name.take() else { return Ok(NativeReturn::Value(0)); };
+        if matches!(operation, material_async::Operation::Wrapper | material_async::Operation::Preload) {
+            ready.prefer_live_preloads(|name| self.data_services.ordinary.cached_resource_with_source(name).is_some());
+        }
         let manager = &mut self.data_services.image_manager;
         if !manager.aliases_initialized && let Some(aliases) = ready.aliases.take() {
             manager.animation_aliases = aliases; manager.aliases_initialized = true;
@@ -329,13 +440,122 @@ impl LoggingHost<'_> {
         let detail = format!("owner={owner} resource={name:?} read_us={} decode_us={} background_us={} source_bytes={} decoded_bytes={} prewarm_hits={}",
             ready.read_us, ready.decode_us, ready.wall_us, ready.source_bytes, ready.decoded_bytes, ready.warm_hits);
         manager.prepared_material = Some(ready);
-        let result = self.commit_image_resource710(&name, id);
+        let result = match operation {
+            material_async::Operation::Resource => self.commit_image_resource710(&name, id),
+            material_async::Operation::Wrapper | material_async::Operation::Preload => self.commit_static_image_plan(operation, &name),
+            material_async::Operation::Raw => Err(native_state_error("raw image material is missing its decoded frame")),
+            material_async::Operation::List => Err(native_state_error("image list material is missing its prepared list")),
+            material_async::Operation::Records => Err(native_state_error("image record material requires its VM destination")),
+        };
         self.data_services.image_manager.prepared_material = None;
         let detail = format!("{detail} commit_us={}", started.elapsed().as_micros());
         super::perf_detail::visual_note("image_material", format!("event=completed {detail}"));
         self.observation.events.push(super::LogicEvent { frame: self.observation.frame, kind: "image-material".into(),
             detail });
         result
+    }
+
+    pub(super) fn image_wrapper_list111(&mut self, args: &[u8], vm: &Vm) -> Result<NativeReturn> {
+        let owner = self.execution.current_task_id;
+        let operation = material_async::Operation::List;
+        if self.data_services.image_manager.image_loads.saved(owner, operation) {
+            return self.poll_image_material(operation);
+        }
+        let names = expand_kcs_format(vm, &vm.read_string(read_u32(args, 0)?)?, 0)?;
+        // ASCII space is the native's only list separator.
+        let tokens = trim_nul(&names).split(|&byte| byte == b' ').filter(|token| !token.is_empty());
+        if !self.data_services.image_manager.async_enabled
+            || tokens.clone().take(material_async::MAX_LIST_PREPARATION + 1).count() > material_async::MAX_LIST_PREPARATION
+        {
+            let mut image = None;
+            for token in tokens {
+                if let Some((name, id)) = self.resolve_image_list_item(token).map_err(material_async::ListFailure::error)? {
+                    self.add_image_list_item(&mut image, &name, id)?;
+                }
+            }
+            return self.finish_image_list111(image);
+        }
+        let mut list = material_async::ImageList { names: Vec::new(), failure: None };
+        for token in tokens {
+            match self.resolve_image_list_item(token) {
+                Ok(Some(item)) => list.names.push(item),
+                Ok(None) => {}
+                Err(error) => { list.failure = Some(error); break; }
+            }
+        }
+        let manager = &self.data_services.image_manager;
+        if list.names.iter().all(|(name, id)| manager.geometry(name, *id).is_some()) {
+            return self.commit_image_list111(list);
+        }
+        let warm = self.data_services.ordinary.image_predecode_snapshot();
+        let ahead = self.data_services.ordinary.image_ahead_snapshot();
+        let cached = manager.frames.keys().cloned().collect();
+        self.data_services.image_manager.image_loads.begin_list(owner, list, cached, warm, ahead)?;
+        self.take_image_material(owner)?;
+        Ok(NativeReturn::Retry)
+    }
+
+    fn resolve_image_list_item(&self, token: &[u8]) -> std::result::Result<Option<(String, u32)>, material_async::ListFailure> {
+        let (name, id) = super::image_pixels::image_reference(token).map_err(|_| material_async::ListFailure::NameLength)?;
+        let name = self.execution.text_encoding.decode(&name);
+        let names = self.resources.category_names(b"image", &name).map_err(|_| material_async::ListFailure::Category)?;
+        Ok(names.iter().find(|name| self.resources.find(name).is_some()).or_else(|| names.first())
+            .map(|name| (name.clone(), id)))
+    }
+
+    fn add_image_list_item(&mut self, image: &mut Option<RgbaFrame>, name: &str, id: u32) -> Result<()> {
+        let Some(next) = self.load_managed_image(name, id, false)? else { return Ok(()); };
+        *image = Some(match image.as_ref() {
+            Some(target) => super::image_pixels::composite_colors(target, &next)?,
+            None => next,
+        });
+        Ok(())
+    }
+
+    fn commit_image_list111(&mut self, list: material_async::ImageList) -> Result<NativeReturn> {
+        let mut image = None;
+        for (name, id) in list.names { self.add_image_list_item(&mut image, &name, id)?; }
+        if let Some(error) = list.failure { return Err(error.error()); }
+        self.finish_image_list111(image)
+    }
+
+    fn finish_image_list111(&mut self, image: Option<RgbaFrame>) -> Result<NativeReturn> {
+        let Some(image) = image else { return Ok(NativeReturn::Value(0)); };
+        // The cache keeps its source storage depth until the wrapper copies it.
+        let mut metadata = image.metadata();
+        metadata.bit_depth = 32;
+        Ok(NativeReturn::Value(self.register_image_wrapper(image.with_raw_metadata(metadata), true)?))
+    }
+
+    pub(super) fn raw_image_wrapper364(&mut self, args: &[u8]) -> Result<NativeReturn> {
+        let owner = self.execution.current_task_id;
+        let operation = material_async::Operation::Raw;
+        if self.data_services.image_manager.image_loads.saved(owner, operation) {
+            return self.poll_image_material(operation);
+        }
+        let handle = read_u32(args, 0)?;
+        if handle == 0 { return Ok(NativeReturn::Value(0)); }
+        let id = read_u32(args, 4)?;
+        let bytes = self.data_services.ordinary.shared_raw_image(handle)?;
+        if self.data_services.image_manager.async_enabled {
+            let warm = self.data_services.ordinary.image_predecode_snapshot();
+            self.data_services.image_manager.image_loads.begin_raw(owner, handle, bytes, id, warm)?;
+            self.take_image_material(owner)?;
+            return Ok(NativeReturn::Retry);
+        }
+        let frame = self.decode_managed_image_frame(&bytes, id)?;
+        self.commit_raw_image_wrapper364(frame)
+    }
+
+    fn commit_raw_image_wrapper364(&mut self, frame: Option<RgbaFrame>) -> Result<NativeReturn> {
+        let Some(mut frame) = frame else { return Ok(NativeReturn::Value(0)); };
+        // 0x59794d..0x597962 converts BGR24 to BGRA32 with opaque alpha.
+        if frame.metadata().bit_depth == 24 {
+            let mut metadata = frame.metadata();
+            metadata.bit_depth = 32;
+            frame = frame.with_raw_metadata(metadata);
+        }
+        Ok(NativeReturn::Value(self.register_image_wrapper(frame, true)?))
     }
 
     fn commit_image_resource710(&mut self, name: &str, id: u32) -> Result<NativeReturn> {
@@ -441,6 +661,22 @@ impl LoggingHost<'_> {
 
     fn load_resource_animation_layer(&mut self, name: &str, anm_name: &str) -> Result<Option<ResourceLayer>> {
         let Some((path, bytes)) = self.read_shared_image_asset(name, false)? else { return Ok(None); };
+        if bytes.starts_with(b"HG-3") && self.data_services.image_manager.async_enabled && !self.managed_hg3_patch_enabled() {
+            let prepared = self.data_services.image_manager.prepared_material.as_ref();
+            let source = match prepared.and_then(|ready| ready.animated_source(&bytes)) {
+                Some(source) => source,
+                None => Arc::new(animation_frames::Source::parse(path, Arc::clone(&bytes))?),
+            };
+            let Some(first) = source.ids().next() else { return Ok(None); };
+            let Some(last) = source.ids().next_back() else { return Ok(None); };
+            let image = match prepared.and_then(|ready| ready.frame(&bytes, first)) {
+                Some(result) => source.retained(result?.ok_or_else(|| native_state_error("native 710 prepared animation frame is missing"))?, first),
+                None => source.decode(first)?,
+            };
+            let animation = self.load_resource_animation(anm_name, last)?;
+            return Ok(Some(ResourceLayer { frames: BTreeMap::from([(first, image)]), animation,
+                selected: first, lazy: Some(animation_frames::LazyFrames::new(source, first)) }));
+        }
         let mut frames = BTreeMap::new();
         if bytes.starts_with(b"HG-3") {
             let file = {
@@ -481,16 +717,21 @@ impl LoggingHost<'_> {
             }
             frames.insert(0, frame);
         }
-        if frames.is_empty() { return Ok(None); }
+        let Some((&last, _)) = frames.last_key_value() else { return Ok(None); };
+        let animation = self.load_resource_animation(anm_name, last)?;
+        ResourceLayer::new(frames, animation).map(Some)
+    }
+
+    fn load_resource_animation(&self, anm_name: &str, last: u32) -> Result<cs2_script::ImageAnimation> {
         let mut animation = cs2_script::ImageAnimation::default();
         if let Some(bytes) = self.read_managed_image_bytes(anm_name)? {
             // The original keeps its initial frame when companion loading
             // fails. A malformed nonempty body is an explicit diagnostic here.
-            animation.load(&bytes, *frames.last_key_value().unwrap().0)
+            animation.load(&bytes, last)
                 .map_err(|_| native_state_error("native 710 companion ANM is malformed"))?;
             animation.reset_time_on_update = true;
         }
-        ResourceLayer::new(frames, animation).map(Some)
+        Ok(animation)
     }
 
     pub(super) fn release_image_resource_layers(&mut self, handle: u32) {
@@ -518,6 +759,7 @@ impl LoggingHost<'_> {
 
     pub(super) fn restart_image_resource_animation(&mut self, handle: u32) {
         if let Some(layers) = self.data_services.image_manager.resource_layers.get_mut(&handle) {
+            for layer in &mut layers.layers { let _ = layer.animation.frame_change(); }
             layers.pending = Some(ResourceAnimationRound {
                 now: u32::MAX, cursor: 0, restart: true, started: false, changed: false,
             });
@@ -565,22 +807,31 @@ impl LoggingHost<'_> {
             now, cursor: 0, restart: false, started: false, changed: false,
         });
         while let Some(layer) = layers.layers.get_mut(round.cursor) {
-            let reset = layer.frames.contains_key(&10000);
-            let done = if round.restart && !round.started {
-                round.started = true;
-                layer.animation.restart_with_random(budget, reset, &mut || self.execution.script_random.next_integer())
-            } else {
-                layer.animation.update_with_random(round.now, budget, reset, &mut || self.execution.script_random.next_integer())
-            }.map_err(|_| native_state_error("native 710 internal ANM instruction is invalid"))?;
-            if !done { return Ok(false); }
-            if let Some(frame) = layer.animation.frame_change() {
+            if layer.animation.pending_frame_change().is_none() {
+                let reset = layer.contains_frame(10000);
+                let done = if round.restart && !round.started {
+                    round.started = true;
+                    layer.animation.restart_with_random(budget, reset, &mut || self.execution.script_random.next_integer())
+                } else {
+                    layer.animation.update_with_random(round.now, budget, reset, &mut || self.execution.script_random.next_integer())
+                }.map_err(|_| native_state_error("native 710 internal ANM instruction is invalid"))?;
+                if !done { return Ok(false); }
+            }
+            if let Some(frame) = layer.animation.pending_frame_change() {
+                let id = frame as u32;
+                if let Some(lazy) = &mut layer.lazy && lazy.contains(id)
+                    && !lazy.prepare(id, &mut layer.frames)? { return Ok(false); }
+                let _ = layer.animation.frame_change();
                 // Missing frame IDs retain the previous image, but display
                 // position/visibility/opacity changes still invalidate it.
-                if layer.frames.contains_key(&(frame as u32)) { layer.selected = frame as u32; }
+                if layer.frames.contains_key(&id) { layer.selected = id; }
                 round.changed = true;
                 if let Some(surface) = &mut layers.surface {
                     resource_surface::invalidate(surface, layer, round.cursor, true)?;
                 }
+            }
+            if let Some(lazy) = &mut layer.lazy {
+                lazy.prefetch(layer.animation.next_literal_frames(), &layer.frames);
             }
             round.cursor += 1;
             round.started = false;
@@ -636,6 +887,10 @@ impl LoggingHost<'_> {
                 Ok(NativeReturn::Continue)
             }
             460 | 681 => {
+                let operation = if index == 681 { material_async::Operation::Preload } else { material_async::Operation::Wrapper };
+                if self.data_services.image_manager.image_loads.saved(self.execution.current_task_id, operation) {
+                    return self.poll_image_material(operation);
+                }
                 let expanded = expand_kcs_format(vm, &vm.read_string(read_u32(args, 0)?)?, 0)?;
                 let name = trim_nul(&expanded);
                 if name.len() >= 260 {
@@ -648,22 +903,30 @@ impl LoggingHost<'_> {
                     .map_err(|_| native_state_error("native 681 image category resolution failed"))?;
                 let resolved = names.first()
                     .ok_or_else(|| native_state_error("native 681 category resolved no image names"))?;
-                // A real decode is required even if image caching is disabled;
-                // successful 681 drops its temporary wrapper after caching.
-                let image = self.load_managed_image_plan(resolved, index == 681)?;
-                if index == 681 {
-                    Ok(NativeReturn::Continue)
-                } else {
-                    // 460 returns its wrapper without the task +0xdc owner
-                    // registration performed by ordinary 111/364.
-                    Ok(NativeReturn::Value(match image {
-                        Some(frame) => self.register_image_wrapper(frame, false)?,
-                        None => 0,
-                    }))
+                if self.data_services.image_manager.async_enabled {
+                    let cached = managed_plan_frame_names(resolved, 0)?.iter().all(|(name, id)|
+                        self.data_services.image_manager.geometry(name, *id).is_some());
+                    if !cached {
+                        self.queue_image_material(operation, resolved.clone())?;
+                        return Ok(NativeReturn::Retry);
+                    }
                 }
+                self.commit_static_image_plan(operation, resolved)
             }
             _ => Err(cs2_script::ScriptError::UnimplementedNativeCall { index }),
         }
+    }
+
+    fn commit_static_image_plan(&mut self, operation: material_async::Operation, name: &str) -> Result<NativeReturn> {
+        let preload = operation == material_async::Operation::Preload;
+        // Native 681 loads even with caching disabled and drops its wrapper.
+        let image = self.load_managed_image_plan(name, preload)?;
+        if preload { return Ok(NativeReturn::Continue); }
+        // 460's wrapper has no ordinary task image-owner registration.
+        Ok(NativeReturn::Value(match image {
+            Some(frame) => self.register_image_wrapper(frame, false)?,
+            None => 0,
+        }))
     }
 
     fn initialize_animation_aliases(&mut self) -> Result<()> {
@@ -784,8 +1047,8 @@ impl LoggingHost<'_> {
             && let Some(frame) = &frame
         {
             self.observation.events.push(super::LogicEvent { frame: self.observation.frame, kind: "hatsumira-large-hg".into(),
-                detail: format!("resource={path:?} frame_id={id} sha256={} size={}x{} rgba_bytes={}",
-                    super::particle_plugin_digest::sha256(bytes), frame.width(), frame.height(), frame.pixels().len()),
+                detail: format!("resource={path:?} frame_id={id} size={}x{} rgba_bytes={}",
+                    frame.width(), frame.height(), frame.pixels().len()),
             });
         }
         Ok(frame.map(|frame| name_image_frame(frame, path, id)))
@@ -806,6 +1069,11 @@ impl LoggingHost<'_> {
                 frame
             }
         }};
+        self.patch_decoded_image_frame(bytes, id, Some(frame))
+    }
+
+    fn patch_decoded_image_frame(&mut self, bytes: &[u8], id: u32, frame: Option<RgbaFrame>) -> Result<Option<RgbaFrame>> {
+        let Some(frame) = frame else { return Ok(None); };
         if !bytes.starts_with(b"HG-3") { return Ok(Some(frame)); }
         self.apply_managed_hg3_patch(bytes, id, None, frame).map(Some)
     }
@@ -813,7 +1081,19 @@ impl LoggingHost<'_> {
     fn apply_managed_hg3_patch(&mut self, bytes: &[u8], id: u32, source: Option<&HgFrame>,
         frame: RgbaFrame) -> Result<RgbaFrame> {
         let _timing = super::measure_host_phase(super::HostPhase::Patch);
-        let enabled = match self.data_services.image_manager.island_patch_enabled {
+        if !self.managed_hg3_patch_enabled() { return Ok(frame); }
+        let mut warnings = Vec::new();
+        let replacement = island_patch::apply(self.resources, bytes, id, source, frame,
+            &mut |warning| warnings.push(warning));
+        for warning in warnings {
+            self.observation.events.push(super::LogicEvent { frame: self.observation.frame,
+                kind: "island-image-patch".into(), detail: warning });
+        }
+        replacement
+    }
+
+    fn managed_hg3_patch_enabled(&mut self) -> bool {
+        match self.data_services.image_manager.island_patch_enabled {
             Some(enabled) => enabled,
             None => {
                 // Keep the precise read/directory failure. Only successful
@@ -823,16 +1103,7 @@ impl LoggingHost<'_> {
                 self.data_services.image_manager.island_patch_enabled = Some(enabled);
                 enabled
             }
-        };
-        if !enabled { return Ok(frame); }
-        let mut warnings = Vec::new();
-        let replacement = island_patch::apply(self.resources, bytes, id, source, frame,
-            &mut |warning| warnings.push(warning));
-        for warning in warnings {
-            self.observation.events.push(super::LogicEvent { frame: self.observation.frame,
-                kind: "island-image-patch".into(), detail: warning });
         }
-        replacement
     }
 
     pub(super) fn image_is_animation_resource(&mut self, name: &str) -> Result<bool> {
@@ -891,40 +1162,14 @@ impl LoggingHost<'_> {
     }
 
     pub(super) fn load_managed_image_plan(&mut self, name: &str, request_cache: bool) -> Result<Option<RgbaFrame>> {
-        self.load_managed_image_plan_selected(name, 0, request_cache, false)
+        self.with_encoded_image_batch(|host| host.load_managed_image_plan_selected(name, request_cache))
     }
 
-    fn load_managed_image_plan_selected(&mut self, name: &str, id: u32,
-        request_cache: bool, animation_initial: bool) -> Result<Option<RgbaFrame>> {
-        // 0x5c9850 removes the extension before splitting comma selectors.
-        // Physical part i is stem + "_" + i zeroes + first selector byte.
-        let (components, extension) = image_plan_components(name);
-        let Some(base) = components.first() else { return Ok(None); };
-        if components.len() == 1 {
-            let id = if animation_initial { self.initial_resource_frame_id(name, id)? } else { id };
-            return self.load_managed_image(name, id, request_cache);
-        }
-        if components.len() > 65 {
-            return Err(native_state_error("native 681 image plan exceeds 64 layer selectors"));
-        }
-        let dot = name.rfind('.').filter(|&dot|
-            name[..dot].rfind(['/', '\\']).is_none_or(|slash| slash < dot)).unwrap_or(name.len());
-        let (selectors, _, invalid) = encoding_rs::SHIFT_JIS.encode(&name[..dot]);
-        if invalid || selectors.len() >= 256 {
-            return Err(native_state_error("image layer selector table exceeds its CP932 buffer"));
-        }
-        let mut names = Vec::new();
-        for (index, selector) in components[1..].iter().enumerate() {
-            let first = selector.as_bytes()[0];
-            if first == b'0' { continue; }
-            if !first.is_ascii() {
-                return Err(native_state_error("native 681 non-ASCII first-byte layer selector is unsupported"));
-            }
-            let part = format!("{base}_{}{first_char}.{extension}",
-                "0".repeat(index), first_char = char::from(first));
-            let id = if animation_initial { self.initial_resource_frame_id(&part, 0)? } else { 0 };
-            names.push((part, id));
-        }
+    fn load_managed_image_plan_selected(&mut self, name: &str, request_cache: bool) -> Result<Option<RgbaFrame>> {
+        let names = managed_plan_frame_names(name, 0)?;
+        let (components, _) = image_plan_components(name);
+        if components.is_empty() { return Ok(None); }
+        if components.len() == 1 { return self.load_managed_image(name, 0, request_cache); }
         self.ensure_image_manager()?;
         let mut geometry = PlanGeometry::default();
         // 0x5c9980..0x5c9ba8 is a metadata-only pass. In particular a later
@@ -952,18 +1197,6 @@ impl LoggingHost<'_> {
         output.finish().map(Some)
     }
 
-    fn initial_resource_frame_id(&mut self, name: &str, requested: u32) -> Result<u32> {
-        if !self.image_is_animation_resource(name)? { return Ok(requested); }
-        let Some(bytes) = self.read_managed_image_bytes(name)? else { return Ok(0); };
-        // The retained image receiver enumerates HG-3 IDs as unsigned map
-        // keys. Other dispatchers supply only zero. ANM existence selects
-        // this initial image; it does not execute or start the time line.
-        if !bytes.starts_with(b"HG-3") { return Ok(0); }
-        let file = cs2_formats::HgFile::parse(&bytes)
-            .map_err(|_| native_state_error("native 710 animated HG frame directory is malformed"))?;
-        Ok(file.frames.iter().map(|frame| frame.id).min().unwrap_or(0))
-    }
-
     pub(super) fn read_managed_image_bytes(&self, name: &str) -> Result<Option<Vec<u8>>> {
         Ok(self.read_managed_image_asset(name, false)?.map(|(_, bytes)| bytes))
     }
@@ -979,32 +1212,32 @@ impl LoggingHost<'_> {
             .map(|(path, bytes)| (path, Arc::unwrap_or_clone(bytes))))
     }
 
-    fn read_shared_image_asset(&self, name: &str, raw: bool) -> Result<Option<(String, Arc<Vec<u8>>)>> {
+    pub(super) fn read_shared_image_asset(&self, name: &str, raw: bool) -> Result<Option<(String, Arc<Vec<u8>>)>> {
         let _timing = super::measure_host_phase(super::HostPhase::Read);
         if let Some(asset) = self.data_services.image_manager.prepared_material.as_ref().and_then(|ready| ready.asset(name, raw)) { return Ok(asset); }
         if name.encode_utf16().count() >= 260 {
             return Err(native_state_error("image manager name exceeds 259 UTF-16 units"));
         }
-        if let Some(bytes) = self.data_services.ordinary.cached_resource(name) {
-            return Ok((raw || !bytes.is_empty()).then(|| (name.to_owned(), Arc::new(bytes.to_vec()))));
+        if let Some(resource) = self.data_services.ordinary.cached_resource_with_source(name) {
+            return Ok((raw || !resource.bytes.is_empty()).then(|| (name.to_owned(), Arc::clone(&resource.bytes))));
         }
-        let Some(candidate) = self.resources.resolve_mode_utf16(
-            &name.encode_utf16().collect::<Vec<_>>(), cs2_runtime::resource_router::ResourceMode::LooseFirst,
-        )
-            .map_err(|_| native_state_error("image resource routing failed"))? else { return Ok(None); };
-        let candidate = candidate.value;
-        if candidate.size > MAX_FILE as u64 {
-            return Err(native_state_error("image manager resource exceeds 64 MiB"));
-        }
-        match self.read_encoded_image_candidate(candidate) {
-            Ok(bytes) if !raw && bytes.is_empty() => Ok(None),
-            Ok(bytes) if bytes.len() <= MAX_FILE => Ok(Some((candidate.name.clone(), bytes))),
-            Ok(_) => Err(native_state_error("image manager resource exceeds 64 MiB")),
-            Err(RuntimeError::ResourceNotFound(_)) => Ok(None),
-            Err(RuntimeError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound
-                || (!raw && source.kind() == std::io::ErrorKind::PermissionDenied) => Ok(None),
-            Err(_) => Err(native_state_error("image manager resource read failed")),
-        }
+        self.resources.with_open_resource(
+            name, cs2_runtime::resource_router::ResourceMode::LooseFirst,
+            |candidate, _, read| {
+                if candidate.size > MAX_FILE as u64 {
+                    return Err(native_state_error("image manager resource exceeds 64 MiB"));
+                }
+                match self.read_encoded_image_with(candidate, || read(MAX_FILE)) {
+                    Ok(Some(bytes)) if !raw && bytes.is_empty() => Ok(None),
+                    Ok(Some(bytes)) => Ok(Some((candidate.name.clone(), bytes))),
+                    Ok(None) => Err(native_state_error("image manager resource read failed")),
+                    Err(RuntimeError::ResourceNotFound(_)) => Ok(None),
+                    Err(RuntimeError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound
+                        || (!raw && source.kind() == std::io::ErrorKind::PermissionDenied) => Ok(None),
+                    Err(_) => Err(native_state_error("image manager resource read failed")),
+                }
+            },
+        ).map_err(|_| native_state_error("image resource routing failed"))?.transpose().map(Option::flatten)
     }
 }
 
@@ -1018,6 +1251,33 @@ fn image_plan_components(name: &str) -> (Vec<&str>, &str) {
         name[..dot].rfind(['/', '\\']).is_none_or(|slash| slash < dot));
     let (stem, extension) = dot.map_or((name, ""), |dot| (&name[..dot], &name[dot + 1..]));
     (stem.split(',').filter(|part| !part.is_empty()).collect(), extension)
+}
+
+fn managed_plan_frame_names(name: &str, id: u32) -> Result<Vec<(String, u32)>> {
+    // 0x5c9850 removes the extension before splitting comma selectors.
+    let (components, extension) = image_plan_components(name);
+    let Some(base) = components.first() else { return Ok(Vec::new()); };
+    if components.len() == 1 { return Ok(vec![(name.to_owned(), id)]); }
+    if components.len() > 65 {
+        return Err(native_state_error("native 681 image plan exceeds 64 layer selectors"));
+    }
+    let dot = name.rfind('.').filter(|&dot|
+        name[..dot].rfind(['/', '\\']).is_none_or(|slash| slash < dot)).unwrap_or(name.len());
+    let (selectors, _, invalid) = encoding_rs::SHIFT_JIS.encode(&name[..dot]);
+    if invalid || selectors.len() >= 256 {
+        return Err(native_state_error("image layer selector table exceeds its CP932 buffer"));
+    }
+    let mut names = Vec::new();
+    for (index, selector) in components[1..].iter().enumerate() {
+        let first = selector.as_bytes()[0];
+        if first == b'0' { continue; }
+        if !first.is_ascii() {
+            return Err(native_state_error("native 681 non-ASCII first-byte layer selector is unsupported"));
+        }
+        names.push((format!("{base}_{}{first_char}.{extension}",
+            "0".repeat(index), first_char = char::from(first)), 0));
+    }
+    Ok(names)
 }
 
 fn with_extension(name: &str, extension: Option<&str>) -> String {
@@ -1229,13 +1489,29 @@ struct ResourceLayer {
     frames: BTreeMap<u32, RgbaFrame>,
     animation: cs2_script::ImageAnimation,
     selected: u32,
+    lazy: Option<animation_frames::LazyFrames>,
 }
 
 impl ResourceLayer {
     fn new(frames: BTreeMap<u32, RgbaFrame>, animation: cs2_script::ImageAnimation) -> Result<Self> {
         let selected = *frames.first_key_value()
             .ok_or_else(|| native_state_error("retained image layer has no frames"))?.0;
-        Ok(Self { frames, animation, selected })
+        Ok(Self { frames, animation, selected, lazy: None })
+    }
+
+    fn contains_frame(&self, id: u32) -> bool {
+        self.frames.contains_key(&id) || self.lazy.as_ref().is_some_and(|lazy| lazy.contains(id))
+    }
+
+    fn materialize_all(&mut self) -> Result<()> {
+        if let Some(lazy) = self.lazy.take() {
+            for id in lazy.source.ids() {
+                if let std::collections::btree_map::Entry::Vacant(slot) = self.frames.entry(id) {
+                    slot.insert(lazy.source.decode(id)?);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1268,6 +1544,11 @@ impl ResourceLayers {
         let mut geometry = PlanGeometry::default();
         let mut bytes = 0usize;
         for layer in layers {
+            if let Some(lazy) = &layer.lazy {
+                bytes = bytes.checked_add(lazy.source.include_geometry(&mut geometry)?)
+                    .filter(|&n| n <= MAX_CACHE).ok_or_else(|| native_state_error("retained image layers exceed 256 MiB"))?;
+                continue;
+            }
             for frame in layer.frames.values() {
                 bytes = bytes.checked_add(frame.pixels().len()).filter(|&n| n <= MAX_CACHE)
                     .ok_or_else(|| native_state_error("retained image layers exceed 256 MiB"))?;
@@ -1507,15 +1788,35 @@ pub(super) fn decode_image_frame(bytes: &[u8], id: u32) -> Result<Option<RgbaFra
             .map(|frame| Some(frame.with_raw_metadata(metadata)))
             .map_err(|_| native_state_error("image dispatcher JPEG frame construction failed"));
     }
-    let file = cs2_formats::HgFile::parse(bytes)
-        .map_err(|error| native_state_error_owned(format!("image manager HG header parse failed: {error}")))?;
-    let selection = if file.signature == *b"HG-2" && file.version as u16 == 0x10 {
-        AnimationFrameSelection::Index(0)
+    let file = HgFile::parse(bytes).map_err(hg_header_parse_error)?;
+    decode_parsed_image_frame(bytes, &file, id, None)
+}
+
+fn hg_header_parse_error(error: cs2_formats::hg::HgError) -> cs2_script::ScriptError {
+    native_state_error_owned(format!("image manager HG header parse failed: {error}"))
+}
+
+fn hg_frame_index(file: &HgFile, id: u32) -> Option<usize> {
+    if file.signature == *b"HG-2" && file.version as u16 == 0x10 {
+        Some(0)
     } else {
-        if !file.frames.iter().any(|frame| frame.id == id) { return Ok(None); }
-        AnimationFrameSelection::Id(id)
+        file.frames.iter().position(|frame| frame.id == id)
+    }
+}
+
+fn decode_parsed_image_frame(
+    bytes: &[u8],
+    file: &HgFile,
+    id: u32,
+    inspection: Option<std::result::Result<&HgInspection, &RendererError>>,
+) -> Result<Option<RgbaFrame>> {
+    let Some(index) = hg_frame_index(file, id) else { return Ok(None); };
+    let frame = match inspection {
+        Some(Ok(inspection)) => HgFrameDecoder::with_inspection(bytes, file, inspection).decode(index),
+        Some(Err(error)) => Err(error.clone()),
+        None => RgbaFrame::decode_parsed_hg(bytes, file, AnimationFrameSelection::Index(index)),
     };
-    checked_hg_frame(RgbaFrame::decode_parsed_hg(bytes, &file, selection)).map(Some)
+    checked_hg_frame(frame).map(Some)
 }
 
 fn checked_hg_frame(frame: cs2_renderer::Result<RgbaFrame>) -> Result<RgbaFrame> {

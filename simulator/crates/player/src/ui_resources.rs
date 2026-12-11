@@ -1,8 +1,15 @@
 //! Bounded, data-only reader for the original executable's numeric UI resources.
 //! No module is loaded; these are templates, not executable resource providers.
+use std::{collections::BTreeMap, sync::Mutex};
+
 use anyhow::{Context, Result, bail};
 
-pub(super) struct UiResources { bytes: Vec<u8>, base: usize, sections: Vec<[u32; 3]> }
+pub(super) struct UiResources {
+    bytes: Vec<u8>,
+    base: usize,
+    sections: Vec<[u32; 3]>,
+    wide_labels: Mutex<BTreeMap<String, Vec<u16>>>,
+}
 pub(super) struct Reader<'a> { pub bytes: &'a [u8], pub at: usize }
 impl<'a> Reader<'a> {
     pub fn new(bytes: &'a [u8]) -> Self { Self { bytes, at: 0 } }
@@ -81,6 +88,11 @@ impl UiResources {
     /// Engine literals carry the same language tokens as the dialog resources.
     /// Locate the token in read-only file data; never call its PE resolver.
     pub fn wide_label(&self, token: &str) -> Result<Vec<u16>> {
+        if let Ok(labels) = self.wide_labels.lock()
+            && let Some(label) = labels.get(token)
+        {
+            return Ok(label.clone());
+        }
         let needle = token.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
         if needle.is_empty() { bail!("original UI label token is empty"); }
         let mut found = None;
@@ -94,7 +106,11 @@ impl UiResources {
             }
             found = Some(text);
         }
-        found.context("original UI language token literal is absent")
+        let label = found.context("original UI language token literal is absent")?;
+        if let Ok(mut labels) = self.wide_labels.lock() && labels.len() < 64 {
+            labels.insert(token.to_owned(), label.clone());
+        }
+        Ok(label)
     }
     pub fn read(path: &std::path::Path) -> Result<Self> {
         use std::io::Read;
@@ -118,7 +134,7 @@ impl UiResources {
             let at = table + index * 40;
             sections.push([dword(&bytes, at + 12)?, dword(&bytes, at + 16)?, dword(&bytes, at + 20)?]);
         }
-        let mut image = Self { bytes, base: 0, sections };
+        let mut image = Self { bytes, base: 0, sections, wide_labels: Mutex::default() };
         image.base = image.offset(rva)?;
         Ok(image)
     }

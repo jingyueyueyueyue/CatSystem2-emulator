@@ -10,9 +10,11 @@ impl HeadlessPlayer {
     pub fn open_window_session(path: impl AsRef<Path>) -> Result<Self> {
         #[cfg(all(windows, feature = "gpu-raster"))]
         gpu_raster::enable_window_device_output();
-        Self::enable_host_gpu_raster();
-        let mut player = Self::open_internal(path.as_ref(), None,
-            cs2_runtime::resource_router::GameLanguage::Automatic, ScriptRandom::for_session(), Some(0))?;
+        let open = || Self::open_internal(path.as_ref(), None,
+            cs2_runtime::resource_router::GameLanguage::Automatic, ScriptRandom::for_session(), Some(0));
+        #[cfg(all(windows, feature = "gpu-raster"))]
+        let open = || gpu_raster::open_with_device(open);
+        let mut player = open()?;
         player.disable_script_evidence_capture();
         Ok(player)
     }
@@ -42,8 +44,11 @@ impl HeadlessPlayer {
         path: impl AsRef<Path>, save_root: impl AsRef<Path>, language: cs2_runtime::resource_router::GameLanguage,
         available_memory_bytes: u64,
     ) -> Result<Self> {
-        Self::open_internal(path.as_ref(), Some(save_root.as_ref().to_path_buf()), language,
-            ScriptRandom::for_session(), Some(available_memory_bytes))
+        let open = || Self::open_internal(path.as_ref(), Some(save_root.as_ref().to_path_buf()), language,
+            ScriptRandom::for_session(), Some(available_memory_bytes));
+        #[cfg(all(target_os = "android", feature = "gpu-raster"))]
+        let open = || gpu_raster::open_with_device(open);
+        open()
     }
 
     pub(super) fn open_internal(
@@ -52,7 +57,7 @@ impl HeadlessPlayer {
     ) -> Result<Self> {
         let (root, scan) = measure_host_operation(HostPhase::OpenScan, || -> Result<_> {
             let root = GameRoot::open(path).context("open game directory")?;
-            let scan = root.scan_with_language(language).context("scan game directory")?;
+            let scan = root.scan_for_playback(language).context("scan game directory")?;
             Ok((root, scan))
         })?;
         let _timing = measure_host_phase(HostPhase::OpenInitialize);
@@ -113,7 +118,7 @@ impl HeadlessPlayer {
             auto_select: 0,
             string_values: BTreeMap::new(),
             next_task_id: 1,
-            task_parents: BTreeMap::new(),
+            task_parents: Default::default(),
             scene_nodes: BTreeMap::new(),
             image_handles: BTreeMap::new(),
             image_resources: BTreeMap::new(),
@@ -143,7 +148,6 @@ impl HeadlessPlayer {
             gpu_context: gpu_raster::fork_session_context(),
             image_frame: None,
             cst_images: BTreeMap::new(),
-            fes: None,
             cst: None,
             xml_handles: BTreeMap::new(),
             next_xml_handle: 1,
@@ -163,7 +167,7 @@ impl HeadlessPlayer {
             font,
             events: Vec::new(),
             log: Vec::new(),
-            particle_snapshot: ParticleSnapshot::default(),
+            particle_snapshot: PublishedParticles::default(),
         };
         player.log.push(format!(
             "opened {}: {} files, {} archives",
@@ -193,6 +197,7 @@ impl HeadlessPlayer {
             .and_then(|binary| cs2_runtime::native_profile::profile_for_pe_sha256(&binary.sha256, None));
         if let Some(available) = available_memory_bytes {
             player.enable_host_fast_forward(available);
+            player.configure_resource_cache_budgets(available);
             player.data_services.image_list_memory = fes_task_platform::ImageListMemory::new(available);
         }
         #[cfg(windows)]
@@ -381,7 +386,7 @@ impl HeadlessPlayer {
             .particles
             .get_mut(&task_id)
             .ok_or_else(|| anyhow::anyhow!("particle task {task_id} is not registered"))?;
-        particle.points = points;
+        particle.points = ParticlePoints::Explicit(points.into());
         Ok(())
     }
 
@@ -521,8 +526,8 @@ impl HeadlessPlayer {
                 byte_length: bytes.len(),
                 detail: format!(
                     "code={} data={} stack={}",
-                    program.code.len(),
-                    program.data.len(),
+                    program.code().len(),
+                    program.data().len(),
                     program.stack_size
                 ),
             }
@@ -531,7 +536,6 @@ impl HeadlessPlayer {
                 .context("parse CST entry")?;
             self.retire_direct_fes_for_entry()?;
             self.vm = None;
-            self.fes = None;
             self.cst = Some(CstRuntime::new(
                 document.clone(),
                 name.to_string(),
@@ -570,7 +574,6 @@ impl HeadlessPlayer {
             let root = self.current_task_id;
             let external = cs2_script::SharedExternalStorage::new(vec![0; self.external_size])?;
             self.with_host(|host| Ok(host.begin_direct_fes_entry(root, document, external)?))?;
-            self.fes = None;
             self.vm = None;
             self.cst = None;
             self.image_frame = None;
@@ -686,7 +689,7 @@ impl HeadlessPlayer {
             state: self.state.clone(),
             current_task_id: self.current_task_id,
             scene_nodes: self.scene_nodes.values().cloned().collect(),
-            particle_snapshot: self.particle_snapshot.clone(),
+            particle_snapshot: self.particle_snapshot.report()?,
             menu_item_requests: self.menu_item_requests.clone(),
             debug_mode: self.debug_mode,
             sound_config_enabled: self.sound_config_enabled,
@@ -694,8 +697,7 @@ impl HeadlessPlayer {
             frame_size: self.logical_size(),
             frame_in_progress: self.frame_in_progress(),
             frame_rgba: self.frame_rgba()?.to_vec(),
-            fes_exit_code: self.data_services.tasks.fes.direct_exit_code(self.current_task_id)
-                .or_else(|| self.fes.as_ref().and_then(|fes| fes.exit_code)),
+            fes_exit_code: self.data_services.tasks.fes.direct_exit_code(self.current_task_id),
             events: self.events.clone(),
             log: self.log.clone(),
         })

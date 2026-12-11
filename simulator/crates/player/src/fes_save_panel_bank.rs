@@ -52,18 +52,14 @@ pub(crate) struct FesSavePanelStore {
 }
 
 pub(super) fn split_target(text: &[u8]) -> Result<(&[u8], Option<&[u8]>)> {
-    let Some(open) = text.iter().position(|&b| b == b'[') else { return Ok((text, None)) };
-    ensure!(text.last() == Some(&b']'), "SAVEPANEL bank is not closed");
-    Ok((&text[..open], Some(&text[open + 1..text.len() - 1])))
+    crate::fes_common::split_target(text, None, "SAVEPANEL bank is not closed")
 }
 
 fn blank_layer(name: String) -> FesMediaLayer {
-    FesMediaLayer { navigation: Default::default(), metadata: Default::default(), motion: None,
-        name, kind: "SAVEPANEL".into(), file: None, source: Default::default(),
-        frame_ids: Vec::new(), selected_id: 0, plane: None, position: Point::default(),
-        priority: -1, clip: None, color: Color::WHITE, visible: false, enabled: true,
-        opacity: 255, image: None, image_offset: [0; 2], image_base: [0; 2], animation: None,
-        animation_request: Default::default(), animation_display: None, fade: None }
+    let mut layer = FesMediaLayer::blank(name, "SAVEPANEL".into());
+    layer.priority = -1;
+    layer.color = Color::WHITE;
+    layer
 }
 
 impl FesSavePanelStore {
@@ -252,8 +248,8 @@ impl FesSavePanelStore {
                     host.observation.events.push(crate::LogicEvent {
                         frame: host.observation.frame,
                         kind: "fes-savepanel-getsavestr".into(),
-                        detail: format!("owner={} bank={bank} destination={destination} record={record:#010x} present={} bytes={} sha256={}",
-                            view.id, source.is_some(), bytes.len(), crate::particle_plugin_digest::sha256(bytes)),
+                        detail: format!("owner={} bank={bank} destination={destination} record={record:#010x} present={} bytes={}",
+                            view.id, source.is_some(), bytes.len()),
                     });
                 }
                 shared.strings.insert(destination as u32, bytes.to_vec());

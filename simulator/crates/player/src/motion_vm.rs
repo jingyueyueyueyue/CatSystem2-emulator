@@ -2,6 +2,7 @@
 //! documentation. This module has no dependency on the reference engine.
 
 use cs2_script::{Host, Instruction, KcsProgram, NativeReturn, ScriptError, Step, Vm};
+use super::mt19937::Mt19937;
 
 #[path = "motion_vm_state.rs"]
 pub(crate) mod checkpoint;
@@ -50,7 +51,7 @@ fn invalid(message: &'static str) -> ScriptError {
 
 #[derive(Clone, Debug)]
 pub(super) struct MotionProgram {
-    program: KcsProgram,
+    program: std::sync::Arc<KcsProgram>,
 }
 
 impl MotionProgram {
@@ -58,8 +59,9 @@ impl MotionProgram {
         Self::from_program(KcsProgram::parse(bytes)?)
     }
 
-    pub(super) fn from_program(program: KcsProgram) -> Result<Self> {
-        let size = program.data.len().checked_add(program.stack_size);
+    pub(super) fn from_program(program: impl Into<std::sync::Arc<KcsProgram>>) -> Result<Self> {
+        let program = program.into();
+        let size = program.data().len().checked_add(program.stack_size);
         if size.is_none_or(|n| n > LIMIT) {
             return Err(invalid("motion program storage exceeds 64 MiB"));
         }
@@ -165,7 +167,7 @@ impl MotionRunner {
         layout: ExternalLayout,
     ) -> Result<Self> {
         let name = snapshot_name(start.name)?;
-        let stack_end = program.program.data.len() + program.program.stack_size;
+        let stack_end = program.program.data().len() + program.program.stack_size;
         if stack_end == 0 && !start.saved_data.is_empty() {
             return Err(invalid(
                 "motion saved storage cannot use the null snapshot address",
@@ -404,40 +406,20 @@ impl MotionRunner {
         services: &mut impl MotionServices,
         budget: usize,
     ) -> Result<MotionProgress> {
-        for _ in 0..budget {
-            let pc = self.vm.instruction_pointer;
-            if pc == self.program.program.code.len() {
-                return Ok(MotionProgress::Complete(Step::Halted));
+        let mut host = NativeHost {
+            services,
+            storage_end: self.storage_end,
+            stack_start: self.program.program.data().len(),
+            stack_end: self.stack_end,
+            layout: self.layout,
+        };
+        match self.vm.run(&mut host, budget)? {
+            Step::Yield if budget != 0 && self.vm.instruction_pointer == self.program.program.code().len() => {
+                Ok(MotionProgress::Complete(Step::Halted))
             }
-            let instruction = self
-                .program
-                .program
-                .instruction_at(pc)
-                .cloned()
-                .ok_or(ScriptError::InvalidJump { target: pc })?;
-            preflight(
-                &self.vm,
-                &instruction,
-                self.program.program.data.len(),
-                self.stack_end,
-                self.storage_end,
-                self.layout.size(),
-            )?;
-            let mut host = NativeHost {
-                services,
-                storage_end: self.storage_end,
-                stack_end: self.stack_end,
-                layout: self.layout,
-            };
-            let step = self.vm.run(&mut host, 1)?;
-            if step != Step::Yield {
-                return Ok(MotionProgress::Complete(step));
-            }
-            if self.vm.instruction_pointer == self.program.program.code.len() {
-                return Ok(MotionProgress::Complete(Step::Halted));
-            }
+            Step::Yield => Ok(MotionProgress::Yield),
+            step => Ok(MotionProgress::Complete(step)),
         }
-        Ok(MotionProgress::Yield)
     }
 }
 
@@ -476,12 +458,10 @@ fn preflight(
         *sp = sp.checked_sub(4).ok_or(ScriptError::StackUnderflow)?;
         vm.read_u32(*sp as u32)
     };
-    let mut values = Vec::new();
-    let mut raw_values = Vec::new();
+    let mut values = [0; 3];
+    let mut raw_values = [0; 3];
     for (index, operand) in instruction.operands.iter().copied().enumerate() {
         if instruction.opcode == 0x25 && operand.flags.from_stack() && !operand.flags.is_address() {
-            values.push(0);
-            raw_values.push(0);
             continue;
         }
         let raw = if operand.flags.from_stack() {
@@ -489,13 +469,16 @@ fn preflight(
         } else {
             operand.payload
         };
-        raw_values.push(raw);
+        raw_values[index] = raw;
         let raw_target = index == 0
             && matches!(instruction.opcode,
             0x15..=0x19 | 0x1b..=0x26 | 0x2e..=0x30 | 0x3e);
         let value = if operand.flags.is_address() && !raw_target {
             let width = operand.flags.width()?;
-            let bytes = memory.read(vm, raw, width)?;
+            let mut bytes = [0; 4];
+            memory.range(raw, width)?;
+            let bytes = &mut bytes[..width];
+            vm.read_into(raw, bytes)?;
             match width {
                 1 if operand.flags.is_signed() => (bytes[0] as i8 as i32) as u32,
                 1 => bytes[0] as u32,
@@ -508,7 +491,7 @@ fn preflight(
         } else {
             raw
         };
-        values.push(value);
+        values[index] = value;
     }
     match instruction.opcode {
         0x15 => memory.range(raw_values[0], instruction.operands[0].flags.width()?)?,
@@ -681,11 +664,16 @@ fn snapshot_name(name: &[u8]) -> Result<Vec<u16>> {
 struct NativeHost<'a, S> {
     services: &'a mut S,
     storage_end: usize,
+    stack_start: usize,
     stack_end: usize,
     layout: ExternalLayout,
 }
 
 impl<S: MotionServices> Host for NativeHost<'_, S> {
+    fn validate_instruction(&self, instruction: &Instruction, vm: &Vm) -> Result<()> {
+        preflight(vm, instruction, self.stack_start, self.stack_end, self.storage_end, self.layout.size())
+    }
+
     fn call(&mut self, index: u32, arguments: &[u8], vm: &mut Vm) -> Result<NativeReturn> {
         let count =
             native_argument_words(index).ok_or(ScriptError::UnimplementedNativeCall { index })?;
@@ -701,10 +689,11 @@ impl<S: MotionServices> Host for NativeHost<'_, S> {
                 "motion native argument byte count does not match its ABI",
             ));
         }
-        let words: Vec<_> = arguments
-            .chunks_exact(4)
-            .map(|raw| u32::from_le_bytes(raw.try_into().unwrap()))
-            .collect();
+        let mut words = [0; 6];
+        let words = &mut words[..count];
+        for (word, &raw) in words.iter_mut().zip(arguments.as_chunks::<4>().0) {
+            *word = u32::from_le_bytes(raw);
+        }
         let scalar = |index: usize| f32::from_bits(words[index]);
         let memory = MotionMemory {
             end: self.storage_end,
@@ -924,7 +913,8 @@ impl MotionMemory {
     }
 
     fn float(&self, vm: &Vm, address: u32) -> Result<f32> {
-        Ok(f32::from_bits(word_at(&self.read(vm, address, 4)?, 0)))
+        self.range(address, 4)?;
+        Ok(f32::from_bits(vm.read_u32(address)?))
     }
 
     fn array<const N: usize>(&self, vm: &Vm, address: u32) -> Result<[f32; N]> {
@@ -1356,8 +1346,8 @@ fn portable_estimate(value: f32) -> f32 {
 
 #[derive(Clone)]
 pub(super) struct MotionRandom {
-    integer: MtStream,
-    floating: MtStream,
+    integer: Mt19937,
+    floating: Mt19937,
 }
 
 impl Default for MotionRandom {
@@ -1369,65 +1359,17 @@ impl Default for MotionRandom {
 impl MotionRandom {
     pub(super) fn seeded(seed: u32) -> Self {
         Self {
-            integer: MtStream::seeded(seed),
-            floating: MtStream::seeded(seed),
+            integer: Mt19937::seeded(seed),
+            floating: Mt19937::seeded(seed),
         }
     }
 
     pub(super) fn next_integer(&mut self) -> u32 {
-        self.integer.sample()
+        self.integer.next()
     }
 
     pub(super) fn next_float_bits(&mut self) -> u32 {
-        ((f64::from(self.floating.sample()) * (1.0 / 4_294_967_295.0)) as f32).to_bits()
-    }
-}
-
-#[derive(Clone)]
-struct MtStream {
-    state: [u32; 624],
-    cursor: usize,
-}
-
-impl MtStream {
-    fn seeded(seed: u32) -> Self {
-        let mut stream = Self {
-            state: [0; 624],
-            cursor: 624,
-        };
-        let mut accumulator = seed;
-        for position in 0..624 {
-            let upper = accumulator & 0xffff_0000;
-            accumulator = accumulator.wrapping_mul(69_069).wrapping_add(1);
-            stream.state[position] = upper | (accumulator >> 16);
-            accumulator = accumulator.wrapping_mul(69_069).wrapping_add(1);
-        }
-        stream
-    }
-
-    fn sample(&mut self) -> u32 {
-        if self.cursor == 624 {
-            for position in 0..624 {
-                let next = if position == 623 { 0 } else { position + 1 };
-                let distant = if position < 227 {
-                    position + 397
-                } else {
-                    position - 227
-                };
-                let combined =
-                    (self.state[position] & 0x8000_0000) | (self.state[next] & 0x7fff_ffff);
-                self.state[position] = self.state[distant]
-                    ^ (combined >> 1)
-                    ^ [0, 0x9908_b0df][(combined & 1) as usize];
-            }
-            self.cursor = 0;
-        }
-        let mut output = self.state[self.cursor];
-        self.cursor += 1;
-        output ^= output >> 11;
-        output ^= (output << 7) & 0x9d2c_5680;
-        output ^= (output << 15) & 0xefc6_0000;
-        output ^ (output >> 18)
+        ((f64::from(self.floating.next()) * (1.0 / 4_294_967_295.0)) as f32).to_bits()
     }
 }
 

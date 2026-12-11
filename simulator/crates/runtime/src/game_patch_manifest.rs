@@ -1,6 +1,8 @@
 //! Versioned, declarative installed patch contract. Legacy localization files
 //! are accepted as schema 1; explicit rules require exact resource evidence.
 use super::*;
+use std::cell::OnceCell;
+use std::sync::{Arc, OnceLock};
 
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 fn schema_one() -> u32 { 1 }
@@ -74,6 +76,67 @@ pub struct PatchManifestSource {
     pub evidence: String,
 }
 
+#[derive(Clone, Default)]
+pub(super) struct PatchManifestSources(Arc<PatchManifestEvidence>);
+
+#[derive(Clone, Default)]
+struct PatchManifestEvidence {
+    pending: Vec<(PatchManifestSource, Vec<u8>)>,
+    records: OnceLock<Vec<PatchManifestSource>>,
+}
+
+impl PatchManifestSources {
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.pending.is_empty() && self.0.records.get().is_none_or(Vec::is_empty)
+    }
+
+    pub(super) fn push(&mut self, source: PatchManifestSource, bytes: Vec<u8>) {
+        let evidence = Arc::make_mut(&mut self.0);
+        debug_assert!(evidence.records.get().is_none_or(Vec::is_empty));
+        evidence.records.take();
+        evidence.pending.push((source, bytes));
+    }
+
+    pub(super) fn records(&self) -> &[PatchManifestSource] {
+        self.0.records.get_or_init(|| self.0.pending.iter().map(|(source, bytes)| {
+            let mut source = source.clone();
+            source.sha256 = cs2_script::sha256(bytes);
+            source
+        }).collect())
+    }
+}
+
+// Keep the original Vec representation in report JSON and in the portable
+// graph ABI, which includes the router's Debug output.
+impl std::fmt::Debug for PatchManifestSources {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.is_empty() { return std::fmt::Debug::fmt(&[] as &[PatchManifestSource], formatter); }
+        std::fmt::Debug::fmt(self.records(), formatter)
+    }
+}
+
+impl PartialEq for PatchManifestSources {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.records() == other.records()
+    }
+}
+
+impl Eq for PatchManifestSources {}
+
+impl Serialize for PatchManifestSources {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.records().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for PatchManifestSources {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self(Arc::new(PatchManifestEvidence {
+            pending: Vec::new(), records: OnceLock::from(Vec::deserialize(deserializer)?),
+        })))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct ResolvedFesPatchRule {
     archive: usize,
@@ -97,15 +160,31 @@ fn local_resource(name: &str) -> bool {
         && name.replace('\\', "/").split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
+/// Exact source bytes shared by the manifest and built-in FES compatibility rules.
+pub struct FesPatchSource<'a> {
+    bytes: &'a [u8],
+    digest: OnceCell<String>,
+}
+
+impl<'a> FesPatchSource<'a> {
+    pub fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, digest: OnceCell::new() }
+    }
+
+    pub fn bytes(&self) -> &'a [u8] { self.bytes }
+
+    pub fn sha256(&self) -> &str {
+        self.digest.get_or_init(|| cs2_script::sha256(self.bytes))
+    }
+}
+
 pub(super) fn matching_fes_rules(rules: &[ResolvedFesPatchRule], index: &crate::ResourceIndex,
-    candidate: &crate::ResourceCandidate, bytes: &[u8]) -> Vec<FesPatchRuleKind> {
+    candidate: &crate::ResourceCandidate, source: &FesPatchSource<'_>) -> Vec<FesPatchRuleKind> {
     let crate::ResourceLocation::Archive { path, .. } = &candidate.location else { return Vec::new(); };
-    let matching: Vec<_> = rules.iter().filter(|rule| rule.bytes == bytes.len() as u64
+    rules.iter().filter(|rule| rule.bytes == source.bytes().len() as u64
         && rule.bytes == candidate.size && rule.member.eq_ignore_ascii_case(&candidate.name)
-        && index.archives().get(rule.archive).is_some_and(|archive| index.root().join(&archive.path) == *path)).collect();
-    if matching.is_empty() { return Vec::new(); }
-    let digest = cs2_script::sha256(bytes);
-    matching.into_iter().filter(|rule| rule.sha256.eq_ignore_ascii_case(&digest)).map(|rule| rule.rule).collect()
+        && index.archives().get(rule.archive).is_some_and(|archive| index.root().join(&archive.path) == *path)
+        && rule.sha256.eq_ignore_ascii_case(source.sha256())).map(|rule| rule.rule).collect()
 }
 
 impl MountBuilder<'_> {
@@ -122,12 +201,12 @@ impl MountBuilder<'_> {
             if bytes.len() as u64 > MAX_MANIFEST_BYTES { return Err(error("patch manifest exceeds 64 KiB")); }
             let manifest: GamePatchManifest = serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
                 .map_err(|cause| error(&format!("{filename}: {cause}")))?;
-            self.apply_manifest(manifest, filename, cs2_script::sha256(&bytes))?;
+            self.apply_manifest(manifest, filename, bytes)?;
         }
         Ok(())
     }
 
-    fn apply_manifest(&mut self, manifest: GamePatchManifest, filename: &str, digest: String) -> RuntimeResult<()> {
+    fn apply_manifest(&mut self, manifest: GamePatchManifest, filename: &str, bytes: Vec<u8>) -> RuntimeResult<()> {
         if manifest.schema_version != 1 || manifest.id.len() > 128 || manifest.evidence.len() > 4096
             || manifest.patches.len() > 128 || manifest.routes.len() > 256 || manifest.fes_rules.len() > 256
             || manifest.font_files.len() > 64 { return Err(error("unsupported or excessive patch manifest schema")); }
@@ -202,7 +281,8 @@ impl MountBuilder<'_> {
         if let Some(family) = manifest.font_family && use_translation { self.set_patch_font(&family)?; }
         self.router.patch_manifest_sources.push(PatchManifestSource { schema_version: 1,
             id: if manifest.id.is_empty() { filename.to_owned() } else { manifest.id },
-            source: self.base.join(filename).to_string_lossy().replace('\\', "/"), sha256: digest, evidence: manifest.evidence });
+            source: self.base.join(filename).to_string_lossy().replace('\\', "/"), sha256: String::new(),
+            evidence: manifest.evidence }, bytes);
         Ok(())
     }
 
@@ -249,6 +329,7 @@ mod tests {
         assert_eq!(router.localization_font_family(), Some("Fixture"));
         assert_eq!(router.fes_patch_rules(&index, candidate, b"translated"), vec![FesPatchRuleKind::BoundedMessage]);
         assert!(router.fes_patch_rules(&index, candidate, b"modified!!").is_empty());
+        assert!(router.patch_manifest_sources.0.records.get().is_none());
         let provenance = router.patch_manifest_sources().iter().find(|source| source.id == "fixture").unwrap();
         assert_eq!(provenance.sha256, cs2_script::sha256(&bytes));
         assert_eq!(provenance.evidence, "synthetic exact-byte contract");

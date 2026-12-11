@@ -1,8 +1,9 @@
 //! SAVEPANEL's CSS region and dedicated IMAGE-backed cell consumer.
 //! Shared service hooks pass the one store explicitly; no shadow scene/map.
 use anyhow::{Context, Result};
-use cs2_formats::CssFile;
+use cs2_formats::CssReadView;
 use cs2_script::ExpressionState;
+use std::sync::Arc;
 
 use crate::{LoggingHost, ScriptTextEncoding, fes_driver::{FesDriverCommand, FesScriptDriver}};
 
@@ -86,7 +87,7 @@ pub(crate) struct SavePanelData {
     // No image, history, VM container handle, or second global slot map.
     // The CSS object is the last successfully loaded panel-owned source.
     #[serde(with = "state::css")]
-    data: Option<CssFile>,
+    data: Option<Arc<CssReadView>>,
     flags: FlagRegion,
     date: [u32; 6],
 }
@@ -124,7 +125,7 @@ impl SavePanelData {
     }
 
     fn text_encoding(&self, host: &LoggingHost<'_>, record: u32, text: &[u8]) -> Result<ScriptTextEncoding> {
-        save_record_text_encoding(host, self.data.as_ref(), record, text)
+        save_record_text_encoding(host, self.data.as_deref(), record, text)
     }
 
     pub(crate) fn apply(
@@ -169,6 +170,7 @@ impl SavePanelData {
                     host.observation.events.push(crate::LogicEvent { frame: host.observation.frame, kind: "save-panel-source-error".into(),
                         detail: format!("file={name:?} record={record:#x}: {error:#}") });
                 }
+                host.warm_fes_save_neighbors(slot);
                 *request = PanelDataRequest::ApplyCellSources;
                 Ok(PanelDataOutcome::ApplyCellSources)
             }
@@ -177,7 +179,7 @@ impl SavePanelData {
 }
 
 pub(super) fn save_record_text_encoding(
-    host: &LoggingHost<'_>, file: Option<&CssFile>, record: u32, text: &[u8],
+    host: &LoggingHost<'_>, file: Option<&CssReadView>, record: u32, text: &[u8],
 ) -> Result<ScriptTextEncoding> {
     if std::str::from_utf8(text).is_ok() {
         return Ok(ScriptTextEncoding::Utf8);
@@ -219,7 +221,7 @@ mod tests {
         let result = (|| -> Result<()> {
             let mut player = crate::HeadlessPlayer::open_with_save_root(&root, &root)?;
             let mut panel = bank::Bank::default();
-            let mut css = CssFile::new(0);
+            let mut css = cs2_formats::CssFile::new(0);
             let pixel = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(2, 2, image::Rgb([11, 31, 71])));
             for (index, format) in [image::ImageFormat::Bmp, image::ImageFormat::Png, image::ImageFormat::Jpeg]
                 .into_iter().enumerate()
@@ -248,7 +250,7 @@ mod tests {
             assert_eq!(&frames[1].pixels()[..4], &[11, 31, 71, 255]);
             css.try_remove(2)?;
             css.append(2, b"\x89PNG invalid thumbnail")?;
-            panel.data.data = Some(css);
+            panel.data.data = Some(Arc::new(CssReadView::parse(&css.to_css()?)?));
             player.with_host(|host| cell::apply_sources(&mut panel, host))?;
             assert_eq!(&panel.contents[&2].image.as_ref().unwrap().pixels()[..4], &[11, 31, 71, 255]);
             assert!(player.events().iter().any(|event| event.kind == "save-panel-image-error"));
@@ -293,11 +295,15 @@ mod tests {
             assert_eq!(encoding.decode(&dialogue),
                 "\u{5582}\u{ff0c}\u{4e5f}\u{5e26}\u{6211}\u{53bb}\u{561b}\u{ff01}\u{53bb}\u{6d77}\u{8fb9}\u{ff01}");
 
-            let css = panel.data.as_mut().context("missing CSS container")?;
+            let view = panel.data.as_ref().context("missing CSS container")?;
+            let mut css = cs2_formats::CssFile::from_storage_state(
+                view.tag(), view.capacity(), view.used_len(), view.storage().to_vec(),
+            )?;
             assert!(css.remove(STANDARD_TEXT_RECORD));
             let mut preview = dialogue.clone();
             preview.push(0);
             css.append(STANDARD_TEXT_RECORD, &preview)?;
+            panel.data = Some(Arc::new(CssReadView::parse(&css.to_css()?)?));
             assert_eq!(panel.text_encoding(host, STANDARD_TEXT_RECORD, &dialogue)?, ScriptTextEncoding::Gbk);
             Ok(())
         })

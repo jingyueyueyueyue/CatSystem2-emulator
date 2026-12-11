@@ -584,8 +584,8 @@ pub(super) fn enter_mapping(bindings: &[DeviceBinding; 80], scan_enabled: &[bool
 }
 
 fn sscript_program(program: &KcsProgram) -> bool {
-    program.code.len() == 919272 && program.data.len() == 497540 && program.stack_size == 10240
-        && sha256(&program.code) == SSCRIPT_CODE && sha256(&program.data) == SSCRIPT_DATA
+    program.code().len() == 919272 && program.data().len() == 497540 && program.stack_size == 10240
+        && program.code_sha256() == SSCRIPT_CODE && program.data_sha256() == SSCRIPT_DATA
 }
 
 #[cfg(test)]

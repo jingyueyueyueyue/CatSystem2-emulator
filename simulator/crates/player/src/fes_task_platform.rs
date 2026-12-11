@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail};
 use cs2_renderer::{Canvas, Color, ImageDrawOptions, Point, Rect, RgbaFrame};
 use cs2_runtime::{ResourceIndex, RuntimeError};
 use cs2_runtime::compatibility_policy::{CompatibilityContext, OptionalOperation, RequiredOperation};
+use cs2_runtime::resource_router::FesPatchSource;
 use cs2_script::{ExpressionState, FesEvent, NativeReturn, Vm};
 
 use super::fes_driver::{
@@ -55,6 +56,10 @@ pub(super) struct FesTaskPlatform {
 }
 
 impl FesTaskPlatform {
+    pub(super) fn set_gallery_cache_budget(&mut self, bytes: usize) {
+        self.gallery_tables.set_tone_budget(bytes);
+    }
+
     pub(super) fn auxiliary_button(&self, owner: u32) -> Option<u32> {
         self.low_buttons.get(&owner).copied()
     }
@@ -256,14 +261,49 @@ pub(super) fn mark_button_source_changed(
     Ok(())
 }
 
-fn ordered_button_record(
-    driver: &FesScriptDriver, record_index: usize,
-) -> Option<(usize, Vec<u8>, i32)> {
-    driver.adapter.objects.iter().enumerate()
+fn ordered_button_records(adapter: &cs2_runtime::FesRuntimeAdapter) -> impl Iterator<Item = (usize, &[u8], i32)> {
+    adapter.objects.iter().enumerate()
         .filter(|(_, object)| object.definition.kind_name == b"BUTTON")
         .flat_map(|(index, object)| (0..object.definition.bank_count)
-            .map(move |bank| (index, object.definition.name.clone(), bank as i32)))
-        .nth(record_index)
+            .map(move |bank| (index, object.definition.name.as_slice(), bank as i32)))
+}
+
+#[test]
+fn button_ordinals_follow_declarations_through_release_append_and_reload() -> Result<()> {
+    let interpreter = cs2_script::FesInterpreter::new(cs2_script::FesProgram::from_text(b"#START\n")?)?;
+    let mut driver = FesScriptDriver::from_interpreter(interpreter.clone());
+    let define = |adapter: &mut cs2_runtime::FesRuntimeAdapter, kind: &[u8], name: &[u8], banks: i32| {
+        adapter.dispatch(FesEvent::CreateObject(cs2_script::FesObjectDefinition {
+            offset: 0, kind: kind.to_vec(), name: name.to_vec(),
+            bank_expression: Some(banks.to_string().into_bytes()), banks,
+        }))
+    };
+    let verify_order = |driver: &FesScriptDriver| {
+        let mut ordinal = 0;
+        for record in ordered_button_records(&driver.adapter) {
+            assert_eq!(driver.button_declaration(ordinal), Some(record));
+            ordinal += 1;
+        }
+        assert!(driver.button_declaration(ordinal).is_none());
+    };
+    assert!(driver.button_declaration(0).is_none());
+    define(&mut driver.adapter, b"IMAGE", b"decoration", 1)?;
+    define(&mut driver.adapter, b"BUTTON", b"item", 2)?;
+    verify_order(&driver);
+    assert!(driver.adapter.remove_object_bank(b"item", 0));
+    define(&mut driver.adapter, b"BUTTON", b"item", 3)?;
+    verify_order(&driver);
+    assert_eq!(driver.button_declaration(0), Some((1, b"item".as_slice(), 0)));
+    assert_eq!(driver.button_declaration(2), Some((2, b"item".as_slice(), 0)));
+
+    let mut replacement = cs2_runtime::FesRuntimeAdapter::new();
+    define(&mut replacement, b"BUTTON", b"new", 1)?;
+    define(&mut replacement, b"IMAGE", b"decoration", 1)?;
+    define(&mut replacement, b"BUTTON", b"last", 1)?;
+    driver.replace_loaded_program(interpreter, replacement);
+    verify_order(&driver);
+    assert_eq!(driver.button_declaration(0), Some((0, b"new".as_slice(), 0)));
+    Ok(())
 }
 
 pub(super) fn button_record_lookup(
@@ -273,16 +313,16 @@ pub(super) fn button_record_lookup(
         .ok_or_else(|| native_state_error("BUTTON records need a loaded FES runtime"))?;
     let driver = runtime.driver.as_ref()
         .ok_or_else(|| native_state_error("BUTTON records need the live FES driver"))?;
-    let Some((_, name, bank)) = ordered_button_record(driver, record_index) else { return Ok(None); };
-    let identity = (owner, name.clone(), bank);
+    let Some((_, name, bank)) = driver.button_declaration(record_index) else { return Ok(None); };
+    let identity = (owner, name.to_vec(), bank);
     let platform = &host.data_services.tasks.fes.platform;
     let binding = platform.objects.get(&identity);
     let properties = platform.button_properties.get(&identity);
     let live = usize::try_from(bank).ok()
-        .is_some_and(|bank| driver.adapter.object_bank(&name, bank).is_some());
+        .is_some_and(|bank| driver.adapter.object_bank(name, bank).is_some());
     Ok(Some(super::message_platform::FesButtonRecord {
         target: FesDriverTarget {
-            name, bank, value: binding.and_then(|binding| binding.child).map_or(-1, |id| id as i32),
+            name: identity.1, bank, value: binding.and_then(|binding| binding.child).map_or(-1, |id| id as i32),
             default_group: None,
         },
         enabled: if live { properties.map_or(0, |properties| properties.enabled) } else { 0 },
@@ -297,8 +337,8 @@ pub(super) fn button_record_image_lookup(
         .ok_or_else(|| native_state_error("BUTTON image records need a loaded FES runtime"))?;
     let driver = runtime.driver.as_ref()
         .ok_or_else(|| native_state_error("BUTTON image records need the live FES driver"))?;
-    let Some((index, name, bank)) = ordered_button_record(driver, record_index) else { return Ok(None); };
-    button_record_image(&host.data_services.tasks.fes.platform, owner, index, &name, bank)
+    let Some((index, name, bank)) = driver.button_declaration(record_index) else { return Ok(None); };
+    button_record_image(&host.data_services.tasks.fes.platform, &(owner, name.to_vec(), bank), index)
         .map(Some)
 }
 
@@ -362,15 +402,15 @@ pub(super) fn button_locked_position(
 }
 
 fn button_record_image(
-    platform: &FesTaskPlatform, owner: u32, index: usize, name: &[u8], bank: i32,
+    platform: &FesTaskPlatform, identity: &(u32, Vec<u8>, i32), index: usize,
 ) -> cs2_script::Result<FesButtonRecordImage> {
-    let identity = (owner, name.to_vec(), bank);
-    let region = platform.objects.get(&identity).and_then(|binding| binding.child)
+    let &(owner, _, bank) = identity;
+    let region = platform.objects.get(identity).and_then(|binding| binding.child)
         .ok_or_else(|| native_state_error("BUTTON image record has no live lower button"))?;
     let record = platform.button_records.get(&(owner, index, bank))
         .ok_or_else(|| native_state_error("BUTTON declaration record has not been created"))?;
     Ok(FesButtonRecordImage {
-        region, raw_type: platform.button_properties.get(&identity).map_or(0, |properties| properties.raw_type),
+        region, raw_type: platform.button_properties.get(identity).map_or(0, |properties| properties.raw_type),
         source_updated: record.source_updated, image: record.image.clone(),
     })
 }
@@ -378,6 +418,7 @@ fn button_record_image(
 impl FesTaskPlatform {
     pub(super) fn remove_task(&mut self, id: u32) {
         self.save_panels.forget_owner(id);
+        self.gallery_tables.forget_owner(id);
         self.objects.retain(|(owner, _, _), _| *owner != id);
         self.image_masks.retain(|(owner, _), _| *owner != id);
         self.button_records.retain(|(owner, _, _), _| *owner != id);
@@ -851,6 +892,7 @@ pub(super) fn release_reload_objects(host: &mut LoggingHost<'_>, owner: u32) -> 
         list.layers.retain(|(id, _), _| *id != owner);
     }
     host.data_services.tasks.fes.platform.save_panels.forget_owner(owner);
+    host.data_services.tasks.fes.platform.gallery_tables.forget_owner(owner);
     // The next loaded program may create a fresh set of extension objects.
     host.data_services.tasks.fes.platform.released_extensions.remove(&owner);
     host.data_services.tasks.fes.platform.finished_extensions.remove(&owner);
@@ -1028,6 +1070,7 @@ pub(super) fn release_graphics_bank(
     let identity = (owner, item.name.clone(), item.bank);
     let platform = &mut host.data_services.tasks.fes.platform;
     platform.objects.remove(&identity);
+    platform.gallery_tables.forget_bank(&identity);
     if let Some(key) = &item.key {
         platform.image_masks.remove(&(owner, key.clone()));
     }
@@ -1270,6 +1313,10 @@ fn apply_effect(
                 if kind.eq_ignore_ascii_case(b"PRELOAD") {
                     for line in &section.lines {
                         let name = host.execution.text_encoding.decode(&line.bytes);
+                        let mode = host.data_services.compatibility_policy.mode;
+                        if host.data_services.ordinary.preload_fes_image(crate::resource_preload::FesPreloadRequest {
+                            name: name.clone(), owner: view.id, offset: line.offset, mode,
+                        }, host.resources) { continue; }
                         match read_fes_preload_image(host.resources, &name) {
                             Ok(Some(bytes))=>host.data_services.ordinary.predecode_image(&bytes),
                             unavailable=> {
@@ -1833,14 +1880,14 @@ fn create_objects(
                 if kind == b"CPLANE" {
                     runtime
                         .media
-                        .insert(key.clone(), blank_layer(key.clone(), "CIMAGE".into()));
+                        .insert(key.clone(), FesMediaLayer::blank(key.clone(), "CIMAGE".into()));
                 }
                 Some(host.create_task_object(2, view.id, definition.name.as_slice(), b"")?)
             }
             b"IMAGE" | b"CIMAGE" | b"DIFIMAGE" | b"BUTTON" | b"BGTABLE2" | b"CHTABLE2" | b"CHTABLE3" => {
                 runtime.media.insert(
                     key.clone(),
-                    blank_layer(key.clone(), String::from_utf8_lossy(kind).into_owned()),
+                    FesMediaLayer::blank(key.clone(), String::from_utf8_lossy(kind).into_owned()),
                 );
                 if kind == b"BUTTON" {
                     Some(host.create_task_object(6, view.id, definition.name.as_slice(), b"")?)
@@ -2143,9 +2190,9 @@ fn initialize_objects(
     Ok(())
 }
 
-pub(super) fn is_sudden_message_fes(bytes: &[u8]) -> bool {
-    bytes.len() == 2647
-        && super::particle_plugin_digest::sha256(bytes)
+pub(super) fn is_sudden_message_fes(source: &FesPatchSource<'_>) -> bool {
+    source.bytes().len() == 2647
+        && source.sha256()
             == "43cd548dc7bad4e08df4aca6a8495a598bb425a78d2353ba390f53e7a38acc96"
 }
 
@@ -2172,26 +2219,30 @@ fn finish_task_media_inner(
         }
         {
             let _detail = super::perf_detail::SlowTask::new(view.id, || 34, "fes_image_sources");
-            super::fes_media::update_image_sources(host, view, runtime)?;
-            gallery_tables::update_characters(host, view, runtime)?;
+            if !super::fes_media::update_image_sources(host, view, runtime)? {
+                return Ok(false);
+            }
+            if !gallery_tables::update_characters(host, view, runtime)? {
+                return Ok(false);
+            }
         }
         let _detail = super::perf_detail::SlowTask::new(view.id, || 34, "fes_image_animation");
         if !runtime.prepare_driver_animations(host, view)? {
             return Ok(false);
         }
     }
-    let color_planes: Vec<_> = host
+    let color_planes = host
         .data_services
         .tasks
         .fes
         .platform
         .objects
-        .iter()
-        .filter(|((owner, _, _), binding)| *owner == view.id && binding.kind == b"CPLANE")
-        .map(|(_, binding)| binding.key.clone())
-        .collect();
+        .range((view.id, Vec::new(), i32::MIN)..)
+        .take_while(|((owner, _, _), _)| *owner == view.id)
+        .filter(|(_, binding)| binding.kind == b"CPLANE")
+        .map(|(_, binding)| &binding.key);
     for key in color_planes {
-        if let (Some(layer), Some(plane)) = (runtime.media.get(&key), runtime.planes.get_mut(&key))
+        if let (Some(layer), Some(plane)) = (runtime.media.get(key), runtime.planes.get_mut(key))
         {
             if plane.motion.is_none() {
                 plane.position = layer.position;
@@ -2214,46 +2265,55 @@ fn finish_task_media_inner(
         host.data_services.tasks.fes.platform.finished_extensions.insert(view.id);
     }
     let _detail = super::perf_detail::SlowTask::new(view.id, || 34, "fes_project_layers");
-    let drawable_planes: Vec<_>=host.data_services.tasks.fes.platform.objects.iter()
-        .filter(|((owner,_,_),binding)|*owner==view.id && matches!(binding.kind.as_slice(),b"PLANE"|b"CPLANE"))
-        .filter_map(|(_,binding)|binding.child.map(|child|(child,binding.key.clone(),binding.kind==b"PLANE"))).collect();
-    for (child,key,canvas) in drawable_planes {
-        let plane=runtime.planes.get(&key).context("FES drawable plane state disappeared")?;
-        let mut words=super::fes_motion::plane_render_properties(host,view,runtime,&key)?;
-        if !canvas && plane.motion.is_none()
-            && let Some(layer)=runtime.media.get(&key) {
-            words[28]=u32::from(plane.opacity)<<24|u32::from(layer.color.r)<<16
-                |u32::from(layer.color.g)<<8|u32::from(layer.color.b);
+    let mut registered_planes = Vec::new();
+    let sync_planes = (|| -> Result<()> {
+        let drawable_planes = host.data_services.tasks.fes.platform.objects
+            .range((view.id, Vec::new(), i32::MIN)..)
+            .take_while(|((owner, _, _), _)| *owner == view.id)
+            .filter(|(_, binding)| matches!(binding.kind.as_slice(), b"PLANE" | b"CPLANE"))
+            .filter_map(|(_, binding)| binding.child.map(|child| (child, &binding.key, binding.kind == b"PLANE")));
+        for (child, key, canvas) in drawable_planes {
+            let plane = runtime.planes.get(key).context("FES drawable plane state disappeared")?;
+            let mut words = super::fes_motion::plane_render_properties(host, view, runtime, key)?;
+            if !canvas && plane.motion.is_none()
+                && let Some(layer) = runtime.media.get(key)
+            {
+                words[28] = u32::from(plane.opacity) << 24 | u32::from(layer.color.r) << 16
+                    | u32::from(layer.color.g) << 8 | u32::from(layer.color.b);
+            }
+            let mut options = ImageDrawOptions::new(Point::new(0, 0));
+            options.clip = runtime.driver_plane_clip(key);
+            super::fes_controls::apply_layer_clip(host.data_services, view.id, key, &mut options);
+            let node = host.scene.scene_nodes.get_mut(&child).context("FES lower plane task disappeared")?;
+            let offset = view.list.as_ref().map_or([0; 2], |binding| binding.offset);
+            let vram = [plane.vram[0].wrapping_add(offset[0]), plane.vram[1].wrapping_add(offset[1])];
+            host.data_services.planes.sync_fes_plane(node, canvas, plane.size, vram,
+                &words, plane.priority, view.paused == 0, options.clip);
+            registered_planes.push(child);
         }
-        let mut options=ImageDrawOptions::new(Point::new(0,0));
-        options.clip=runtime.driver_plane_clip(&key);
-        super::fes_controls::apply_layer_clip(host.data_services,view.id,&key,&mut options);
-        let node=host.scene.scene_nodes.get_mut(&child).context("FES lower plane task disappeared")?;
-        let offset=view.list.as_ref().map_or([0;2],|binding|binding.offset);
-        let vram=[plane.vram[0].wrapping_add(offset[0]),plane.vram[1].wrapping_add(offset[1])];
-        host.data_services.planes.sync_fes_plane(node,canvas,plane.size,vram,
-            &words,plane.priority,view.paused==0,options.clip);
-    }
+        Ok(())
+    })();
+    host.data_services.planes.register_fes_planes(&registered_planes);
+    sync_planes?;
     let mut button_images = BTreeMap::new();
-    let mut record_index = 0;
-    while let Some((declaration, name, bank)) = ordered_button_record(driver, record_index) {
-        record_index += 1;
-        if driver.adapter.object_bank(&name, bank as usize).is_none() { continue; }
-        let identity = (view.id, name.clone(), bank);
+    let sudden_message_fes_source = &mut driver.sudden_message_fes_source;
+    for (declaration, name, bank) in ordered_button_records(&driver.adapter) {
+        if driver.adapter.object_bank(name, bank as usize).is_none() { continue; }
+        let identity = (view.id, name.to_vec(), bank);
         let Some(binding) = host.data_services.tasks.fes.platform.objects.get(&identity) else { continue; };
-        let key = binding.key.clone();
-        let layer = runtime.media.get(&key).context("FES button media disappeared")?;
+        let key = binding.key.as_str();
+        let layer = runtime.media.get(key).context("FES button media disappeared")?;
         // This message window leaves banks 3 and 4 without button frames.
         // The shared HG3's frame zero is a full-panel geometry reference.
         let unused = name == b"btn" && matches!(bank, 3 | 4) && layer.frame_ids.is_empty()
-            && *driver.sudden_message_fes_source.get_or_insert_with(|| {
+            && *sudden_message_fes_source.get_or_insert_with(|| {
                 // The cached identity is rebuilt when restoring a checkpoint.
                 host.resources.find("fes.int/meswnd.fes")
                     .filter(|candidate| candidate.size == 2647)
                     .and_then(|candidate| host.resources.read_candidate(candidate).ok())
-                    .filter(|bytes| is_sudden_message_fes(bytes))
+                    .filter(|bytes| is_sudden_message_fes(&FesPatchSource::new(bytes)))
                     .and_then(|bytes| cs2_script::FesDocument::parse(&bytes).ok())
-                    .is_some_and(|document| document == runtime.document)
+                    .is_some_and(|document| document == *runtime.document)
             });
         let pending = host.data_services.tasks.fes.platform.button_source_pending.contains(&identity);
         if unused || pending {
@@ -2271,16 +2331,23 @@ fn finish_task_media_inner(
         button_images.insert(key, record.image.clone());
     }
     let mut replacement = Vec::new();
+    let mut masks = host.data_services.tasks.fes.platform.image_masks
+        .range((view.id, String::new())..)
+        .take_while(|((owner, _), _)| *owner == view.id)
+        .peekable();
     for (name, layer) in &runtime.media {
         if runtime.planes.contains_key(name) {continue;}
         let image = if layer.kind == "BUTTON" {
-            button_images.get(name).cloned().flatten()
+            button_images.remove(name.as_str()).flatten()
         } else { super::fes_media::source_image(host, layer)? };
         if view.paused == 0 && let Some(image) = image.as_ref() {
             if let Some(mut options) = runtime.driver_media_draw_options(name)? {
-                if let Some(&channel) = host.data_services.tasks.fes.platform.image_masks
-                    .get(&(view.id, name.clone())) {
-                    options.blend_mode = cs2_renderer::BlendMode::list_alpha_mask(u32::from(channel))
+                // Both maps use the same name order within this owner.
+                while masks.peek().is_some_and(|((_, key), _)| key < name) {
+                    masks.next();
+                }
+                if let Some((_, channel)) = masks.next_if(|((_, key), _)| key == name) {
+                    options.blend_mode = cs2_renderer::BlendMode::list_alpha_mask(u32::from(*channel))
                         .context("FES projection has an invalid MASK channel")?;
                 }
                 let (image, mut options, affine) = if layer.kind == "IMAGE" {
@@ -2311,14 +2378,17 @@ fn finish_task_media_inner(
             }
         }
     }
-    for projection in super::fes_text::projections(host.data_services, view.id) {
-        let projection = super::fes_text::prepare_motion_projection(host, view, runtime, projection)?;
+    for (projection, clip) in super::fes_text::projections(host.data_services, view.id) {
         let key = projection.layer_key();
-        let mut options = projection.options;
-        super::fes_controls::apply_layer_clip(host.data_services, view.id, &key, &mut options);
+        let mut options = projection.options.clone();
+        if let Some(clip) = clip {
+            super::fes_controls::intersect_layer_clip(&mut options, clip);
+        }
+        let (frame, mut options) = super::fes_text::prepare_motion_projection(host, view, runtime, projection, options)?;
+        super::fes_controls::apply_layer_clip(host.data_services, view.id, key, &mut options);
         replacement.push((
-            (view.id, key),
-            Layer { frame: projection.frame, options,
+            (view.id, key.to_owned()),
+            Layer { frame, options,
                     priority: projection.priority, affine: None },
         ));
     }
@@ -2330,27 +2400,25 @@ fn finish_task_media_inner(
         if let Some(list) = projection.list.or_else(|| view.list.as_ref().map(|binding| binding.task)) {
             let key = projection.layer_key();
             by_list.entry(list).or_default().push(((view.id, key), Layer {
-                frame: projection.frame, options: projection.options, priority: projection.priority,
+                frame: projection.frame.clone(), options: projection.options.clone(), priority: projection.priority,
                 affine: None,
             }));
         }
     }
-    let mut record_index = 0;
-    while let Some((declaration, name, bank)) = ordered_button_record(driver, record_index) {
-        record_index += 1;
-        if driver.adapter.object_bank(&name, bank as usize).is_none() { continue; }
-        let identity = (view.id, name.clone(), bank);
+    for (declaration, name, bank) in ordered_button_records(&driver.adapter) {
+        if driver.adapter.object_bank(name, bank as usize).is_none() { continue; }
+        let identity = (view.id, name.to_vec(), bank);
         let Some(binding) = host.data_services.tasks.fes.platform.objects.get(&identity) else { continue; };
-        let key = binding.key.clone();
+        let key = binding.key.as_str();
         let record = button_record_image(&host.data_services.tasks.fes.platform,
-            view.id, declaration, &name, bank)?;
+            &identity, declaration)?;
         let child = record.region;
         let layer = runtime
             .media
-            .get(&key)
+            .get(key)
             .context("FES button media disappeared")?;
         let image = record.image.as_ref();
-        let point = super::fes_motion::button_input_position(host, view, runtime, &key)?;
+        let point = super::fes_motion::button_input_position(host, view, runtime, key)?;
         // DISP never gates button input. Its raw ENABLE is independent.
         let enabled = view.paused == 0 && layer.enabled;
         let size = layer.clip.map(|clip| [clip.width as i32, clip.height as i32])
@@ -2368,7 +2436,9 @@ fn finish_task_media_inner(
             ],
             enabled,
         )?;
-        host.sync_fes_button_hit_image(child, record.raw_type, record.source_updated, image)?;
+        if host.sync_fes_button_hit_image(child, record.raw_type, record.source_updated, image)? {
+            host.mark_input_geometry_dirty();
+        }
         host.data_services.tasks.fes.platform.button_records
             .get_mut(&(view.id, declaration, bank)).unwrap().source_updated = false;
     }
@@ -2381,14 +2451,15 @@ fn finish_task_media_inner(
         .get(&view.id)
         .copied()
     {
-        host.mark_input_geometry_dirty();
         if let Some(region) = host
             .execution.input_task
             .regions
             .iter_mut()
             .find(|region| region.id() == button)
+            && region.words[8] != u32::from(view.paused == 0)
         {
             region.words[8] = u32::from(view.paused == 0);
+            host.mark_input_geometry_dirty();
         }
     }
     for id in by_list.keys() {
@@ -2398,19 +2469,32 @@ fn finish_task_media_inner(
     }
     let mut changed = BTreeSet::new();
     for (&id, list) in &mut host.data_services.tasks.fes.platform.lists {
-        let old_count = list.layers.len();
-        list.layers.retain(|(owner, _), _| *owner != view.id);
-        if old_count != list.layers.len() {
+        let incoming = by_list.remove(&id);
+        let has_submission = incoming.is_some();
+        let incoming: BTreeMap<_, _> = incoming.into_iter().flatten().collect();
+        let obsolete: Vec<_> = list.layers.range((view.id, String::new())..)
+            .take_while(|(key, _)| key.0 == view.id)
+            .filter_map(|(key, _)| (!incoming.contains_key(key)).then(|| key.clone()))
+            .collect();
+        if has_submission || !obsolete.is_empty() {
             changed.insert(id);
         }
-    }
-    for (id, layers) in by_list {
-        host.data_services.tasks.fes.platform.lists.get_mut(&id)
-            .context("FES image list disappeared during submission")?.layers.extend(layers);
-        changed.insert(id);
+        for key in obsolete { list.layers.remove(&key); }
+        for (key, layer) in incoming {
+            if list.layers.get(&key).is_some_and(|previous| {
+                previous.priority == layer.priority && previous.affine == layer.affine
+                    && super::list_native::options_equal(&previous.options, &layer.options)
+                    && super::list_native::same_render_frame(&previous.frame, &layer.frame)
+            }) {
+                continue;
+            }
+            list.layers.insert(key, layer);
+        }
     }
     for id in changed {
-        if host.data_services.tasks.fes.platform.lists[&id].enabled {
+        if host.data_services.tasks.fes.platform.lists[&id].enabled
+            && !super::list_native::fes_projection_current(host, id)
+        {
             compose_list(host, id, false)?;
         }
     }
@@ -2429,19 +2513,28 @@ pub(super) fn register_region(
     bounds: [i32; 4],
     enabled: bool,
 ) -> Result<()> {
+    let bounds = bounds.map(|value| value as u32);
+    let priority = priority as u32;
+    let enabled = u32::from(enabled);
     if let Some(region) = host
         .execution.input_task
         .regions
         .iter_mut()
         .find(|region| region.id() == id)
     {
-        region.words[1] = priority as u32;
-        region.words[3..7].copy_from_slice(&bounds.map(|value| value as u32));
-        region.words[8] = u32::from(enabled);
+        let priority_changed = region.words[1] != priority;
+        if !priority_changed && region.words[3..7] == bounds && region.words[8] == enabled {
+            return Ok(());
+        }
+        region.words[1] = priority;
+        region.words[3..7].copy_from_slice(&bounds);
+        region.words[8] = enabled;
         host.mark_input_geometry_dirty();
-        host.execution.input_task
-            .regions
-            .sort_by_key(|region| std::cmp::Reverse(region.words[1] as i32));
+        if priority_changed {
+            host.execution.input_task
+                .regions
+                .sort_by_key(|region| std::cmp::Reverse(region.words[1] as i32));
+        }
         return Ok(());
     }
     if host.execution.input_task.regions.len() >= 1_000_000 {
@@ -2449,10 +2542,10 @@ pub(super) fn register_region(
     }
     let mut words = [0; 15];
     words[0] = id;
-    words[1] = priority as u32;
+    words[1] = priority;
     words[2] = 7;
-    words[3..7].copy_from_slice(&bounds.map(|value| value as u32));
-    words[8] = u32::from(enabled);
+    words[3..7].copy_from_slice(&bounds);
+    words[8] = enabled;
     words[9] = 1;
     words[14] = 1;
     host.execution.input_task.regions.push(InputRegionState { words });
@@ -2463,45 +2556,8 @@ pub(super) fn register_region(
     Ok(())
 }
 
-fn blank_layer(name: String, kind: String) -> FesMediaLayer {
-    let clip = (kind == "CIMAGE").then(|| Rect::new(0, 0, 0, 0));
-    FesMediaLayer {
-        navigation: Default::default(),
-        metadata: Default::default(),
-        motion: None,
-        name,
-        kind,
-        file: None,
-        source: Default::default(),
-        frame_ids: Vec::new(),
-        selected_id: 0,
-        plane: None,
-        position: Point::default(),
-        priority: 0,
-        clip,
-        color: Color::TRANSPARENT,
-        visible: false,
-        enabled: true,
-        opacity: 255,
-        image: None,
-        image_offset: [0; 2],
-        image_base: [0; 2],
-        animation: None,
-        animation_request: Default::default(),
-        animation_display: None,
-        fade: None,
-    }
-}
-
 fn target(bytes: &[u8]) -> Result<(&[u8], Option<&[u8]>)> {
-    if let Some(open) = bytes.iter().position(|&byte| byte == b'[') {
-        if !bytes.ends_with(b"]") {
-            bail!("FES target bank is not closed");
-        }
-        Ok((&bytes[..open], Some(&bytes[open + 1..bytes.len() - 1])))
-    } else {
-        Ok((bytes, None))
-    }
+    super::fes_common::split_target(bytes, None, "FES target bank is not closed")
 }
 
 fn pair(
@@ -2575,6 +2631,15 @@ mod media_lifecycle_tests {
         test: impl FnOnce(&mut LoggingHost<'_>, &FesTaskView, &mut FesRuntime,
             &mut FesScriptDriver, &mut ExpressionState) -> Result<()>,
     ) -> Result<()> {
+        with_script_sections_configured(sections, files, |_| {}, test)
+    }
+
+    fn with_script_sections_configured(
+        sections: &[(&[u8], &[&[u8]])], files: &[(&str, &[u8])],
+        configure: impl FnOnce(&mut HeadlessPlayer),
+        test: impl FnOnce(&mut LoggingHost<'_>, &FesTaskView, &mut FesRuntime,
+            &mut FesScriptDriver, &mut ExpressionState) -> Result<()>,
+    ) -> Result<()> {
         // SystemTime can return the same value to parallel Windows tests.
         static NEXT_DIRECTORY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let sequence = NEXT_DIRECTORY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2590,7 +2655,7 @@ mod media_lifecycle_tests {
                 std::fs::write(path, bytes)?;
             }
             let mut player = HeadlessPlayer::open_with_save_root(&directory, directory.join("profile"))?;
-            if directory.join("image").is_dir() {
+            if directory.join("image").is_dir() && !directory.join("startup.xml").is_file() {
                 use cs2_runtime::resource_router::{ResourceRouter, ResourceSlot};
                 let mut router = ResourceRouter::default();
                 router.slots[0] = ResourceSlot {
@@ -2601,6 +2666,7 @@ mod media_lifecycle_tests {
                 };
                 player.scan.resources.set_resource_router(router)?;
             }
+            configure(&mut player);
             player.with_host(|host| {
                 let mut offset = 0;
                 let mut section = |header: &[u8], lines: &[&[u8]]| FesSection {
@@ -2830,6 +2896,101 @@ mod media_lifecycle_tests {
     }
 
     #[test]
+    fn fes_gallery_replaces_a_thumbnail_only_when_the_async_frame_is_ready() -> Result<()> {
+        use image::ImageEncoder;
+        use std::time::{Duration, Instant};
+
+        let bitmap = |rgb: [u8; 3]| {
+            let mut bytes = Vec::new();
+            image::codecs::bmp::BmpEncoder::new(&mut bytes)
+                .write_image(&rgb, 1, 1, image::ExtendedColorType::Rgb8)?;
+            Ok::<_, image::ImageError>(bytes)
+        };
+        let first_pixels = [80, 40, 20];
+        let second_pixels = [10, 40, 80];
+        let first = bitmap(first_pixels)?;
+        let second = bitmap(second_pixels)?;
+        let table = b"#_TOP_\nfirst.bmp\nsecond.bmp\nmissing.bmp\n";
+        with_script_sections_configured(
+            &[
+                (b"DEFINE", &[b"CHTABLE3 actor"]),
+                (b"OBJECT TABLE DISP", &[b"actor gallery.cl 1"]),
+                (b"START", &[b"actor load 0", b"actor load 1", b"actor load 2"]),
+            ],
+            &[("startup.xml", IMAGE_CATEGORY_STARTUP), ("gallery.cl", table),
+                ("image/first.bmp", &first), ("image/second.bmp", &second)],
+            HeadlessPlayer::enable_host_async_images,
+            |host, view, runtime, driver, shared| {
+                let finish = |host: &mut LoggingHost<'_>, runtime: &mut FesRuntime, driver: &mut FesScriptDriver| {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !finish_task_media(host, view, runtime, driver)? {
+                        assert!(Instant::now() < deadline, "gallery worker did not finish");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Ok::<(), anyhow::Error>(())
+                };
+                command(host, view, runtime, driver, shared)?;
+                assert!(!finish_task_media(host, view, runtime, driver)?);
+                assert!(runtime.media["actor"].image.is_none());
+                finish(host, runtime, driver)?;
+                let original = runtime.media["actor"].image.clone().context("gallery lost its first frame")?;
+                assert_eq!(original.pixels(), &[80, 40, 20, 255]);
+
+                command(host, view, runtime, driver, shared)?;
+                assert!(!finish_task_media(host, view, runtime, driver)?);
+                assert_eq!(runtime.media["actor"].image.as_ref(), Some(&original));
+                finish(host, runtime, driver)?;
+                let replacement = runtime.media["actor"].image.clone().context("gallery lost its replacement")?;
+                assert_eq!(replacement.pixels(), &[10, 40, 80, 255]);
+
+                command(host, view, runtime, driver, shared)?;
+                finish(host, runtime, driver)?;
+                assert_eq!(runtime.media["actor"].image.as_ref(), Some(&replacement));
+                Ok(())
+            },
+        )
+    }
+
+    const IMAGE_CATEGORY_STARTUP: &[u8] =
+        b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><document><INT><int00><name>image</name><int>image.int</int><ext>hg3</ext><dir>image</dir></int00></INT></document>";
+
+    #[test]
+    fn fes_async_projection_keeps_live_pixels_and_the_selected_frame_across_a_checkpoint() -> Result<()> {
+        let image = RgbaFrame::from_rgba8(1, 1, vec![10, 20, 30, 255])?;
+        let encoded = image.encode_hg2()?;
+        with_script_sections_configured(
+            &[(b"DEFINE", &[b"IMAGE actor"]), (b"START", &[b"wait 1"])],
+            &[("startup.xml", IMAGE_CATEGORY_STARTUP), ("image/next.hg2", &encoded)],
+            HeadlessPlayer::enable_host_async_images,
+            |host, view, runtime, driver, _shared| {
+                let layer = runtime.media.get_mut("actor").context("image actor is absent")?;
+                let previous = RgbaFrame::from_rgba8(1, 1, vec![60, 40, 25, 255])?;
+                layer.image = Some(previous.clone());
+                super::super::fes_media::request_image_file(host, layer, b"next.hg2")?;
+                assert!(!finish_task_media(host, view, runtime, driver)?);
+                assert_eq!(runtime.media["actor"].image.as_ref(), Some(&previous));
+
+                let source = &runtime.media["actor"].source;
+                let wire = cs2_runtime::object_graph::encode_component(source)?;
+                let source: crate::fes_media::ImageSourceState = cs2_runtime::object_graph::decode_component(&wire)?;
+                source.validate_checkpoint()?;
+                let layer = runtime.media.get_mut("actor").context("image actor is absent")?;
+                layer.source = source;
+                layer.selected_id = 177;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !finish_task_media(host, view, runtime, driver)? {
+                    assert_eq!(runtime.media["actor"].image.as_ref(), Some(&previous));
+                    assert!(std::time::Instant::now() < deadline, "restored FES image request did not complete");
+                    std::thread::yield_now();
+                }
+                let current = runtime.media["actor"].image.as_ref().context("image actor lost its resumed frame")?;
+                assert_eq!(current.pixels(), image.pixels());
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
     fn fes_external_variable_commands_read_task_owned_values() -> Result<()> {
         let commands: &[&[u8]] = &[
             b"setexvar SKIP_FORCE 0x80000001",
@@ -2871,6 +3032,45 @@ mod media_lifecycle_tests {
             std::fs::remove_dir(host.storage.save_root)?;
             result
         })
+    }
+
+    #[test]
+    fn fes_datasave_waits_for_the_captured_container_to_commit() -> Result<()> {
+        use std::time::{Duration, Instant, UNIX_EPOCH};
+
+        with_script_sections_configured(
+            &[(b"DEFINE", &[b"IMAGE dummy"]), (b"START", &[b"datasave 2 1", b"saveexist 2 880 7 7"])],
+            &[], HeadlessPlayer::enable_host_async_saves,
+            |host, view, runtime, driver, shared| {
+                let mut css = cs2_formats::CssFile::new(7);
+                css.append(2, b"captured")?;
+                host.storage.css_handles.insert(1, css);
+                std::fs::create_dir_all(host.storage.save_root)?;
+                let path = host.storage.save_root.join("save0002.dat");
+                let modified = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+                cs2_runtime::write_private_file_with_modified_time(&path, b"old", modified)?;
+
+                let effect = driver.advance(u64::from(view.now), shared, 64)?;
+                let deadline = Instant::now() + Duration::from_secs(8);
+                while !host.data_services.save_writes.has_pending() {
+                    assert!(!apply_effect(host, view, runtime, driver, &effect, shared)?);
+                    assert!(Instant::now() < deadline, "FES save queue did not admit the write");
+                    std::thread::yield_now();
+                }
+                host.storage.css_handles.get_mut(&1).context("test CSS handle missing")?.append(3, b"later")?;
+                while !apply_effect(host, view, runtime, driver, &effect, shared)? {
+                    assert!(Instant::now() < deadline, "FES save worker did not finish");
+                    std::thread::yield_now();
+                }
+                command(host, view, runtime, driver, shared)?;
+                assert_eq!(shared.shared[880], 1);
+                let file = cs2_formats::CssReadView::parse(&std::fs::read(&path)?)?;
+                assert_eq!(file.try_record(2)?, Some(b"captured".as_slice()));
+                assert_eq!(file.try_record(3)?, None);
+                assert_ne!(std::fs::metadata(&path)?.modified()?, modified);
+                Ok(())
+            },
+        )
     }
 
     #[test]

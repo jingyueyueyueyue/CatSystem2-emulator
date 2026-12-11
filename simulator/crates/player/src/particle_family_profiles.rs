@@ -51,7 +51,7 @@ pub(super) enum Model {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Profile {
+pub(in crate::particle_plugin) struct Profile {
     pub sha256: &'static str,
     pub model: Model,
 }

@@ -2,10 +2,10 @@
 //! session validates and installs results on its existing render thread.
 
 use super::{PreparedPose, PREPARED, RASTER, REQUIRE_RESIDENT_ATLASES, collect_pose_until_cancelled,
-    mesh, own_draws, report, INDEXED_PREP_GEOMETRY_BYTES, MAX_INDEXED_PREP_POSES};
-use cs2_runtime::emote::{CpuPlayer, CpuPlayerRenderState, CpuViewport, EmoteRasterFrame};
+    mesh, own_draws, report, INDEXED_PREP_GEOMETRY_BYTES, MAX_DRAWS, MAX_INDEXED_PREP_POSES};
+use cs2_runtime::emote::{CpuPlayer, CpuPlayerRenderState, CpuTextureKey, CpuViewport, EmoteRasterFrame};
 use std::collections::{BTreeMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, AtomicUsize, Ordering}, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering}, mpsc};
 use std::time::{Duration, Instant};
 
 const INPUT_BYTES: usize = 8 * 1024 * 1024;
@@ -123,7 +123,7 @@ pub(in crate) struct ReadyPose {
     sample: Arc<Sample>,
     pose: PreparedPose,
     atlas: PoseAtlas,
-    atlas_names: Vec<String>,
+    atlas_keys: Vec<CpuTextureKey>,
     _geometry: Arc<Reservation>,
 }
 
@@ -186,8 +186,50 @@ impl ReadyPose {
 
 #[derive(Clone)]
 struct Pool {
-    sender: mpsc::SyncSender<Work>,
-    owner: Arc<()>,
+    workers: Arc<[PoseMailbox<Work>]>,
+}
+
+const WORKER_IDLE: u8 = 0;
+const WORKER_BUSY: u8 = 1;
+const WORKER_CLOSED: u8 = 2;
+
+struct PoseMailbox<T> {
+    sender: mpsc::SyncSender<T>,
+    status: Arc<AtomicU8>,
+}
+
+struct PoseInbox<T> {
+    receiver: mpsc::Receiver<T>,
+    status: Arc<AtomicU8>,
+}
+
+impl<T> PoseMailbox<T> {
+    fn new() -> (Self, PoseInbox<T>) {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let status = Arc::new(AtomicU8::new(WORKER_IDLE));
+        (Self { sender, status: Arc::clone(&status) }, PoseInbox { receiver, status })
+    }
+
+    fn try_send(&self, work: T) -> std::result::Result<(), mpsc::TrySendError<T>> {
+        use mpsc::TrySendError::{Disconnected, Full};
+        match self.status.compare_exchange(WORKER_IDLE, WORKER_BUSY, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => self.sender.try_send(work),
+            Err(WORKER_CLOSED) => Err(Disconnected(work)),
+            Err(_) => Err(Full(work)),
+        }
+    }
+}
+
+impl<T> PoseInbox<T> {
+    fn complete(&self) {
+        self.status.store(WORKER_IDLE, Ordering::Release);
+    }
+}
+
+impl<T> Drop for PoseInbox<T> {
+    fn drop(&mut self) {
+        self.status.store(WORKER_CLOSED, Ordering::Release);
+    }
 }
 
 #[derive(Default)]
@@ -198,7 +240,7 @@ struct PoolState {
 
 impl PoolState {
     fn disconnected(&mut self, pool: &Pool) {
-        if self.pool.as_ref().is_none_or(|current| !Arc::ptr_eq(&current.owner, &pool.owner)) { return; }
+        if self.pool.as_ref().is_none_or(|current| !Arc::ptr_eq(&current.workers, &pool.workers)) { return; }
         self.pool = None;
         self.retry_at = Some(Instant::now() + FALLBACK_RETRY);
     }
@@ -215,33 +257,49 @@ impl Pool {
         if let Some(pool) = &state.pool { return Some(pool.clone()); }
         if state.retry_at.is_some_and(|at| Instant::now() < at) { return None; }
         let pool = {
-            // Keep capacity for the logic/render owners on mobile; use three
-            // or four pose workers when the CPU can support that overlap.
             let available = std::thread::available_parallelism().map_or(1, |cores| cores.get());
-            let mobile_limit = available.saturating_sub(2).clamp(1, 4);
-            let workers = super::prep_worker_limit().min(if cfg!(target_os = "android") { mobile_limit } else { 4 });
-            let (sender, receive) = mpsc::sync_channel::<Work>(workers);
-            let receive = Arc::new(Mutex::new(receive));
-            let mut started = 0;
-            for worker in 0..workers {
-                let receive = Arc::clone(&receive);
+            let limit = pose_worker_count(available, super::prep_worker_limit(), cfg!(target_os = "android"));
+            let mut workers = Vec::with_capacity(limit);
+            for worker in 0..limit {
+                let (mailbox, inbox) = PoseMailbox::<Work>::new();
                 if std::thread::Builder::new().name(format!("cs2-emote-{worker}")).spawn(move || {
-                    loop {
-                        let Ok(work) = receive.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).recv() else {
-                            break;
-                        };
-                        work.run(worker);
+                    let mut unique = HashSet::new();
+                    while let Ok(work) = inbox.receiver.recv() {
+                        work.run(worker, &mut unique);
+                        unique.clear();
+                        if unique.capacity() > 2 * MAX_DRAWS {
+                            unique.shrink_to(MAX_DRAWS);
+                        }
+                        inbox.complete();
                     }
                 }).is_ok() {
-                    started += 1;
+                    workers.push(mailbox);
                 }
             }
-            report(&format!("emote_pose_workers workers={started}"));
-            (started != 0).then(|| Self { sender, owner: Arc::new(()) })
+            report(&format!("emote_pose_workers workers={}", workers.len()));
+            (!workers.is_empty()).then(|| Self { workers: workers.into() })
         };
         state.retry_at = pool.is_none().then(|| Instant::now() + FALLBACK_RETRY);
         state.pool = pool.clone();
         pool
+    }
+
+    fn try_send(&self, mut work: Work) -> std::result::Result<(), mpsc::TrySendError<Work>> {
+        use mpsc::TrySendError::{Disconnected, Full};
+        let mut busy = false;
+        // Give the first idle worker the current sample. A busy worker has no
+        // backlog. An actor's next sample stays replaceable on the producer.
+        for worker in &*self.workers {
+            match worker.try_send(work) {
+                Ok(()) => return Ok(()),
+                Err(Full(pending)) => {
+                    work = pending;
+                    busy = true;
+                }
+                Err(Disconnected(pending)) => work = pending,
+            }
+        }
+        Err(if busy { Full(work) } else { Disconnected(work) })
     }
 
     fn disconnected(&self) {
@@ -250,8 +308,15 @@ impl Pool {
     }
 }
 
+fn pose_worker_count(available: usize, configured: usize, mobile: bool) -> usize {
+    // Reserve capacity for the logic/render owners. Sleeping worker mailboxes
+    // are filled in order so a light scene only wakes the first worker.
+    let reserve = if mobile { 2 } else { 1 };
+    configured.min(available.saturating_sub(reserve).clamp(1, 4))
+}
+
 impl Work {
-    fn run(mut self, worker: usize) {
+    fn run(mut self, worker: usize, unique: &mut HashSet<usize>) {
         #[cfg(test)]
         if let Some(gate) = &self.gate {
             gate.started.store(true, Ordering::Release);
@@ -263,7 +328,7 @@ impl Work {
             return;
         }
         let start = Instant::now();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.evaluate(worker, start)))
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.evaluate(worker, start, unique)))
             .unwrap_or_else(|_| {
                 self.cache = ActorGeometry::default();
                 WorkResult::Retry(Arc::clone(&self.sample))
@@ -278,7 +343,7 @@ impl Work {
         }
     }
 
-    fn evaluate(&mut self, worker: usize, start: Instant) -> WorkResult {
+    fn evaluate(&mut self, worker: usize, start: Instant, unique: &mut HashSet<usize>) -> WorkResult {
         let sample = &self.sample;
         let pose = match collect_pose_until_cancelled(&sample.player, sample.viewport, &sample.variables, true,
             Some(&self.cancelled)) {
@@ -310,17 +375,16 @@ impl Work {
             }
         };
         let draws_bytes = pose.draws.iter().map(|draw| {
-            size_of::<super::OwnedDraw>() + draw.mesh.source.len() + 64
+            size_of::<super::OwnedDraw>() + 64
                 + draw.mesh.vertices.capacity() * size_of::<[f64; 4]>()
         }).fold(0usize, usize::saturating_add);
-        let mut unique = HashSet::new();
-        let atlas_names: Vec<_> = indexed.active_draws().map(|index| pose.draws[index].mesh.source)
-            .filter(|name| unique.insert(*name)).map(str::to_owned).collect();
-        if atlas_names.iter().any(|name| !pose.model.textures.contains_key(name)) {
-            return WorkResult::Unsupported(Arc::clone(&sample.state));
+        let mut atlas_keys = Vec::new();
+        for index in indexed.active_draws() {
+            let texture = pose.draws[index].mesh.texture;
+            let Some(key) = texture.key() else { return WorkResult::Unsupported(Arc::clone(&sample.state)); };
+            if unique.insert(std::ptr::from_ref(texture) as usize) { atlas_keys.push(key.clone()); }
         }
-        let atlas_bytes = atlas_names.capacity() * size_of::<String>()
-            + atlas_names.iter().map(String::capacity).sum::<usize>();
+        let atlas_bytes = atlas_keys.capacity() * size_of::<CpuTextureKey>();
         let prepared = PreparedPose {
             player: 0,
             state: Arc::clone(&sample.state),
@@ -341,7 +405,7 @@ impl Work {
             ));
         }
         WorkResult::Ready(ReadyPose {
-            sample: Arc::clone(sample), pose: prepared, atlas: PoseAtlas::Pending, atlas_names,
+            sample: Arc::clone(sample), pose: prepared, atlas: PoseAtlas::Pending, atlas_keys,
             _geometry: geometry,
         })
     }
@@ -414,9 +478,11 @@ pub(in crate) struct PoseScheduler {
     quotas: PoseQuotas,
     next_generation: u64,
     next_job: usize,
+    pool: Option<Pool>,
     sender: mpsc::Sender<Completion>,
     receiver: mpsc::Receiver<Completion>,
     gpu_has_room: bool,
+    needed_atlases: HashSet<usize>,
     #[cfg(test)]
     gate: Option<(u32, Arc<PoseTestGate>)>,
 }
@@ -426,7 +492,8 @@ impl Default for PoseScheduler {
         let (sender, receiver) = mpsc::channel();
         Self {
             actors: BTreeMap::new(), quotas: PoseQuotas::default(), next_generation: 0, next_job: 0,
-            sender, receiver, gpu_has_room: true,
+            pool: None,
+            sender, receiver, gpu_has_room: true, needed_atlases: HashSet::new(),
             #[cfg(test)]
             gate: None,
         }
@@ -434,6 +501,8 @@ impl Default for PoseScheduler {
 }
 
 impl PoseScheduler {
+    pub(in crate) const MAX_ACTORS: usize = MAX_INDEXED_PREP_POSES;
+
     #[cfg(test)]
     pub(in crate) fn set_gate(&mut self, task: u32, gate: Arc<PoseTestGate>) {
         self.gate = Some((task, gate));
@@ -568,18 +637,27 @@ impl PoseScheduler {
         } else {
             crate::perf_detail::emote_fallback("queue_busy");
         }
-        let Some(pool) = Pool::get() else {
+        let count = tasks.len().min(MAX_INDEXED_PREP_POSES);
+        if count == 0 { return; }
+        if self.pool.is_none() { self.pool = Pool::get(); }
+        let Some(pool) = &self.pool else {
             for actor in self.actors.values_mut() {
                 actor.fallback.get_or_insert_with(|| PoseFallback::new(None));
             }
             return;
         };
-        let count = tasks.len().min(MAX_INDEXED_PREP_POSES);
-        if count == 0 { return; }
-        self.next_job %= count;
-        for _ in 0..count {
-            let next = self.next_job;
-            self.next_job = (next + 1) % count;
+        let mut order = [(u8::MAX, 0); MAX_INDEXED_PREP_POSES];
+        for (offset, entry) in order[..count].iter_mut().enumerate() {
+            let task = tasks[(self.next_job + offset) % count];
+            if let Some(actor) = self.actors.get(&task) {
+                *entry = (pose_priority(actor.exact_wait.is_some(), actor.displayed.is_none(),
+                    actor.waiting_since.elapsed()), offset);
+            }
+        }
+        order[..count].sort_unstable();
+        let first = self.next_job;
+        for (_, offset) in order[..count].iter().copied().filter(|&(rank, _)| rank != u8::MAX) {
+            let next = (first + offset) % count;
             let task = tasks[next];
             let Some(actor) = self.actors.get_mut(&task) else { continue; };
             if actor.dispatched_at.is_some_and(|start| start.elapsed() >= POSE_TIMEOUT) {
@@ -605,10 +683,11 @@ impl PoseScheduler {
                 #[cfg(test)]
                 gate: self.gate.as_ref().filter(|(id, _)| *id == task).map(|(_, gate)| gate.clone()),
             };
-            match pool.sender.try_send(work) {
+            match pool.try_send(work) {
                 Ok(()) => {
                     actor.running = Some(sample);
                     actor.dispatched_at = Some(Instant::now());
+                    self.next_job = (next + 1) % count;
                 }
                 Err(mpsc::TrySendError::Full(work)) => {
                     actor.cache = work.cache;
@@ -621,6 +700,7 @@ impl PoseScheduler {
                     actor.pending = Some(sample);
                     actor.fallback = Some(PoseFallback::new(None));
                     pool.disconnected();
+                    self.pool = None;
                     break;
                 }
             }
@@ -628,23 +708,23 @@ impl PoseScheduler {
     }
 
     fn stage_atlases(&mut self, tasks: &[u32]) {
-        let ready: Vec<_> = tasks.iter().filter_map(|task| {
-            let actor = self.actors.get(task)?;
-            let pose = actor.ready.as_ref()?;
-            Some((*task, pose.sample.player.shared_motion_model(), &pose.atlas_names))
-        }).collect();
-        let evaluating: Vec<_> = tasks.iter().filter_map(|task| {
-            let actor = self.actors.get(task)?;
+        fn warming_model(actor: &Actor) -> Option<&Arc<cs2_runtime::emote::CpuMotionModel>> {
             if actor.ready.is_some() || actor.fallback.is_some() || actor.displayed.is_some() { return None; }
             let model = actor.running.as_ref().or(actor.pending.as_ref())?.player.shared_motion_model();
             // The only texture in the model can be warmed while geometry runs.
-            (model.textures.len() == 1).then(|| (model, model.textures.keys().next().unwrap()))
-        }).collect();
-        if ready.is_empty() && evaluating.is_empty() { return; }
+            (model.textures.len() == 1).then_some(model)
+        }
+        let actors = &mut self.actors;
+        if !tasks.iter().filter_map(|task| actors.get(task))
+            .any(|actor| actor.ready.is_some() || warming_model(actor).is_some())
+        {
+            return;
+        }
 
-        let statuses = RASTER.try_with_borrow_mut(|slot| {
-            let Some(raster) = slot.as_mut() else { return Vec::new() };
-            let Some(emote) = raster.emote.as_mut() else { return Vec::new() };
+        let needed = &mut self.needed_atlases;
+        let _ = RASTER.try_with_borrow_mut(|slot| {
+            let Some(raster) = slot.as_mut() else { return; };
+            let Some(emote) = raster.emote.as_mut() else { return; };
             emote.poll_atlas_upload();
             let start = Instant::now();
             let background = super::mesh::atlas_upload_enabled();
@@ -654,35 +734,50 @@ impl PoseScheduler {
             let mut remaining = available;
             // Protect every dependency already allocated before admitting any
             // new texture, including dependencies of later scene actors.
-            let needed: HashSet<_> = ready.iter()
-                .flat_map(|(_, model, names)| names.iter().map(move |name| &model.textures[name]))
-                .chain(evaluating.iter().map(|(model, name)| &model.textures[*name]))
-                .map(|texture| std::ptr::from_ref(texture) as usize).collect();
+            needed.clear();
+            for actor in tasks.iter().filter_map(|task| actors.get(task)) {
+                if let Some(pose) = &actor.ready {
+                    let model = pose.sample.player.shared_motion_model();
+                    needed.extend(pose.atlas_keys.iter().filter_map(|key| model.textures.by_key(key))
+                        .map(|texture| std::ptr::from_ref(texture) as usize));
+                } else if let Some(model) = warming_model(actor)
+                    && let Some(texture) = model.textures.values().next()
+                {
+                    needed.insert(std::ptr::from_ref(texture) as usize);
+                }
+            }
             emote.begin_atlas_batch();
             for atlas in &mut emote.atlases {
                 atlas.used_by_draw = atlas.owner.strong_count() != 0 && needed.contains(&atlas.identity);
             }
 
-            let statuses = ready.into_iter().map(|(task, model, names)| {
+            for task in tasks {
+                let Some(pose) = actors.get_mut(task).and_then(|actor| actor.ready.as_mut()) else { continue; };
+                let model = pose.sample.player.shared_motion_model();
                 let mut status = PoseAtlas::Resident;
-                for name in names {
+                for key in &pose.atlas_keys {
+                    let Some(texture) = model.textures.by_key(key) else { continue; };
                     if start.elapsed() >= Duration::from_millis(2) {
-                        if emote.scene_atlas_tail(model, &model.textures[name]) != 0 { status = PoseAtlas::Pending; }
+                        if emote.scene_atlas_tail(model, texture) != 0 { status = PoseAtlas::Pending; }
                         continue;
                     }
-                    match emote.stage_scene_atlas(&raster.device, &raster.queue, model, name, &mut remaining, background) {
+                    match emote.stage_scene_atlas(&raster.device, &raster.queue, model, texture, &mut remaining, background) {
                         Ok(Some(false)) => status = PoseAtlas::Pending,
                         Ok(Some(true)) => {}
                         // Unadmitted resources use the existing CPU fallback
                         // under the residency guard.
-                        Ok(None) | Err(_) => return (task, PoseAtlas::Resident),
+                        Ok(None) | Err(_) => {
+                            status = PoseAtlas::Resident;
+                            break;
+                        }
                     }
                 }
-                (task, status)
-            }).collect();
-            for (model, name) in evaluating {
+                pose.atlas = status;
+            }
+            for model in tasks.iter().filter_map(|task| actors.get(task)).filter_map(warming_model) {
                 if remaining == 0 || start.elapsed() >= Duration::from_millis(2) { break; }
-                let _ = emote.stage_scene_atlas(&raster.device, &raster.queue, model, name, &mut remaining, background);
+                let Some(texture) = model.textures.values().next() else { continue; };
+                let _ = emote.stage_scene_atlas(&raster.device, &raster.queue, model, texture, &mut remaining, background);
             }
             let bytes = available - remaining;
             if bytes != 0 {
@@ -695,13 +790,7 @@ impl PoseScheduler {
                     report(&format!("emote_atlas_scene_stage_bytes={bytes} submit_us={}", start.elapsed().as_micros()));
                 }
             }
-            statuses
-        }).unwrap_or_default();
-        for (task, status) in statuses {
-            if let Some(pose) = self.actors.get_mut(&task).and_then(|actor| actor.ready.as_mut()) {
-                pose.atlas = status;
-            }
-        }
+        });
     }
 
     pub(in crate) fn scene_ready(&self, task: u32) -> bool {
@@ -840,6 +929,10 @@ fn pose_timeout_fallback(exact: bool, resident_ready: bool, elapsed: Duration) -
     (exact || !resident_ready) && elapsed >= POSE_TIMEOUT
 }
 
+fn pose_priority(exact: bool, first_frame: bool, age: Duration) -> u8 {
+    if exact { 0 } else if first_frame || age >= WARN_AGE { 1 } else { 2 }
+}
+
 #[cfg(test)]
 mod admission_tests {
     use super::*;
@@ -858,25 +951,54 @@ mod admission_tests {
 
     #[test]
     fn delayed_pool_disconnect_does_not_evict_a_replacement_worker_pool() {
-        let (sender, receiver) = mpsc::sync_channel(1);
-        drop(receiver);
-        let old = Pool { sender, owner: Arc::new(()) };
+        let (mailbox, inbox) = PoseMailbox::new();
+        drop(inbox);
+        let old = Pool { workers: [mailbox].into() };
         let mut state = PoolState { pool: Some(old.clone()), retry_at: None };
         state.disconnected(&old);
         assert!(state.pool.is_none());
         assert!(state.retry_at.is_some());
 
-        let (sender, _receiver) = mpsc::sync_channel(1);
-        let replacement = Pool { sender, owner: Arc::new(()) };
+        let (mailbox, _inbox) = PoseMailbox::new();
+        let replacement = Pool { workers: [mailbox].into() };
         state.pool = Some(replacement.clone());
         state.retry_at = None;
         state.disconnected(&old);
-        assert!(Arc::ptr_eq(&state.pool.as_ref().unwrap().owner, &replacement.owner));
+        assert!(Arc::ptr_eq(&state.pool.as_ref().unwrap().workers, &replacement.workers));
         assert!(state.retry_at.is_none());
 
         let transient = PoseFallback::new(None);
         assert!(!transient.may_retry(false, transient.retry_at - Duration::from_millis(1)));
         assert!(transient.may_retry(false, transient.retry_at));
+    }
+
+    #[test]
+    fn pose_mailboxes_accept_only_one_job_per_worker_and_wake_independently() {
+        let (first, first_inbox) = PoseMailbox::new();
+        let (second, second_inbox) = PoseMailbox::new();
+        first.try_send(10).unwrap();
+        assert_eq!(first_inbox.receiver.try_recv().unwrap(), 10);
+        assert!(matches!(first.try_send(11), Err(mpsc::TrySendError::Full(11))));
+
+        second.try_send(11).unwrap();
+        assert_eq!(second_inbox.receiver.try_recv().unwrap(), 11);
+        first_inbox.complete();
+        first.try_send(12).unwrap();
+        assert_eq!(first_inbox.receiver.try_recv().unwrap(), 12);
+        drop(first_inbox);
+        assert!(matches!(first.try_send(13), Err(mpsc::TrySendError::Disconnected(13))));
+    }
+
+    #[test]
+    fn pose_worker_policy_reserves_cores_and_prioritizes_first_and_exact_frames() {
+        assert_eq!(pose_worker_count(1, 4, true), 1);
+        assert_eq!(pose_worker_count(4, 4, true), 2);
+        assert_eq!(pose_worker_count(4, 4, false), 3);
+        assert_eq!(pose_worker_count(12, 2, true), 2);
+        assert_eq!(pose_worker_count(12, 10, true), 4);
+        assert!(pose_priority(true, false, Duration::ZERO) < pose_priority(false, true, Duration::ZERO));
+        assert!(pose_priority(false, true, Duration::ZERO) < pose_priority(false, false, Duration::ZERO));
+        assert_eq!(pose_priority(false, false, WARN_AGE), pose_priority(false, true, Duration::ZERO));
     }
 
     #[test]

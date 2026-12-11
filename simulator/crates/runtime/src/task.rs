@@ -129,7 +129,10 @@ impl OrdinaryTask {
         if bytes.len() > 31 {
             return Err(RuntimeError::Host("task creation context exceeds 31 bytes".into()));
         }
-        self.creation_context = bytes.to_vec();
+        if self.creation_context.as_slice() != bytes {
+            self.creation_context.clear();
+            self.creation_context.extend_from_slice(bytes);
+        }
         Ok(())
     }
 

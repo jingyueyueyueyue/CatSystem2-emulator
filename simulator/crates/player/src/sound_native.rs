@@ -309,7 +309,7 @@ impl LoggingHost<'_> {
         if saved.material.is_some() { return; }
         let Some(source) = saved.source.as_ref() else { return; };
         let cached = self.data_services.ordinary.cached_resource_with_source(&source.resource)
-            .filter(|cached| cached.source == source.candidate).map(|cached| cached.bytes.as_slice());
+            .filter(|cached| cached.source == source.candidate).map(|cached| &cached.bytes);
         saved.material = Some(material::prepare_compat(self.resources, source, cached));
         self.data_services.sound_async.loads.insert(owner, saved);
     }
@@ -454,7 +454,7 @@ impl LoggingHost<'_> {
         if saved.material.is_none() {
             let resources = self.data_services.sound_async.resources.get_or_insert_with(|| Arc::new(self.resources.clone())).clone();
             let cached = self.data_services.ordinary.cached_resource_with_source(&source.resource)
-                .filter(|cached| cached.source == source.candidate).map(|cached| cached.bytes.as_slice());
+                .filter(|cached| cached.source == source.candidate).map(|cached| &cached.bytes);
             match material::begin(resources, source.clone(), cached) {
                 Ok(ticket) => saved.material = ticket,
                 Err(cause) => {

@@ -14,42 +14,68 @@ const MAX_INFLATED_BYTES: u64 = 16 * 1024 * 1024;
 #[derive(Clone, Debug, Default)]
 pub(super) struct ImagePredecode {
     entries: VecDeque<Entry>,
+    host_limit: Option<usize>,
 }
 
 type Decoded = Mutex<Option<RgbaFrame>>;
 
 #[derive(Clone, Debug)]
 struct Entry {
-    source: Arc<[u8]>,
-    identity: (usize, String),
+    source: Arc<Vec<u8>>,
     decoded: Arc<Decoded>,
+}
+
+pub(crate) struct WarmFrame {
+    pub(crate) source: Arc<Vec<u8>>,
+    pub(crate) frame: RgbaFrame,
 }
 
 #[derive(Debug)]
 struct Job {
-    source: Weak<[u8]>,
+    source: Weak<Vec<u8>>,
     decoded: Weak<Decoded>,
 }
 
 impl ImagePredecode {
-    pub(super) fn snapshot(&self) -> Vec<(Arc<[u8]>, RgbaFrame)> {
+    pub(super) fn set_host_budget(&mut self, bytes: usize) {
+        // Each queued item can retain both its source and one decoded frame.
+        let limit = (bytes / (MAX_SOURCE_BYTES + MAX_FRAME_BYTES as usize)).min(MAX_ENTRIES);
+        self.host_limit = Some(limit);
+        while self.entries.len() > limit {
+            self.entries.pop_front();
+        }
+    }
+
+    pub(super) fn snapshot(&self) -> Vec<WarmFrame> {
         self.entries.iter().filter_map(|entry| {
-            Some((entry.source.clone(), entry.decoded.try_lock().ok()?.as_ref()?.clone()))
+            Some(WarmFrame {
+                source: entry.source.clone(),
+                frame: entry.decoded.try_lock().ok()?.as_ref()?.clone(),
+            })
         }).collect()
     }
     pub(super) fn submit(&mut self, bytes: &[u8]) {
-        if bytes.len() > MAX_SOURCE_BYTES
+        if self.host_limit == Some(0)
+            || bytes.len() > MAX_SOURCE_BYTES
             || !bytes.starts_with(b"HG-3")
         {
             return;
         }
-        // Digest once when admitting an immutable source; compare fixed-size
-        // identities rather than scanning every retained source on each hit.
-        let identity = (bytes.len(), cs2_script::sha256(bytes));
-        if self.entries.iter().any(|entry| entry.identity == identity) { return; }
+        if self.entries.iter().any(|entry| entry.source.as_slice() == bytes) { return; }
+        self.enqueue(Arc::new(bytes.to_vec()));
+    }
+
+    pub(super) fn submit_shared(&mut self, source: &Arc<Vec<u8>>) {
+        if source.len() > MAX_SOURCE_BYTES || !source.starts_with(b"HG-3") { return; }
+        if self.entries.iter().any(|entry| Arc::ptr_eq(&entry.source, source) || entry.source == *source) { return; }
+        self.enqueue(Arc::clone(source));
+    }
+
+    fn enqueue(&mut self, source: Arc<Vec<u8>>) {
+        let limit = self.host_limit.unwrap_or(MAX_ENTRIES);
+        if limit == 0 { return; }
         let entry = Entry {
-            source: bytes.into(),
-            identity,
+            source,
             decoded: Default::default(),
         };
         let job = Job {
@@ -58,7 +84,7 @@ impl ImagePredecode {
         };
         match crate::resource_workers::submit(crate::resource_workers::Priority::Prefetch, job, run_job) {
             Ok(()) => {
-                if self.entries.len() == MAX_ENTRIES {
+                if self.entries.len() >= limit {
                     self.entries.pop_front();
                 }
                 self.entries.push_back(entry);
@@ -71,15 +97,10 @@ impl ImagePredecode {
         if self.entries.is_empty() || id != 0 || !bytes.starts_with(b"HG-3") {
             return None;
         }
-        // The demand read still uses current normal routing. A retained slice
-        // identity is O(1); an independent demand allocation gets one complete
-        // digest. Replacement/aliases cannot reuse a filename-only cache hit.
-        let index = self.entries.iter().position(|entry| std::ptr::eq(entry.source.as_ref(), bytes))
-            .or_else(|| {
-                if !self.entries.iter().any(|entry| entry.identity.0 == bytes.len()) { return None; }
-                let identity = (bytes.len(), cs2_script::sha256(bytes));
-                self.entries.iter().position(|entry| entry.identity == identity)
-            })?;
+        // Stamped reads share the encoded allocation. Independent reads can
+        // compare exact bytes because this cache holds only four small files.
+        let index = self.entries.iter().position(|entry| std::ptr::eq(entry.source.as_slice(), bytes))
+            .or_else(|| self.entries.iter().position(|entry| entry.source.as_slice() == bytes))?;
         let entry = self.entries.remove(index)?;
         entry.decoded.try_lock().ok()?.take()
     }
@@ -181,8 +202,7 @@ mod tests {
         let asset = hg_frame([120, 156, 83, 5, 0, 0, 38, 0, 38]);
         let mut predecode = ImagePredecode::default();
         let pending = Entry {
-            source: Arc::from(asset.as_slice()),
-            identity: (asset.len(), cs2_script::sha256(&asset)),
+            source: Arc::new(asset.clone()),
             decoded: Default::default(),
         };
         predecode.entries.push_back(pending.clone());

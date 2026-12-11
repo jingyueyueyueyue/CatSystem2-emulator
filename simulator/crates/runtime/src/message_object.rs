@@ -8,6 +8,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::sync::{Arc, Weak};
 
 use cs2_script::{Result, ScriptError};
 use serde::{Deserialize, Serialize};
@@ -70,9 +71,13 @@ impl ScriptTextEncoding {
     }
 
     pub fn decode(self, bytes: &[u8]) -> String {
+        self.decode_cow(bytes).into_owned()
+    }
+
+    pub fn decode_cow(self, bytes: &[u8]) -> Cow<'_, str> {
         match self {
-            Self::Utf8 => String::from_utf8_lossy(bytes).into_owned(),
-            _ => self.encoding().decode(bytes).0.into_owned(),
+            Self::Utf8 => String::from_utf8_lossy(bytes),
+            _ => self.encoding().decode(bytes).0,
         }
     }
 
@@ -86,14 +91,18 @@ impl ScriptTextEncoding {
 
     /// Legacy message buffers use FF for a segment break, independently of the code page.
     pub fn decode_message(self, bytes: &[u8]) -> (String, Option<usize>) {
-        let mut text = String::new();
+        let (text, bad_at) = self.decode_message_cow(bytes);
+        (text.into_owned(), bad_at)
+    }
+
+    pub fn decode_message_cow(self, bytes: &[u8]) -> (Cow<'_, str>, Option<usize>) {
+        let mut text = Cow::Borrowed("");
         let mut bad_at = None;
         let mut offset = 0;
         let parts = bytes.split(|&byte| self != Self::Utf8 && byte == 0xff);
         for (index, part) in parts.enumerate() {
-            if index != 0 { text.push('\u{ffff}'); }
-            if let Some(decoded) = self.decode_strict(part) {
-                text.push_str(&decoded);
+            let decoded = if let Some(decoded) = self.decode_strict(part) {
+                decoded
             } else {
                 let encoding = self.encoding();
                 if bad_at.is_none() {
@@ -117,7 +126,14 @@ impl ScriptTextEncoding {
                         break;
                     }
                 }
-                text.push_str(&encoding.decode_without_bom_handling(part).0);
+                encoding.decode_without_bom_handling(part).0
+            };
+            if index == 0 {
+                text = decoded;
+            } else {
+                let text = text.to_mut();
+                text.push('\u{ffff}');
+                text.push_str(&decoded);
             }
             offset += part.len() + 1;
         }
@@ -132,6 +148,10 @@ fn display_encoding_preserves_ambiguous_bytes_and_recovers_only_invalid_characte
     assert_eq!(ScriptTextEncoding::Gbk.decode_message(ambiguous), ("\u{6f0f}".into(), None));
     assert_eq!(ScriptTextEncoding::Utf8.decode_message(ambiguous), ("\u{a9}".into(), None));
     assert_eq!(ScriptTextEncoding::Gbk.decode_message(b"A\xffB\x81"), ("A\u{ffff}B\u{fffd}".into(), Some(3)));
+    assert!(matches!(ScriptTextEncoding::Utf8.decode_message_cow(ambiguous),
+        (Cow::Borrowed("\u{a9}"), None)));
+    assert!(matches!(ScriptTextEncoding::Cp932.decode_message_cow(b"ASCII"),
+        (Cow::Borrowed("ASCII"), None)));
 }
 
 #[test]
@@ -1204,6 +1224,16 @@ impl MessageConfiguration {
     pub fn encoding(&self) -> MessageEncoding {
         self.encoding
     }
+
+    fn same_layout_configuration(&self, other: &Self) -> bool {
+        let style = match self.encoding {
+            MessageEncoding::Cp932 => 0xc8,
+            MessageEncoding::Unicode => 0x108,
+        };
+        self.encoding == other.encoding && self.bytes[..0x10] == other.bytes[..0x10]
+            && self.bytes[0x1c..style] == other.bytes[0x1c..style]
+            && self.bytes[style + 8..] == other.bytes[style + 8..]
+    }
     pub fn word(&self, offset: usize) -> Result<u32> {
         let bytes = self
             .bytes
@@ -1377,6 +1407,19 @@ pub enum MessageAtomKind {
     RawY(u32),
     Continue,
     ResetWait,
+}
+
+fn same_atom_geometry(left: &MessageAtomKind, right: &MessageAtomKind) -> bool {
+    match (left, right) {
+        (
+            MessageAtomKind::Glyph { character, encoding, style, group, ruby },
+            MessageAtomKind::Glyph { character: other_character, encoding: other_encoding,
+                style: other_style, group: other_group, ruby: other_ruby },
+        ) => (character, encoding, group, ruby) == (other_character, other_encoding, other_group, other_ruby)
+            && (style.text_size, style.ruby_size, style.bold, style.italic)
+                == (other_style.text_size, other_style.ruby_size, other_style.bold, other_style.italic),
+        _ => left == right,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1629,6 +1672,12 @@ pub struct MessagePaintFailure {
 /// Font selection, exact layout, persistent BGRA pixels and drawing-context
 /// reachability are host concerns. No method has a fake-success default.
 pub trait MessageBackend {
+    /// A backend with color-independent geometry may opt into reuse. This
+    /// revision changes when external inputs can affect its layout geometry.
+    fn layout_revision(&self) -> Option<u64> {
+        None
+    }
+
     fn layout(
         &mut self,
         configuration: &MessageConfiguration,
@@ -1742,6 +1791,82 @@ impl Drop for ParsedAppend<'_> {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct RemainingCache(std::sync::OnceLock<RemainingGlyphs>);
+
+// The cache is derived from layout entries and reveal state, including after
+// checkpoint restore. It does not participate in message state comparisons.
+impl PartialEq for RemainingCache {
+    fn eq(&self, _: &Self) -> bool { true }
+}
+impl Eq for RemainingCache {}
+
+#[derive(Clone, Debug)]
+struct RemainingGlyphs {
+    total: u32,
+    separators: Vec<usize>,
+    // Fenwick tree of pending counts between separators. The final segment
+    // needs no node because all-inclusive queries use the total directly.
+    prefix: Vec<u32>,
+    first_pending: usize,
+}
+
+impl RemainingGlyphs {
+    fn from_object(object: &MessageObject, layout: &MessageLayout) -> Self {
+        let mut current = 0;
+        let mut total = 0;
+        let mut first_pending = layout.entries.len();
+        let mut separators = Vec::new();
+        let mut prefix = Vec::new();
+        for (index, entry) in layout.entries.iter().enumerate() {
+            match entry.atom.map(|atom| &object.atoms[atom].kind) {
+                Some(MessageAtomKind::Separator) => {
+                    separators.push(index);
+                    prefix.push(std::mem::take(&mut current));
+                }
+                Some(MessageAtomKind::Glyph { .. }) if object.states[index] != MessageGlyphState::Complete => {
+                    total += 1;
+                    current += 1;
+                    first_pending = first_pending.min(index);
+                }
+                _ => {}
+            }
+        }
+        for index in 1..=prefix.len() {
+            let parent = index + (index & index.wrapping_neg());
+            if parent <= prefix.len() {
+                let value = prefix[index - 1];
+                prefix[parent - 1] += value;
+            }
+        }
+        Self { total, separators, prefix, first_pending }
+    }
+
+    fn complete_glyph(&mut self, index: usize) {
+        self.total -= 1;
+        let mut segment = self.separators.partition_point(|&separator| separator < index) + 1;
+        while segment <= self.prefix.len() {
+            self.prefix[segment - 1] -= 1;
+            segment += segment & segment.wrapping_neg();
+        }
+    }
+
+    fn remaining(&self, separator: Option<usize>) -> u32 {
+        let Some(mut segment) = separator.map(|index| index + 1) else { return self.total };
+        let mut count = 0;
+        while segment != 0 {
+            count += self.prefix[segment - 1];
+            segment &= segment - 1;
+        }
+        count
+    }
+
+    fn separator_index(&self, limit: u32) -> Option<usize> {
+        let index = (limit as i32).max(0) as usize;
+        (limit != u32::MAX && index < self.separators.len()).then_some(index)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageObject {
     id: i32,
@@ -1755,7 +1880,11 @@ pub struct MessageObject {
     parser: Option<ParserState>,
     atoms: Vec<MessageAtom>,
     identifiers: BTreeMap<i32, u32>,
-    layout: Option<MessageLayout>,
+    layout: Option<Arc<MessageLayout>>,
+    #[serde(skip)]
+    reusable_layout_revision: Option<u64>,
+    #[serde(skip)]
+    remaining_cache: RemainingCache,
     deadlines: Vec<u32>,
     states: Vec<MessageGlyphState>,
     valid: bool,
@@ -1849,6 +1978,8 @@ impl MessageObject {
             atoms: Vec::new(),
             identifiers: BTreeMap::new(),
             layout: None,
+            reusable_layout_revision: None,
+            remaining_cache: RemainingCache::default(),
             deadlines: Vec::new(),
             states: Vec::new(),
             valid: false,
@@ -1920,7 +2051,11 @@ impl MessageObject {
             .map_or(&[], Vec::as_slice)
     }
     pub fn layout(&self) -> Option<&MessageLayout> {
-        self.layout.as_ref()
+        self.layout.as_deref()
+    }
+
+    pub fn layout_identity(&self) -> Option<Weak<MessageLayout>> {
+        self.layout.as_ref().map(Arc::downgrade)
     }
     pub fn deadlines(&self) -> &[u32] {
         &self.deadlines
@@ -1978,8 +2113,9 @@ impl MessageObject {
             next[1].wrapping_sub(self.local_offset[1]),
         ];
         self.local_offset = next;
+        self.reusable_layout_revision = None;
         if let Some(layout) = &mut self.layout {
-            for entry in &mut layout.entries {
+            for entry in &mut Arc::make_mut(layout).entries {
                 entry.position[0] = entry.position[0].wrapping_add(difference[0]);
                 entry.position[1] = entry.position[1].wrapping_add(difference[1]);
             }
@@ -1996,6 +2132,7 @@ impl MessageObject {
         if self.configured() {
             if let Some(collection) = self.break_characters.collection_mut(index) {
                 collection.clear();
+                self.reusable_layout_revision = None;
             }
         }
     }
@@ -2029,6 +2166,7 @@ impl MessageObject {
             ));
         }
         let collection = self.break_characters.collection_mut(index).unwrap();
+        self.reusable_layout_revision = None;
         for character in text.chars() {
             if !collection.contains(&character) {
                 collection.push(character);
@@ -2057,6 +2195,7 @@ impl MessageObject {
             };
         }
         let encoding = self.encoding;
+        self.reusable_layout_revision = None;
         self.break_characters
             .collection_mut(index)
             .unwrap()
@@ -2099,7 +2238,7 @@ impl MessageObject {
             configuration: self.configuration.as_ref(),
             atoms: &self.atoms,
             font_overrides: self.font_overrides(),
-            layout: self.layout.as_ref(),
+            layout: self.layout.as_deref(),
             deadlines: &self.deadlines,
             glyph_states: &self.states,
             user_glyphs: &self.user_glyphs,
@@ -2346,6 +2485,62 @@ impl MessageObject {
         Ok(())
     }
 
+    /// FES style broadcasts repaint with the same reconfiguration timing and
+    /// explicit markup, while preserving geometry for an equivalent layout.
+    pub fn try_reconfigure_paint(
+        &mut self,
+        bytes: &[u8],
+        time_scale: Option<u32>,
+        backend: &impl MessageBackend,
+    ) -> Result<bool> {
+        let Some(previous) = self.configuration.as_ref() else { return Ok(false) };
+        let revision = backend.layout_revision();
+        if !self.valid || revision.is_none() || self.reusable_layout_revision != revision
+            || !self.user_glyphs.is_empty() || self.local_offset != [0; 2]
+            || previous.bytes() == bytes
+        {
+            return Ok(false);
+        }
+        let configuration = MessageConfiguration::from_bytes(bytes, self.encoding)?;
+        if !previous.same_layout_configuration(&configuration) { return Ok(false); }
+        let Some(layout) = self.layout.as_ref() else { return Ok(false) };
+
+        let mut parser = ParserState::new(&configuration);
+        let mut atoms = Vec::with_capacity(self.atoms.len());
+        let mut identifiers = BTreeMap::new();
+        parse_append(&self.source, 0, self.encoding, &configuration, time_scale,
+            &mut parser, &mut atoms, &mut identifiers)?;
+        if atoms.len() != self.atoms.len() || !atoms.iter().zip(&self.atoms).all(|(next, old)| {
+            next.font_depth == old.font_depth && next.inline_image == old.inline_image
+                && same_atom_geometry(&next.kind, &old.kind)
+        }) {
+            return Ok(false);
+        }
+
+        self.configuration = Some(configuration);
+        self.parser = Some(parser);
+        self.atoms = atoms;
+        self.identifiers = identifiers;
+        self.deadlines.fill(0);
+        self.states.fill(MessageGlyphState::Hidden);
+        self.remaining_cache.0.take();
+        for (index, entry) in layout.entries.iter().enumerate() {
+            if let Some(atom) = entry.atom {
+                self.deadlines[index] = entry.display_anchor.map_or(self.atoms[atom].deadline,
+                    |anchor| self.deadlines[anchor]);
+            }
+        }
+        self.time_origin = 0;
+        self.deadline_origin = 0;
+        self.last_scan_time = 0;
+        self.reached_deadline = 0;
+        self.complete_snapshot = false;
+        self.last_complete = false;
+        self.surface_generation = self.surface_generation.wrapping_add(1);
+        self.surface_change = MessageSurfaceChange::Reconfigure;
+        Ok(true)
+    }
+
     fn install_configuration(
         &mut self,
         configuration: MessageConfiguration,
@@ -2437,6 +2632,7 @@ impl MessageObject {
         self.layout = None;
         self.deadlines.clear();
         self.states.clear();
+        self.remaining_cache.0.take();
         self.parser = self.configuration.as_ref().map(ParserState::new);
         self.valid = false;
         self.active = false;
@@ -2492,11 +2688,16 @@ impl MessageObject {
             )?;
         }
         let mut layout = {
-            let previous = self.layout.as_mut().map(|layout| LocalLayout::new(layout, self.local_offset));
-            backend.layout_with_break_characters(
-                configuration, parsed.atoms,
-                previous.as_ref().map(|previous| &*previous.layout), &self.break_characters,
-            )?
+            if self.local_offset == [0; 2] {
+                backend.layout_with_break_characters(configuration, parsed.atoms,
+                    self.layout.as_deref(), &self.break_characters)?
+            } else {
+                let previous = self.layout.as_mut().map(|layout| {
+                    LocalLayout::new(Arc::make_mut(layout), self.local_offset)
+                });
+                backend.layout_with_break_characters(configuration, parsed.atoms,
+                    previous.as_ref().map(|previous| &*previous.layout), &self.break_characters)?
+            }
         };
         for entry in &mut layout.entries {
             entry.position[0] = entry.position[0].wrapping_add(self.local_offset[0]);
@@ -2529,8 +2730,14 @@ impl MessageObject {
         }
         parsed.commit();
         for (key, value) in identifiers { self.identifiers.entry(key).or_insert(value); }
-        self.layout = Some(layout);
+        self.reusable_layout_revision = if layout.entries.iter().all(|entry| entry.atom.is_some()) {
+            backend.layout_revision()
+        } else {
+            None
+        };
+        self.layout = Some(Arc::new(layout));
         self.states = states;
+        self.remaining_cache.0.take();
         self.deadlines = deadlines;
         self.parsed_bytes = self.source.len();
         self.valid = true;
@@ -2546,13 +2753,8 @@ impl MessageObject {
         if !self.valid {
             return Ok(MESSAGE_UNPREPARED);
         }
-        let (end, _) = self.range_end(segment_limit)?;
-        let count = (0..end)
-            .filter(|&index| {
-                self.is_glyph(index) && self.states[index] != MessageGlyphState::Complete
-            })
-            .count();
-        u32::try_from(count).map_err(|_| invalid("message remaining count exceeds DWORD"))
+        let counts = self.remaining_glyphs()?;
+        Ok(counts.remaining(counts.separator_index(segment_limit)))
     }
     pub fn remaining_all(&self) -> Result<u32> {
         self.remaining(u32::MAX)
@@ -2932,22 +3134,14 @@ impl MessageObject {
             .layout
             .as_ref()
             .ok_or_else(|| invalid("message layout is not prepared"))?;
-        let mut separators = 0i32;
-        for (index, entry) in layout.entries.iter().enumerate() {
-            if matches!(
-                entry
-                    .atom
-                    .and_then(|atom| self.atoms.get(atom))
-                    .map(|atom| &atom.kind),
-                Some(MessageAtomKind::Separator)
-            ) {
-                if limit != u32::MAX && separators >= limit as i32 {
-                    return Ok((index, true));
-                }
-                separators = separators.wrapping_add(1);
-            }
-        }
-        Ok((layout.entries.len(), false))
+        let counts = self.remaining_glyphs()?;
+        Ok(counts.separator_index(limit).map_or((layout.entries.len(), false),
+            |index| (counts.separators[index], true)))
+    }
+
+    fn remaining_glyphs(&self) -> Result<&RemainingGlyphs> {
+        let layout = self.layout.as_ref().ok_or_else(|| invalid("message layout is not prepared"))?;
+        Ok(self.remaining_cache.0.get_or_init(|| RemainingGlyphs::from_object(self, layout)))
     }
 
     pub fn advance_display(
@@ -2978,7 +3172,8 @@ impl MessageObject {
         let mut process = Vec::new();
         let mut complete = true;
         let mut reached = self.reached_deadline;
-        for index in 0..end {
+        let first_pending = if gradual { self.remaining_glyphs()?.first_pending } else { 0 };
+        for index in first_pending..end {
             if !self.is_glyph(index) {
                 continue;
             }
@@ -3043,10 +3238,24 @@ impl MessageObject {
         for &index in &painted.completed {
             self.states[index] = MessageGlyphState::Complete;
         }
-        if gradual {
-            complete = (0..end).all(|index| {
-                !self.is_glyph(index) || self.states[index] == MessageGlyphState::Complete
-            });
+        if let Some(counts) = self.remaining_cache.0.get_mut() {
+            let completed = if gradual { &painted.completed } else { &painted.prepared };
+            for &index in completed { counts.complete_glyph(index); }
+            if completed.first() == Some(&counts.first_pending)
+                && let Some(layout) = self.layout.as_ref()
+            {
+                while counts.first_pending < layout.entries.len() {
+                    let index = counts.first_pending;
+                    let glyph = layout.entries[index].atom.is_some_and(|atom| {
+                        matches!(self.atoms[atom].kind, MessageAtomKind::Glyph { .. })
+                    });
+                    if glyph && self.states[index] != MessageGlyphState::Complete { break; }
+                    counts.first_pending += 1;
+                }
+            }
+            if gradual {
+                complete = counts.remaining(counts.separator_index(self.segment_limit)) == 0;
+            }
         }
         self.reached_deadline = reached;
         if !stopped_at_separator {
@@ -3091,9 +3300,14 @@ mod reveal_tests {
         layout_failure: u8,
         automatic_breaks: bool,
         expected_previous_y: Option<i32>,
+        layout_revision: Option<u64>,
     }
 
     impl MessageBackend for RecordingBackend {
+        fn layout_revision(&self) -> Option<u64> {
+            self.layout_revision
+        }
+
         fn layout(
             &mut self,
             _configuration: &MessageConfiguration,
@@ -3138,6 +3352,53 @@ mod reveal_tests {
                 failure: None,
             })
         }
+    }
+
+    #[test]
+    fn remaining_counts_track_segments_and_rebuild_after_serialization() -> Result<()> {
+        let mut backend = RecordingBackend::default();
+        let mut message = timed_message(&mut backend, Some(10));
+        message.append_separator()?;
+        message.append(b"DE")?;
+        message.prepare(Some(10), &mut backend)?;
+        assert_eq!([message.remaining(0)?, message.remaining(1)?, message.remaining_all()?], [3, 4, 6]);
+        assert_eq!(message.remaining(u32::MAX - 1)?, 3);
+        message.start(0, MessagePlaneDisplay::Visible, 0, Some(10), &mut backend)?;
+        message.force_complete(MessagePlaneDisplay::Visible, Some(10), &mut backend)?;
+        assert_eq!([message.remaining(0)?, message.remaining(1)?, message.remaining_all()?], [0, 1, 3]);
+
+        let encoded = crate::object_graph::encode_component(&message.snapshot())
+            .map_err(|_| invalid("test message snapshot encoding failed"))?;
+        let snapshot = crate::object_graph::decode_component(&encoded)
+            .map_err(|_| invalid("test message snapshot decoding failed"))?;
+        let mut restored = MessageObject::from_snapshot(snapshot)?;
+        assert_eq!([restored.remaining(0)?, restored.remaining(1)?, restored.remaining_all()?], [0, 1, 3]);
+        restored.start(1, MessagePlaneDisplay::Visible, 20, Some(10), &mut backend)?;
+        restored.force_complete(MessagePlaneDisplay::Visible, Some(10), &mut backend)?;
+        assert_eq!([restored.remaining(0)?, restored.remaining(1)?, restored.remaining_all()?], [0, 0, 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn paint_only_reconfigure_matches_full_markup_and_playback_state() -> Result<()> {
+        let mut backend = RecordingBackend { layout_revision: Some(1), ..Default::default() };
+        let mut message = timed_message(&mut backend, Some(10));
+        message.append(b"A\\c0xff00ff00;B\\c;C")?;
+        message.start(u32::MAX, MessagePlaneDisplay::Visible, 20, Some(10), &mut backend)?;
+        message.frame_update(24, Some(10), &mut backend)?;
+        let previous = message.layout_identity().unwrap();
+        let mut configuration = message.configuration_bytes().unwrap().to_vec();
+        configuration[0x10..0x14].copy_from_slice(&0xffccddee_u32.to_le_bytes());
+        let mut expected = message.clone();
+        expected.reconfigure(&configuration, Some(10), &mut backend)?;
+        backend.layout_failure = 1;
+        assert!(message.try_reconfigure_paint(&configuration, Some(10), &backend)?);
+        assert!(std::sync::Weak::ptr_eq(&previous, &message.layout_identity().unwrap()));
+        assert_eq!(message, expected);
+        backend.layout_revision = Some(2);
+        configuration[0x10..0x14].copy_from_slice(&0xff666655_u32.to_le_bytes());
+        assert!(!message.try_reconfigure_paint(&configuration, Some(10), &backend)?);
+        Ok(())
     }
 
     fn timed_message(backend: &mut RecordingBackend, scale: Option<u32>) -> MessageObject {
@@ -3266,7 +3527,7 @@ mod reveal_tests {
         let mut message = timed_message(&mut backend, Some(5));
         message.prepare(Some(5), &mut backend).unwrap();
         message.local_offset = [7, 13];
-        for entry in &mut message.layout.as_mut().unwrap().entries {
+        for entry in &mut Arc::make_mut(message.layout.as_mut().unwrap()).entries {
             entry.position[0] += 7;
             entry.position[1] += 13;
         }

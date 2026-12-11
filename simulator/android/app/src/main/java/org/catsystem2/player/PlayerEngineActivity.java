@@ -11,6 +11,7 @@ import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
+import android.content.res.Configuration;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ContentProvider;
@@ -83,6 +84,7 @@ import java.nio.file.Files;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -102,6 +104,26 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
     private static final int FRAME_MOVIE = 5;
     private static final int GAME_MENU_EFFECT_SETTINGS = 40027;
     private static final int GAME_MENU_MESSAGE_LIST = 40047;
+    // Keep the scalar fields and payload slots in sync with bridge.c.
+    private static final int HOST_POINTER = 0;
+    private static final int HOST_POINTER_X = 1;
+    private static final int HOST_POINTER_Y = 2;
+    private static final int HOST_CURSOR = 3;
+    private static final int HOST_POLICY = 4;
+    private static final int HOST_WINDOW = 5;
+    private static final int HOST_OPEN_COUNT = 6;
+    private static final int HOST_DIALOG_COUNT = 7;
+    private static final int HOST_CLIPBOARD_COUNT = 8;
+    private static final int HOST_LISTS = 0;
+    private static final int HOST_TOOLS = 1;
+    private static final int HOST_ENTRY = 2;
+    private static final int HOST_CURSOR_IMAGE = 3;
+    private static final int HOST_CAPTION = 4;
+    private static final int HOST_WINDOW_UI = 5;
+    private static final int HOST_QUEUE_LIMIT = 64;
+    private static final int HOST_OPEN = HOST_WINDOW_UI + 1;
+    private static final int HOST_DIALOG = HOST_OPEN + HOST_QUEUE_LIMIT;
+    private static final int HOST_CLIPBOARD = HOST_DIALOG + HOST_QUEUE_LIMIT;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final AtomicBoolean importing = new AtomicBoolean(false);
     private final AtomicBoolean hudSamplePending = new AtomicBoolean(false);
@@ -142,6 +164,7 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
     private AlertDialog exitDialog;
     private volatile long playGeneration;
     private volatile boolean paused = true;
+    private volatile boolean presentationObscured;
     private volatile RenderSurface renderSurface;
     private volatile boolean destroyed;
     private volatile boolean audioFocusGranted;
@@ -171,12 +194,14 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
     private final HashMap<Long, AlertDialog> hostDialogs = new HashMap<>();
     private final ArrayList<AlertDialog> directoryDialogs = new ArrayList<>();
     // The following fields are only accessed on playerThread.
-    private long session;
+    private volatile long session;
     private long sessionGeneration;
     private long activeInputConnectionId;
     private boolean running;
     private boolean frameScheduled;
     private long nextFrame;
+    private int pendingHostReceipts;
+    private boolean hostReceiptBackoff;
     private FrameWorkHint frameWorkHint;
     private long tickWorkNs;
     private boolean presenting;
@@ -185,7 +210,8 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
     private long movieFrame;
     private RenderSurface presentedSurface;
     private int frameWidth, frameHeight;
-    private final int[] pointerOutput = new int[2];
+    private final int[] hostEventValues = new int[HOST_CLIPBOARD_COUNT + 1];
+    private final Object[] hostEventPayloads = new Object[HOST_CLIPBOARD + HOST_QUEUE_LIMIT];
     // Only the one outstanding presentation may write this receipt.
     private final long[] presentationReceipt = new long[7];
     // Accessed only by the presentation looper.
@@ -228,9 +254,17 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
     protected abstract void onGameTickCompleted();
     protected abstract void onGameFrameSubmitted();
 
+    private volatile boolean nativeBridgeReady;
+    private volatile boolean collectGameHud;
+
     protected final void setGameHudCollection(boolean enabled) {
-        if (worker != null) worker.post(() -> nativeSetHudEnabled(enabled));
-        if (presenter != null) presenter.post(() -> nativeSetDisplayStatsEnabled(enabled));
+        collectGameHud = enabled;
+        if (worker != null) worker.post(() -> {
+            if (nativeBridgeReady) nativeSetHudEnabled(collectGameHud);
+        });
+        if (presenter != null) presenter.post(() -> {
+            if (nativeBridgeReady) nativeSetDisplayStatsEnabled(collectGameHud);
+        });
     }
 
     protected final boolean hasGameMonitorSurface() {
@@ -265,6 +299,12 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
     private void setLibraryVisible(boolean visible) {
         if (visible) releaseHeldCtrl();
         panel.setVisibility(visible ? View.VISIBLE : View.GONE);
+        // The startup panel remains until the opening frame has been presented.
+        boolean wasObscured = presentationObscured;
+        presentationObscured = visible && gameReady;
+        if (wasObscured && !presentationObscured) {
+            worker.post(() -> requestPresentation(renderSurface));
+        }
         applyGameSystemBars();
         onGameViewVisibilityChanged(!visible);
     }
@@ -421,6 +461,10 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
         long refresh = ++libraryRefreshGeneration;
         new Thread(() -> {
             ArrayList<GameLibrary.Entry> games = library.entries();
+            ui.post(() -> {
+                if (!destroyed && !importing.get() && refresh == libraryRefreshGeneration
+                        && gameShelf.getAdapter() == null) renderLibrary(games, new HashMap<>());
+            });
             HashMap<String, GameLibrary.DirectoryStatus> unavailable = new HashMap<>();
             for (GameLibrary.Entry game : games) {
                 if (destroyed) return;
@@ -831,6 +875,8 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
         endFrameWorkHint();
         worker.removeCallbacks(frame);
         frameScheduled = false;
+        pendingHostReceipts = 0;
+        hostReceiptBackoff = false;
         latestFrame = postedFrame = movieFrame = 0;
         presentedSurface = null;
         long closing = session;
@@ -877,6 +923,12 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
                 ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
                 ActivityManager manager = getSystemService(ActivityManager.class);
                 if (manager != null) manager.getMemoryInfo(memory);
+                if (!nativeBridgeReady) {
+                    PlayerActivity.ensureNativeBridge();
+                    nativeBridgeReady = true;
+                    nativeSetHudEnabled(collectGameHud);
+                    presenter.post(() -> nativeSetDisplayStatsEnabled(collectGameHud));
+                }
                 session = nativeOpen(game.getAbsolutePath().getBytes(StandardCharsets.UTF_8),
                     saves.getAbsolutePath().getBytes(StandardCharsets.UTF_8), language, memory.lowMemory ? 0 : memory.availMem);
                 if (session == 0) {
@@ -943,6 +995,16 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
         worker.postAtTime(frame, Math.max(SystemClock.uptimeMillis(), nextFrame));
     }
 
+    private void hostReceiptDelivered() {
+        if (pendingHostReceipts > 0) pendingHostReceipts--;
+        if (!hostReceiptBackoff) return;
+        hostReceiptBackoff = false;
+        worker.removeCallbacks(frame);
+        frameScheduled = false;
+        nextFrame = SystemClock.uptimeMillis();
+        if (movieFrame == 0) scheduleFrame();
+    }
+
     private void startFrameWorkHint() {
         if (Build.VERSION.SDK_INT < 31 || paused || frameWorkHint != null) return;
         try {
@@ -975,6 +1037,7 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
 
     private void requestPresentation(RenderSurface target) {
         if (presenting || session == 0 || !running || paused || target == null || latestFrame == 0
+            || (presentationObscured && movieFrame == 0)
             || !isCurrent(sessionGeneration) || (postedFrame == latestFrame && presentedSurface == target)) return;
         long generation = sessionGeneration;
         long handle = session;
@@ -1130,9 +1193,16 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
         });
     }
 
+    private Object takeHostEventPayload(int slot) {
+        Object payload = hostEventPayloads[slot];
+        hostEventPayloads[slot] = null;
+        return payload;
+    }
+
     private final Runnable frame = new Runnable() {
         @Override public void run() {
             frameScheduled = false;
+            hostReceiptBackoff = false;
             RenderSurface target = renderSurface;
             final long generation = sessionGeneration;
             if (!running || paused || target == null || !isCurrent(generation) || session == 0) return;
@@ -1170,21 +1240,24 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
                         + " native_heap_bytes=" + android.os.Debug.getNativeHeapAllocatedSize()
                         + "\n" + new String(snapshot, StandardCharsets.UTF_8));
                 }
-                byte[] lists = nativeMessageLists(session);
+                final int previousPolicy = generalWindowPolicy;
+                if (nativePollHostEvents(session, previousPolicy, hostEventValues, hostEventPayloads) < 0) {
+                    throw new IOException(nativeErrorText());
+                }
+                byte[] lists = (byte[]) takeHostEventPayload(HOST_LISTS);
                 if (lists != null) {
                     final long listSession = session;
                     final ArrayList<MessageListData> views = decodeMessageLists(lists);
                     ui.post(() -> applyMessageLists(listSession, views));
                 }
-                byte[] sceneTools = nativeSceneTools(session);
+                byte[] sceneTools = (byte[]) takeHostEventPayload(HOST_TOOLS);
                 if (sceneTools != null) {
                     final long toolSession = session;
                     final ArrayList<MessageListData> views = decodeSceneTools(sceneTools);
                     ui.post(() -> applyInspectorViews(toolSession, views, sceneInspectors));
                 }
-                for (int request = 0; request < 64; request++) {
-                    byte[] pending = nativeSystemOpen(session);
-                    if (pending == null) break;
+                for (int request = 0; request < hostEventValues[HOST_OPEN_COUNT]; request++) {
+                    byte[] pending = (byte[]) takeHostEventPayload(HOST_OPEN + request);
                     final long openSession = session;
                     final ByteBuffer data = ByteBuffer.wrap(pending).order(ByteOrder.LITTLE_ENDIAN);
                     if (data.remaining() < 8) throw new IOException("外部打开请求被截断");
@@ -1192,20 +1265,21 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
                     final String openTarget = messageString(data), parameters = messageString(data);
                     final String directory = messageString(data), gameRoot = messageString(data);
                     if (data.hasRemaining()) throw new IOException("外部打开请求包含多余数据");
+                    pendingHostReceipts++;
                     ui.post(() -> openExternal(openSession, requestId, openTarget, parameters, directory, gameRoot));
                 }
-                for (int request = 0; request < 64; request++) {
-                    byte[] pending = nativeDialog(session);
-                    if (pending == null) break;
+                for (int request = 0; request < hostEventValues[HOST_DIALOG_COUNT]; request++) {
+                    byte[] pending = (byte[]) takeHostEventPayload(HOST_DIALOG + request);
                     final long dialogSession = session;
                     final ByteBuffer data = ByteBuffer.wrap(pending).order(ByteOrder.LITTLE_ENDIAN);
                     if (data.remaining() < 8) throw new IOException("对话框请求被截断");
                     final long requestId = data.getLong();
                     final String title = messageString(data), text = messageString(data);
                     if (data.hasRemaining()) throw new IOException("对话框请求包含多余数据");
+                    pendingHostReceipts++;
                     ui.post(() -> showHostDialog(dialogSession, requestId, title, text));
                 }
-                final byte[] entry = nativeTextEntry(session);
+                final byte[] entry = (byte[]) takeHostEventPayload(HOST_ENTRY);
                 if (entry != null) {
                     final long entrySession = session;
                     final ByteBuffer data = ByteBuffer.wrap(entry).order(ByteOrder.LITTLE_ENDIAN);
@@ -1215,16 +1289,14 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
                     final boolean allowCancel = HostWire.bool(data);
                     final String title = messageString(data), initial = messageString(data);
                     if (data.hasRemaining() || limit < 1 || limit > 1023) throw new IOException("Invalid text entry");
+                    pendingHostReceipts++;
                     ui.post(() -> showTextEntry(entrySession, request, title, initial, limit, allowCancel));
                 }
-                int pointer = nativePointer(session, pointerOutput);
-                if (pointer < 0) throw new IOException(nativeErrorText());
-                if (pointer == 1) {
-                    final int x = pointerOutput[0], y = pointerOutput[1];
+                if (hostEventValues[HOST_POINTER] == 1) {
+                    final int x = hostEventValues[HOST_POINTER_X], y = hostEventValues[HOST_POINTER_Y];
                     ui.post(() -> { if (isCurrent(generation)) gamePointer.move(x, y); });
                 }
-                int cursor = nativeCursorVisibility(session);
-                if (cursor < 0) throw new IOException(nativeErrorText());
+                int cursor = hostEventValues[HOST_CURSOR];
                 if (cursor != 0) {
                     final boolean visible = cursor == 2;
                     final long cursorSession = session;
@@ -1234,7 +1306,7 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
                         }
                     });
                 }
-                final byte[] cursorImage = nativeCursorImage(session);
+                final byte[] cursorImage = (byte[]) takeHostEventPayload(HOST_CURSOR_IMAGE);
                 if (cursorImage != null) {
                     final long cursorSession = session;
                     final ByteBuffer image = ByteBuffer.wrap(cursorImage).order(ByteOrder.LITTLE_ENDIAN);
@@ -1261,31 +1333,26 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
                         });
                     }
                 }
-                int generalPolicy = nativeGeneralWindowPolicy(session);
-                if (generalPolicy < 0) throw new IOException(nativeErrorText());
+                int generalPolicy = hostEventValues[HOST_POLICY];
                 final long generalSession = session;
-                if (generalPolicy != generalWindowPolicy) {
+                if (generalPolicy != previousPolicy) {
                     final int policy = generalPolicy;
-                    final byte[] caption = (policy & 2) != 0 ? nativeGeneralWindowCaption(session) : null;
-                    if ((policy & 2) != 0 && caption == null) throw new IOException(nativeErrorText());
+                    final byte[] caption = (byte[]) takeHostEventPayload(HOST_CAPTION);
                     ui.post(() -> applyGeneralWindowPolicy(generalSession, policy, caption));
                 }
-                int windowRequest = nativeWindowRequest(session);
-                if (windowRequest < 0) throw new IOException(nativeErrorText());
+                int windowRequest = hostEventValues[HOST_WINDOW];
                 if (windowRequest != 0) {
                     final long windowSession = session;
                     final int command = windowRequest;
                     if (command >= 3 && command <= 7) {
-                        final byte[] payload = nativeWindowUi(windowSession);
-                        if (payload == null) throw new IOException(nativeErrorText());
+                        final byte[] payload = (byte[]) takeHostEventPayload(HOST_WINDOW_UI);
                         ui.post(() -> applyHostWindowUi(windowSession, command, payload));
                     } else {
                         ui.post(() -> applyHostWindowRequest(windowSession, command));
                     }
                 }
-                for (int request = 0; request < 64; request++) {
-                    char[] clipboard = nativeClipboard(session);
-                    if (clipboard == null) break;
+                for (int request = 0; request < hostEventValues[HOST_CLIPBOARD_COUNT]; request++) {
+                    char[] clipboard = (char[]) takeHostEventPayload(HOST_CLIPBOARD + request);
                     String text = new String(clipboard);
                     ui.post(() -> {
                         if (isCurrent(generation)) {
@@ -1327,6 +1394,10 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
                     // same tick. Pending dependencies keep their poll delay.
                     int delay = nativeRetryDelay(session);
                     if (delay < 0) throw new IOException(nativeErrorText());
+                    if (delay > 0 && pendingHostReceipts > 0) {
+                        delay = Math.max(delay, 16);
+                        hostReceiptBackoff = true;
+                    }
                     nextFrame = SystemClock.uptimeMillis() + delay;
                 }
                 if (workStarted != 0) {
@@ -1337,7 +1408,10 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
                     }
                 }
                 if (movieFrame == 0) scheduleFrame();
-            } catch (Exception error) { stopWithError("游戏运行中断", error); }
+            } catch (Exception error) {
+                Arrays.fill(hostEventPayloads, null);
+                stopWithError("游戏运行中断", error);
+            }
         }
     };
 
@@ -2232,6 +2306,7 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
             if (nativeSystemOpenResult(handle, request, result) < 0) {
                 reportOptionalHostFailure(handle, "外部打开结果提交失败", nativeErrorText());
             }
+            hostReceiptDelivered();
         });
     }
 
@@ -2296,6 +2371,7 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
             if (nativeDialogResult(handle, request, shown ? 1 : 0) < 0) {
                 reportOptionalHostFailure(handle, "对话框结果提交失败", nativeErrorText());
             }
+            hostReceiptDelivered();
         });
     }
 
@@ -2315,10 +2391,13 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
 
     private void finishTextEntry(long handle, long request, byte[] value) {
         worker.post(() -> {
-            if (session != handle || nativeTextEntryResult(handle, request, value) >= 0) return;
-            String detail = nativeErrorText();
-            if (value != null) nativeTextEntryResult(handle, request, null);
-            reportOptionalHostFailure(handle, "文字输入结果提交失败", detail);
+            if (session != handle) return;
+            if (nativeTextEntryResult(handle, request, value) < 0) {
+                String detail = nativeErrorText();
+                if (value != null) nativeTextEntryResult(handle, request, null);
+                reportOptionalHostFailure(handle, "文字输入结果提交失败", detail);
+            }
+            hostReceiptDelivered();
         });
     }
 
@@ -3072,6 +3151,12 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
         }
     }
 
+    @Override
+    public void onConfigurationChanged(Configuration configuration) {
+        super.onConfigurationChanged(configuration);
+        resizeSurface();
+    }
+
     private void resizeSurface() {
         if (root == null || logicalWidth <= 0 || logicalHeight <= 0) return;
         int width = root.getWidth() - root.getPaddingLeft() - root.getPaddingRight();
@@ -3162,6 +3247,28 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
         });
         super.onPause();
     }
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= TRIM_MEMORY_RUNNING_LOW) {
+            trimGameMemory(level == TRIM_MEMORY_RUNNING_CRITICAL || level >= TRIM_MEMORY_BACKGROUND);
+        }
+    }
+
+    @Override public void onLowMemory() {
+        super.onLowMemory();
+        trimGameMemory(true);
+    }
+
+    private void trimGameMemory(boolean severe) {
+        if (worker == null || destroyed) return;
+        worker.post(() -> {
+            long handle = session;
+            if (handle != 0 && nativeTrimMemory(handle, severe) < 0) {
+                reportOptionalHostFailure(handle, "Game cache trim failed", nativeErrorText());
+            }
+        });
+    }
+
     @Override protected void onStop() {
         generalStopped = true;
         applyGeneralCamouflage();
@@ -3212,7 +3319,7 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
     }
 
     private boolean detachSurfaceLocked() {
-        if (surfaceNeedsDetach && nativeDetachSurface() == 0) surfaceNeedsDetach = false;
+        if (surfaceNeedsDetach && (!nativeBridgeReady || nativeDetachSurface(session) == 0)) surfaceNeedsDetach = false;
         return !surfaceNeedsDetach;
     }
 

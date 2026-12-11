@@ -363,7 +363,5 @@ fn snapshot_region(source: &RgbaFrame, at: [i32; 2], size: [u32; 2]) -> Result<R
 }
 
 fn split_target(target: &[u8]) -> Result<(&[u8], Option<&[u8]>)> {
-    let Some(open) = target.iter().position(|&byte| byte == b'[') else { return Ok((target, None)); };
-    if target.last() != Some(&b']') { bail!("FES DRAW bank target is not closed"); }
-    Ok((&target[..open], Some(&target[open + 1..target.len() - 1])))
+    super::fes_common::split_target(target, None, "FES DRAW bank target is not closed")
 }

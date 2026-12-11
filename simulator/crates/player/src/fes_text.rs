@@ -5,6 +5,7 @@
 //! backend before text/playback updates. LOGSTRING has its own history state.
 use cs2_runtime::engine_identity_quirks::ReviewedEngine;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use cs2_renderer::{Canvas, ImageDrawOptions, Point, Rect, RgbaFrame};
@@ -29,6 +30,7 @@ const MAX_BANKS: usize = 65536;
 #[path = "fes_log.rs"]
 mod log;
 pub(super) use log::is_island_gbk_scene;
+pub(crate) use log::RemakeCache;
 #[path = "fes_text_state.rs"]
 mod state;
 pub(crate) use state::PreparedFesTextState;
@@ -193,11 +195,12 @@ impl NovelText {
 #[derive(Clone, Debug)]
 pub(super) struct FesTextProjection {
     pub(super) owner: u32,
-    pub(super) name: Vec<u8>,
+    pub(super) name: Arc<[u8]>,
     pub(super) bank: i32,
     pub(super) frame: RgbaFrame,
     pub(super) options: ImageDrawOptions,
     pub(super) priority: i32,
+    layer_key: Arc<str>,
 }
 
 impl FesTextProjection {
@@ -212,8 +215,8 @@ impl FesTextProjection {
 
     /// Lossless image-list identity; CP932 names must not be collapsed by
     /// String::from_utf8_lossy when combined with ordinary image layers.
-    pub(super) fn layer_key(&self) -> String {
-        layer_key(&self.name, self.bank)
+    pub(super) fn layer_key(&self) -> &str {
+        &self.layer_key
     }
 }
 
@@ -268,6 +271,10 @@ pub(super) struct FesTextStore {
     pub(super) unicode_strings: bool,
     pub(super) measurement_parameter: u32,
     pub(super) frame_delay: i32,
+    #[serde(skip)]
+    motion_buffers: std::cell::RefCell<VecDeque<RgbaFrame>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    remakes: BTreeMap<u32, log::PendingRemake>,
 }
 
 impl Default for FesTextStore {
@@ -283,6 +290,8 @@ impl Default for FesTextStore {
             unicode_strings: false,
             measurement_parameter: 0,
             frame_delay: 0,
+            motion_buffers: std::cell::RefCell::default(),
+            remakes: BTreeMap::new(),
         }
     }
 }
@@ -411,7 +420,7 @@ impl FesTextStore {
     }
 
     pub(super) fn note_rebellions_novel_composed(&mut self, layer: &FesTextProjection, frame: u64) {
-        if layer.name.as_slice() != b"str" || layer.bank != 0 || layer.options.opacity == 0 {
+        if layer.name.as_ref() != b"str" || layer.bank != 0 || layer.options.opacity == 0 {
             return;
         }
         let Some(bank) = self.banks.get_mut(&(layer.owner, b"str".to_vec(), 0)) else { return; };
@@ -476,6 +485,7 @@ impl FesTextStore {
         self.declarations.retain(|(id, _)| *id != owner);
         self.initializers.retain(|(id, _), _| *id != owner);
         self.waits.remove(&owner);
+        self.remakes.remove(&owner);
     }
 
     fn release_bank(&mut self, key: &Key, device: &mut DesktopMessageDevice) {
@@ -804,7 +814,7 @@ impl FesTextStore {
                     && shared.strings.get(&1000).is_some_and(|value| value.as_slice() == raw)
                     && ReviewedEngine::GrisaiaLabyrinth.matches(host.css_task_sha())
                     && host.storage.cst_contexts.values().any(labyrinth15::opening_scene)
-                    && labyrinth15::verified_meswnd(host.resources, &driver.interpreter.program).is_some();
+                    && host.matches_fes_program("meswnd", labyrinth15::MESWND.0, labyrinth15::MESWND.1, &driver.interpreter.program);
                 let yukikoi_color_reset = yukikoi_body && verb == b"apend"
                     && command.offset == 0x73cf && raw == b"\\cd" && command.object_event.is_none()
                     && fes_text_statement(driver, command.offset)
@@ -818,7 +828,7 @@ impl FesTextStore {
                     && shared.strings.get(&1000).is_some_and(|value| value.as_slice() == raw)
                     && ReviewedEngine::Djibril.matches(host.css_task_sha())
                     && host.storage.cst_contexts.values().any(djibril10::opening_scene)
-                    && djibril10::verified_meswnd(host.resources, &driver.interpreter.program);
+                    && host.matches_fes_program("meswnd", djibril10::MESWND.0, djibril10::MESWND.1, &driver.interpreter.program);
                 // Track the live segment without changing the accumulated NVSTRING.
                 let rebellions_novel = verb == b"apend"
                     && command.object_event.is_none()
@@ -831,7 +841,9 @@ impl FesTextStore {
                             .iter().any(|read| read.probe == CstSourceProbe::Rebellions && read.source == *source
                                 && read.native == 327 && read.kind == 0x20 && read.body_tagged)
                     })
-                    && crate::story_semantics::rebellions::verified_novel_fes(host.resources, &driver.interpreter.program).is_some();
+                    && super::fes_tasks::REBELLIONS_NOVEL_FES.into_iter().any(|(member, size, digest)| {
+                        host.matches_fes_program(member, size, digest, &driver.interpreter.program)
+                    });
                 let provenance = (verb != b"strsj"
                     && (rebellions_novel || keys.iter().any(|key| self.banks[key].is_story_body(key))))
                     .then(|| {
@@ -987,7 +999,7 @@ impl FesTextStore {
                     && command.context.block.as_slice() == b"STRLAYOUT"
                     && command.object_event.is_none() && record.is_story_body(key)
                     && ReviewedEngine::GrisaiaLabyrinth.matches(host.css_task_sha()) && record.labyrinth_first_body(host)
-                    && labyrinth15::verified_meswnd(host.resources, &driver.interpreter.program).is_some();
+                    && host.matches_fes_program("meswnd", labyrinth15::MESWND.0, labyrinth15::MESWND.1, &driver.interpreter.program);
                 // STRLAYOUT rebuilds formatting while retaining the queued line.
                 let yukikoi_relayout = yukikoi_body && record.is_story_body(key)
                     && command.offset == 0x6613 && command.context.block.as_slice() == b"STRLAYOUT"
@@ -1003,7 +1015,7 @@ impl FesTextStore {
                                 && djibril10::source_read(origins, source, 0, host.observation.frame)
                         })
                     })
-                    && djibril10::verified_meswnd(host.resources, &driver.interpreter.program);
+                    && host.matches_fes_program("meswnd", djibril10::MESWND.0, djibril10::MESWND.1, &driver.interpreter.program);
                 if !labyrinth_layout && !yukikoi_relayout && !djibril_layout
                     && record.eden_body_source(&host.data_services.cst_text_origins).is_none()
                 {
@@ -1042,7 +1054,7 @@ impl FesTextStore {
                     && flags == (false, false, false, false)
                     && ReviewedEngine::GrisaiaLabyrinth.matches(host.css_task_sha())
                     && keys.iter().any(|key| self.banks[key].is_story_body(key) && self.banks[key].labyrinth_first_body(host))
-                    && labyrinth15::verified_meswnd(host.resources, &driver.interpreter.program).is_some();
+                    && host.matches_fes_program("meswnd", labyrinth15::MESWND.0, labyrinth15::MESWND.1, &driver.interpreter.program);
                 for key in &keys {
                     let bank = self.banks.get_mut(key).unwrap();
                     let body = &bank.story_body;
@@ -1300,11 +1312,10 @@ impl FesTextStore {
                         .and_then(|document| document.records.get(source.absolute_record))
                         .map(|record| record.text.as_slice());
                     if let Some(payload) = payload {
-                        let digest = super::particle_plugin_digest::sha256(payload);
                         host.observation.events.push(LogicEvent {
                             frame: host.observation.frame,
                             kind: "fes-text-eden-body-op".into(),
-                            detail: format!("owner={owner} block={block} offset={:#x} op={op} epoch={epoch} source_frame={source_frame} source={source:?} body_bytes={} body_sha256={digest} visible={} skip={} draw={:?} layout_skip={}",
+                            detail: format!("owner={owner} block={block} offset={:#x} op={op} epoch={epoch} source_frame={source_frame} source={source:?} body_bytes={} visible={} skip={} draw={:?} layout_skip={}",
                                 command.offset, payload.len(), record.visible, record.skip, record.draw,
                                 record.story_body.eden_layout_skip_pending),
                         });
@@ -1985,8 +1996,8 @@ pub(super) fn apply_effect(
                 Ok(store.initialize(host, view, runtime, initializer, driver, shared)?.then_some(true))
             }
             FesDriverEffect::Command(command) => {
-                if log::remake_command(host, &mut store, view.id, command, driver, shared)? {
-                    return Ok(Some(true));
+                if let Some(completed) = log::remake_command(host, &mut store, view.id, command, driver, shared)? {
+                    return Ok(Some(completed));
                 }
                 Ok(store.command(view.id, command, driver, shared, &defaults, host.execution.text_encoding,
                     runtime, host)?.then_some(true))
@@ -2114,16 +2125,19 @@ pub(super) fn update_owner(
         data.note_text_decode(host.observation.events, host.observation.frame, detail);
     }
     if view.list.is_some() {
-        let scene_text: Vec<_> = host.data_services.fes_text.banks.iter()
-            .filter(|((owner, _, _), bank)| *owner == view.id && has_scene_projection(bank))
+        let scene_text: Vec<_> = host.data_services.fes_text.banks.range((view.id, Vec::new(), i32::MIN)..)
+            .take_while(|((owner, _, _), _)| *owner == view.id)
+            .filter(|(_, bank)| has_scene_projection(bank))
             .filter_map(|(key, bank)| Some((key.clone(), bank.projection.clone()?)))
             .collect();
         for (key, projection) in scene_text {
             let _stage = TextHostTimer::new(TextStage::NovelProjection);
             let _detail = SlowTask::new(view.id, || 34, "fes_text_scene_projection").named(&key.1, None).code(key.2);
-            let mut projection = prepare_motion_projection(host, view, runtime, projection)?;
-            let layer = projection.layer_key();
-            super::fes_controls::apply_layer_clip(host.data_services, view.id, &layer, &mut projection.options);
+            let mut projection = projection;
+            let (frame, mut options) = prepare_motion_projection(host, view, runtime, &projection, projection.options.clone())?;
+            super::fes_controls::apply_layer_clip(host.data_services, view.id, projection.layer_key(), &mut options);
+            projection.frame = frame;
+            projection.options = options;
             host.data_services.fes_text.banks.get_mut(&key).unwrap().projection = Some(projection);
         }
     }
@@ -2209,7 +2223,9 @@ fn render_bank_with_surface(
             && bank.pending.is_empty()
             && !bank.message.source().is_empty();
         if !completed_plane || bank.message.configuration_bytes() != Some(bank.configuration.as_slice()) {
-            bank.message.reconfigure(&bank.configuration, scale, device)?;
+            if !bank.message.try_reconfigure_paint(&bank.configuration, scale, device)? {
+                bank.message.reconfigure(&bank.configuration, scale, device)?;
+            }
             restore_completed_plane = completed_plane;
         }
         bank.dirty = false;
@@ -2346,7 +2362,7 @@ fn render_bank_with_surface(
     options.rotation_radians = bank.rotation;
     options.clip = if let Some(parent_clip) = parent_clip {
         Some(match bank.clip {
-            Some(clip) => intersect_clip(clip, parent_clip),
+            Some(clip) => super::fes_common::intersect_clip(clip, parent_clip),
             None => parent_clip,
         })
     } else { bank.clip };
@@ -2364,9 +2380,18 @@ fn render_bank_with_surface(
         };
         text.projection(change, view.list.is_some() && options.visible && options.opacity != 0);
     }
-    bank.projection = Some(FesTextProjection {
-        owner: view.id, name: name.to_vec(), bank: index, frame, options, priority: bank.priority,
-    });
+    if let Some(projection) = bank.projection.as_mut()
+        && (projection.owner, projection.name.as_ref(), projection.bank) == (view.id, name, index)
+    {
+        projection.frame = frame;
+        projection.options = options;
+        projection.priority = bank.priority;
+    } else {
+        bank.projection = Some(FesTextProjection {
+            owner: view.id, name: name.into(), bank: index, frame, options, priority: bank.priority,
+            layer_key: layer_key(name, index).into(),
+        });
+    }
 
     Ok(())
 }
@@ -2611,28 +2636,28 @@ pub(super) fn release_bank(
     Ok(())
 }
 
-pub(super) fn projections(data: &super::data_services::DataServices, owner: u32) -> Vec<FesTextProjection> {
-    let mut result = Vec::new();
-    for ((id, name, index), bank) in &data.fes_text.banks {
-        if *id != owner || has_scene_projection(bank) { continue; }
-        // The reference belongs to the original FES bank. History row names
-        // identify independent submitted surfaces, not new viewport owners.
-        // Start from the saved, unclipped projection each time so a moved or
-        // cleared viewport can expand again without repainting the message.
-        let key = layer_key(name, *index);
-        let mut submit = |projection: &Option<FesTextProjection>| {
-            if let Some(mut projection) = projection.clone() {
-                super::fes_controls::apply_layer_clip(data, owner, &key, &mut projection.options);
-                result.push(projection);
-            }
-        };
-        if let Some(log) = &bank.log {
-            for row in &log.rows { submit(&row.projection); }
-        } else { submit(&bank.projection); }
-    }
-    result.sort_by(|left, right| {
-        (left.priority, left.name.as_slice(), left.bank)
-            .cmp(&(right.priority, right.name.as_slice(), right.bank))
+pub(super) fn projections(
+    data: &super::data_services::DataServices, owner: u32,
+) -> Vec<(&FesTextProjection, Option<Rect>)> {
+    let mut result: Vec<_> = data.fes_text.banks.range((owner, Vec::new(), i32::MIN)..)
+        .take_while(move |((id, _, _), _)| *id == owner)
+        .filter(|(_, bank)| !has_scene_projection(bank))
+        .flat_map(move |((_, name, index), bank)| {
+            // The reference belongs to the original FES bank. History row names
+            // identify independent submitted surfaces. Read its current viewport
+            // once and leave each retained projection's own geometry intact.
+            let (rows, clip) = if let Some(log) = &bank.log {
+                (&log.rows[..], super::fes_controls::layer_clip(data, owner, log.layer_key(name, *index)))
+            } else {
+                (std::slice::from_ref(bank), bank.projection.as_ref().and_then(|projection| {
+                    super::fes_controls::layer_clip(data, owner, projection.layer_key())
+                }))
+            };
+            rows.iter().filter_map(move |row| row.projection.as_ref().map(|projection| (projection, clip)))
+        }).collect();
+    result.sort_by(|(left, _), (right, _)| {
+        (left.priority, left.name.as_ref(), left.bank)
+            .cmp(&(right.priority, right.name.as_ref(), right.bank))
     });
     result
 }
@@ -2726,9 +2751,7 @@ fn property_number(args: &[Vec<u8>], index: usize, current: i32, driver: &mut Fe
     optional_number(args, index, current, driver, shared)
 }
 fn split_target(target: &[u8]) -> Result<(&[u8], Option<&[u8]>)> {
-    let Some(open) = target.iter().position(|&byte| byte == b'[') else { return Ok((target, None)) };
-    if target.last() != Some(&b']') { bail!("STRING target bank is not closed"); }
-    Ok((&target[..open], Some(&target[open + 1..target.len() - 1])))
+    super::fes_common::split_target(target, None, "STRING target bank is not closed")
 }
 fn raw_after_spaces(source: &[u8], count: usize) -> Option<&[u8]> {
     let mut cursor = 0;
@@ -2856,19 +2879,11 @@ fn sourced_text(
             String::from_utf8_lossy(block), command.offset,
         ));
     }
-    if let Some(part) = failures.first() && verified_eden_fes(host, driver) == Some(true) {
-        let resolved_cst = match host.cst_resource_with_source(b"scene", b"BLAOP1_END.cst") {
-            Ok(Some((_, resource))) if resource.bytes.len() == 26298
-                && super::particle_plugin_digest::sha256(&resource.bytes)
-                    == "c09bcb90152977cd9d21b68ec019d627ccc80136036503a5ce376a2ae6020561" => "v1-patch",
-            Ok(Some(_)) => "other",
-            Ok(None) => "missing",
-            Err(_) => "lookup-error",
-        };
+    if trace && let Some(part) = failures.first() && verified_eden_fes(host, driver) == Some(true) {
         host.observation.events.push(LogicEvent {
             frame: host.observation.frame,
             kind: "fes-text-eden-decode-error".into(),
-            detail: format!("task={owner} resource=meswnd.fes block={} offset={:#x} resolved_cst={resolved_cst} {part}",
+            detail: format!("task={owner} resource=meswnd.fes block={} offset={:#x} {part}",
                 String::from_utf8_lossy(block), command.offset),
         });
     }
@@ -2883,14 +2898,26 @@ fn verified_eden_fes(host: &LoggingHost<'_>, driver: &FesScriptDriver) -> Option
     let names = host.resources.category_names(b"fes", "meswnd.fes").ok()?;
     let candidate = names.iter().find_map(|name| host.resources.find(name))?;
     if candidate.size != MESWND_SIZE as u64 { return None; }
-    let bytes = host.resources.read_candidate_bounded(candidate, MESWND_SIZE).ok()??;
-    if super::particle_plugin_digest::sha256(&bytes)
-        != "24d7b9d39471a48939c6ad5329e5f21d2431d8cc4b2168992c1e9cf0ee9ee205" {
-        return None;
+    use crate::resource_preload::ResourceStamp;
+    let stamp = ResourceStamp::observe(candidate);
+    if let Some((cached_stamp, program)) = driver.eden_message_program.borrow().as_ref()
+        && Some(cached_stamp) == stamp.as_ref()
+    {
+        return program.as_deref().map(|program| program == driver.interpreter.program.as_ref());
     }
-    let document = cs2_script::FesDocument::parse(&bytes).ok()?;
-    let program = cs2_script::FesProgram::from_document(&document).ok()?;
-    Some(program == driver.interpreter.program)
+    let bytes = host.resources.read_candidate_bounded(candidate, MESWND_SIZE).ok()??;
+    let program = (super::particle_plugin_digest::sha256(&bytes)
+        == "24d7b9d39471a48939c6ad5329e5f21d2431d8cc4b2168992c1e9cf0ee9ee205")
+        .then(|| {
+            let document = cs2_script::FesDocument::parse(&bytes).ok()?;
+            FesProgram::from_document(&document).ok()
+        })
+        .flatten();
+    let matches = program.as_ref().map(|program| program == driver.interpreter.program.as_ref());
+    if let Some(stamp) = stamp && ResourceStamp::observe(candidate).as_ref() == Some(&stamp) {
+        *driver.eden_message_program.borrow_mut() = Some((stamp, program.map(std::sync::Arc::new)));
+    }
+    matches
 }
 
 struct SourcedPart<'a> {
@@ -3264,16 +3291,6 @@ fn fes_strsj_uses_the_target_message_encoding() {
     assert_eq!(str::from_utf8(&unicode).unwrap(), "\u{30e1}\u{30c3}\u{30bb}\u{30fc}\u{30b8}");
 }
 
-fn intersect_clip(left: Rect, right: Rect) -> Rect {
-    let x = i64::from(left.x).max(i64::from(right.x));
-    let y = i64::from(left.y).max(i64::from(right.y));
-    let end_x = (i64::from(left.x) + i64::from(left.width))
-        .min(i64::from(right.x) + i64::from(right.width));
-    let end_y = (i64::from(left.y) + i64::from(left.height))
-        .min(i64::from(right.y) + i64::from(right.height));
-    Rect::new(x as i32, y as i32, (end_x - x).max(0) as u32, (end_y - y).max(0) as u32)
-}
-
 fn accumulate_characters(
     pending: &mut Option<(u32, Vec<u8>)>, index: u32, characters: &[u8],
 ) -> Result<()> {
@@ -3324,8 +3341,9 @@ mod projection_tests {
         data.fes_text.banks.get_mut(&(owner, name.to_vec(), bank)).unwrap().projection =
             Some(FesTextProjection {
                 owner,
-                name: name.to_vec(),
+                name: name.into(),
                 bank,
+                layer_key: layer_key(name, bank).into(),
                 frame: RgbaFrame::from_rgba8(1, 1, vec![20, 40, 60, 80]).unwrap(),
                 options: ImageDrawOptions { visible, ..ImageDrawOptions::default() },
                 priority,
@@ -3388,14 +3406,14 @@ mod projection_tests {
         set_projection(&mut data, 7, b"scene", 0, -4, true);
 
         let actual: Vec<_> = projections(&data, 7).into_iter()
-            .map(|projection| (projection.priority, projection.name, projection.bank))
+            .map(|(projection, _)| (projection.priority, projection.name.as_ref(), projection.bank))
             .collect();
         assert_eq!(actual, [
-            (-2, b"a".to_vec(), 1),
-            (-2, b"a".to_vec(), 2),
-            (-2, b"z".to_vec(), 0),
-            (-2, b"\x82".to_vec(), 0),
-            (7, b"a".to_vec(), 0),
+            (-2, b"a".as_slice(), 1),
+            (-2, b"a".as_slice(), 2),
+            (-2, b"z".as_slice(), 0),
+            (-2, b"\x82".as_slice(), 0),
+            (7, b"a".as_slice(), 0),
         ]);
     }
 }

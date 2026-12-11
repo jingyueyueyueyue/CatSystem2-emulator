@@ -9,7 +9,6 @@ struct Parameters { region: vec4<u32>, canvas_info: vec4<u32>, source: vec4<u32>
 @group(0) @binding(3) var<uniform> parameters: Parameters;
 @group(0) @binding(4) var<storage, read> tile_data: array<u32>;
 @group(0) @binding(6) var<storage, read_write> depths: array<atomic<u32>>;
-var<workgroup> tile_written: atomic<u32>;
 
 fn edge(a: vec2<f32>, b: vec2<f32>, p: vec2<f32>) -> f32 {
     return (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
@@ -56,8 +55,9 @@ fn blend(destination: vec4<f32>, source_color: vec4<f32>, mode: i32) -> vec4<f32
     let integer = floor(bounded);
     return integer + select(vec4<f32>(0.0), vec4<f32>(1.0), bounded - integer >= vec4<f32>(0.5));
 }
-fn raster_pixel(id: vec3<u32>) -> u32 {
-    if any(id.xy >= parameters.region.zw) { return 0u; }
+@compute @workgroup_size(8, 8)
+fn effekseer(@builtin(global_invocation_id) id: vec3<u32>) {
+    if any(id.xy >= parameters.region.zw) { return; }
     let point = parameters.region.xy + id.xy;
     let pixel_index = point.y * parameters.canvas_info.x + point.x;
     let packed = pixels[pixel_index];
@@ -69,7 +69,7 @@ fn raster_pixel(id: vec3<u32>) -> u32 {
     var depth = 1.0;
     if old_depth != 0u { depth = bitcast<f32>(old_depth - 1u); }
     var depth_changed = false;
-    var count = 0u;
+    var changed = false;
     let tile_at = ((id.y / 8u) * parameters.canvas_info.y + id.x / 8u) * 2u;
     let tile = vec2<u32>(tile_data[tile_at], tile_data[tile_at + 1u]);
     for (var item = 0u; item < tile.y; item += 1u) {
@@ -93,33 +93,11 @@ fn raster_pixel(id: vec3<u32>) -> u32 {
         let source_color = sample_sprite(uv, triangle.state.y, triangle.state.z) * color / 255.0;
         destination = blend(destination, source_color, triangle.state.x);
         if (triangle.state.w & 2) != 0 { depth = z; depth_changed = true; }
-        count += 1u;
+        changed = true;
     }
-    if count != 0u {
+    if changed {
         let channels = vec4<u32>(destination);
         pixels[pixel_index] = channels.x | (channels.y << 8u) | (channels.z << 16u) | (channels.w << 24u);
     }
     if depth_changed { atomicStore(&depths[pixel_index], bitcast<u32>(depth) + 1u); }
-    return count;
-}
-
-@compute @workgroup_size(8, 8)
-fn effekseer(@builtin(global_invocation_id) id: vec3<u32>,
-    @builtin(local_invocation_index) lane: u32) {
-    if lane == 0u { atomicStore(&tile_written, 0u); }
-    workgroupBarrier();
-    // Out-of-bounds lanes return zero from the helper and still reach both
-    // barriers. The tile's <=131072 triangles times64 lanes fit in one u32.
-    let count = raster_pixel(id);
-    if count != 0u { atomicAdd(&tile_written, count); }
-    workgroupBarrier();
-    if lane == 0u {
-        let total = atomicLoad(&tile_written);
-        if total != 0u {
-            let before = atomicAdd(&depths[parameters.canvas_info.w], total);
-            if before > 0xffffffffu - total {
-                atomicAdd(&depths[parameters.canvas_info.w + 1u], 1u);
-            }
-        }
-    }
 }

@@ -1,4 +1,4 @@
-"""Sample matching CS2 scenes in the isolated Shiori performance package."""
+"""Sample matching CS2 scenes in an isolated Android profile."""
 
 from __future__ import annotations
 
@@ -6,13 +6,16 @@ import json
 import re
 import shlex
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
 
-from android_input_photon_metrics import report as input_report
 from android_phase_metrics import FRAME_SCHEMAS, report, summary
 from android_surface_metrics import parse_snapshots, summarize
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "analysis"))
+from android_input_photon_metrics import report as input_report
 
 
 PACKAGE = "io.jingyue.shiori.perf"
@@ -85,7 +88,7 @@ class Capture:
         self.stream.wait(timeout=5)
 
 
-def sample(args):
+def sample(args, launch_library_game=None, archive_profile=None):
     if args.warmup < 0 or args.seconds <= 0:
         raise ValueError("Expected a nonnegative warmup and a positive capture duration")
     durations = {label: float(seconds) for label, seconds in args.checkpoint_seconds}
@@ -93,6 +96,8 @@ def sample(args):
         raise ValueError("Checkpoint durations must be positive and finite")
     args.output.mkdir(parents=True, exist_ok=True)
     prefix = [str(ADB) if ADB.exists() else "adb", "-s", args.serial]
+    package = PACKAGE if launch_library_game is None else "org.catsystem2.player"
+    process = f"{package}:cs2" if launch_library_game is None else package
 
     def adb(*command, check=True):
         return subprocess.run([*prefix, *command], check=check, capture_output=True,
@@ -173,21 +178,25 @@ def sample(args):
                 state == row[3:] for state in story_states)
         (args.output / f"{name}.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
         screenshot(name)
+        actual_fps = result.get("display_intervals", {}).get("actual_fps")
+        if actual_fps is None and result["displayed_fps"] is None and not result.get("samples"):
+            raise RuntimeError(f"No gameplay samples in {name}; see the host log and screenshot")
         if row and not result["story_stable"]:
             raise RuntimeError(f"Story changed during {name}; see the capture log and screenshots")
-        print(f"{name}: {result['displayed_fps']} FPS, {result['logic_tps']} TPS", flush=True)
+        print(f"{name}: surface={actual_fps} FPS, HUD={result['displayed_fps']} FPS, ticks={result['logic_tps']} TPS",
+              flush=True)
 
     def surface_name():
         layers = adb("shell", "dumpsys", "SurfaceFlinger", "--list").splitlines()
-        pattern = re.compile(rf"(?:RequestedLayerState\{{)?([^{{]*SurfaceView\[{re.escape(PACKAGE)}/[^]]+\]\(BLAST\)#\d+)")
+        pattern = re.compile(rf"(?:RequestedLayerState\{{)?([^{{]*SurfaceView\[{re.escape(package)}/[^]]+\]\(BLAST\)#\d+)")
         matches = [match[1] for line in layers if (match := pattern.match(line))]
         return matches[0] if len(matches) == 1 else None
 
     adb("install", "-r", str(args.apk.resolve()))
-    adb("shell", "am", "force-stop", PACKAGE)
-    adb("shell", "appops", "set", PACKAGE, "MANAGE_EXTERNAL_STORAGE", "allow")
+    adb("shell", "am", "force-stop", package)
+    adb("shell", "appops", "set", package, "MANAGE_EXTERNAL_STORAGE", "allow")
     properties = {"debug.cs2.emote_pair": "1" if args.paired_coverage else "",
-                  "debug.cs2.emote_async": "1" if args.async_submit else "",
+                  "debug.cs2.emote_async": "" if args.async_submit is None else str(int(args.async_submit)),
                   "debug.cs2.emote_copy": "1" if args.trim_copy else "",
                   "log.tag.CS2Perf": "I" if args.light_telemetry else "D",
                   "log.tag.CS2Story": "D"}
@@ -203,20 +212,27 @@ def sample(args):
         display = adb("shell", "dumpsys", "display")
         (args.output / "display.txt").write_text(display, encoding="utf-8")
         started = time.monotonic()
-        adb("shell", "am", "start", "-n", f"{PACKAGE}/org.catsystem2.player.PlayerActivity",
-            "--es", "extra_game_path", shlex.quote(args.game_dir),
-            "--es", "extra_saves_path", f"/data/user/0/{PACKAGE}/files/saves/benchmark",
-            "--ez", "extra_isolated", "true", "--ez", "extra_hud_enabled", "true")
-        pid = wait_for(lambda: adb("shell", "pidof", f"{PACKAGE}:cs2", check=False).strip(),
-                       15, "Shiori CS2 process")
+        activity = ("shell", "am", "start", "-n", f"{package}/org.catsystem2.player.PlayerActivity")
+        if launch_library_game is None:
+            adb(*activity, "--es", "extra_game_path", shlex.quote(args.game_dir),
+                "--es", "extra_saves_path", f"/data/user/0/{package}/files/saves/benchmark",
+                "--ez", "extra_isolated", "true", "--ez", "extra_hud_enabled", "true")
+        else:
+            adb("shell", "cmd", "statusbar", "collapse")
+            adb(*activity)
+        pid = wait_for(lambda: adb("shell", "pidof", process, check=False).strip(),
+                       15, "CS2 process")
         if not pid.isdecimal():
             raise RuntimeError(f"Expected one CS2 process, got {pid!r}")
         with (args.output / "host.log").open("w", encoding="utf-8") as log:
             capture = Capture(prefix, pid, log)
             try:
+                if launch_library_game is not None:
+                    launch_library_game(adb, args.output, args.game)
                 surface = surface_name()
                 metadata = {"pid": pid, "startup_to_surface_s": time.monotonic() - started,
-                            "surface": surface, "options": properties, "apk": str(args.apk.resolve())}
+                            "surface": surface, "options": properties, "apk": str(args.apk.resolve()),
+                            "package": package}
                 (args.output / "run.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
                 if not args.checkpoint:
                     time.sleep(args.warmup)
@@ -255,9 +271,14 @@ def sample(args):
                 capture.close()
     finally:
         thermal("end")
-        adb("shell", "am", "force-stop", PACKAGE)
+        adb("shell", "am", "force-stop", package)
+        if launch_library_game is not None:
+            adb("shell", "rm", "-f", "/data/local/tmp/cs2-regression-ui.xml")
         for key, value in prior.items():
             adb("shell", f"setprop {key} {shlex.quote(value)}")
+        log = args.output / "host.log"
+        if archive_profile is not None and log.exists():
+            archive_profile(prefix, args.output, package, log.read_text(encoding="utf-8"))
 
 
 def metrics(lines, snapshots):

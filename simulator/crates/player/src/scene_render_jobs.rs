@@ -2,12 +2,13 @@
 //! task owners remain on the logic thread. At most one queued, one in-flight
 //! and one completed frame are retained. Replaced queued previews are skipped.
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result};
 use cs2_renderer::{Canvas, Color, RgbaFrame, ScenePlane};
 
-use super::{HeadlessPlayer, emote_native, fes_text, message_backend, particle_native,
+use super::{HeadlessPlayer, SceneNode, data_services::DataServices, emote_native, fes_text, message_backend, particle_native,
     particle_render, particle_vm, plane_native, scene_compositor, scene_snapshot::SceneSnapshot};
 
 struct SceneDraw { depth: f32, command: SceneCommand }
@@ -16,11 +17,11 @@ enum SceneCommand {
     Planes(Vec<ScenePlane>),
     Text(fes_text::FesTextProjection),
     Message(message_backend::MessagePlaneSnapshot),
-    Particle { snapshot: particle_vm::ParticleRenderSnapshot, texture: Option<RgbaFrame>,
+    Particle { snapshot: Arc<particle_vm::ParticleRenderSnapshot>, texture: Option<RgbaFrame>,
         projection: particle_vm::ParticleProjection },
     Emote(emote_native::SceneEmoteFrame),
     Css(super::css_model_render::CssModelDraw),
-    Model(super::particle_canvas::ModelDrawSnapshot),
+    Model(super::campanella_canvas::ModelDrawSnapshot),
     JavaScript(super::javascript_native::JavaScriptPlaneDraw),
     Effekseer(super::effekseer_native::EffekseerDraw),
     Kx(super::message_platform::kx_native::KxGeometryDraw),
@@ -41,28 +42,25 @@ struct SceneFrameSnapshot {
 }
 
 impl SceneFrameSnapshot {
-    fn supports(player: &HeadlessPlayer) -> bool {
+    fn supports(services: &DataServices, node: &SceneNode) -> bool {
         // Unsupported drawable kinds retain the existing explicit error path.
-        player.scene_nodes.values().filter(|node| node.visible && node.initialized && !matches!(node.kind, 35..=39))
-            .all(|node| player.data_services.css_models.owners.contains_key(&node.id)
-                || player.data_services.css_models.utate_models.contains_key(&node.id)
-                || player.data_services.particle_external.canvases.contains_key(&node.id)
-                || player.data_services.tasks.javascript.owns_plane(node.id)
-                || player.kx_geometry(node.id).is_some()
-                || player.data_services.tasks.render.has_owner(node.id)
-                || matches!(node.kind,
-                    0 | 1 | 2 | 6 | 8 | 11..=13 | 15 | 16 | 32..=34 | 40..=49 | 54 | 55 | 61..=63))
+        matches!(node.kind, 0 | 1 | 2 | 6 | 8 | 11..=13 | 15 | 16 | 32..=34 | 40..=49 | 54 | 55 | 61..=63)
+            || services.css_models.owners.contains_key(&node.id)
+            || services.css_models.utate_models.contains_key(&node.id)
+            || services.particle_external.canvases.contains_key(&node.id)
+            || services.tasks.javascript.owns_plane(node.id)
+            || services.messages.kx.objects.contains_key(&node.id)
+            || services.tasks.render.has_owner(node.id)
     }
 
     fn capture(player: &mut HeadlessPlayer) -> Result<Option<Self>> {
-        if !Self::supports(player) { return Ok(None); }
         // The recovered effect callback only repaints 0 <= Z < 1,000,000.
         // Do not advance draw-driven simulations outside that callback range.
         let range = if player.data_services.tasks.render.has_composition() { 0.0..1_000_000.0 }
             else { f32::NEG_INFINITY..f32::INFINITY };
-        let prefix_cached = player.fes.is_none()
-            && (player.image_frame.is_some() || !player.cst_images.is_empty());
-        let legacy = SceneSnapshot::capture(player, prefix_cached)?;
+        let prefix_cached = player.image_frame.is_some() || !player.cst_images.is_empty();
+        let Some(legacy) = SceneSnapshot::capture_supported(player, prefix_cached, Self::supports)?
+            else { return Ok(None); };
         if legacy.drawables(&range).filter(|drawable| drawable.kind == 54)
             .any(|drawable| !player.data_services.emote.can_capture_scene_task(drawable.id))
         { return Ok(None); }
@@ -84,7 +82,7 @@ impl SceneFrameSnapshot {
         let mut commands = Vec::new();
         let effects = player.data_services.tasks.render.has_composition()
             .then(|| player.data_services.tasks.render.clone());
-        if effects.is_some() && (player.image_frame.is_some() || player.fes.is_some()
+        if effects.is_some() && (player.image_frame.is_some()
             || player.cst.is_some() || !player.cst_images.is_empty())
         { anyhow::bail!("render effect needs the legacy scene's actual drawable depth bindings"); }
         let mut text = legacy.text(&range).peekable();
@@ -168,8 +166,7 @@ impl SceneFrameSnapshot {
             prefix: prefix_cached.then(|| player.scene_image_prefix()), static_prefix, legacy, commands, effects, exclusive }))
     }
 
-    fn acknowledge(&self, player: &mut HeadlessPlayer, emote_submitted: &[usize], effekseer_pixels: super::effekseer_native::EffekseerPixels) -> Result<()> {
-        player.data_services.effekseer.acknowledge_pixels(effekseer_pixels);
+    fn acknowledge(&self, player: &mut HeadlessPlayer, emote_submitted: &[usize]) -> Result<()> {
         for (index, draw) in self.commands.iter().enumerate() {
             match &draw.command {
                 SceneCommand::Text(layer) => {
@@ -190,7 +187,6 @@ struct Completed {
     canvas: Canvas,
     revision: Option<u64>,
     emote_submitted: Vec<usize>,
-    effekseer_pixels: super::effekseer_native::EffekseerPixels,
     effects: Option<super::native_tasks::render_tasks::RenderTaskStore>,
     movies: Vec<super::movie_plane::MoviePresentation>,
     exclusive: Option<super::movie_plane_render::ExclusiveMovieDrawResult>,
@@ -221,7 +217,7 @@ impl Renderer {
         let use_device = snapshot.commands.iter().any(|draw| matches!(draw.command, SceneCommand::Emote(_)));
         if let Some(prefix) = &snapshot.prefix {
             use scene_compositor::PrefixStorage;
-            let storage = if !use_device { PrefixStorage::Cpu }
+            let storage = if !use_device { PrefixStorage::SharedCpu }
                 else if snapshot.legacy.legacy_layers().is_empty() { PrefixStorage::Device }
                 else { PrefixStorage::SharedCpu };
             let unchanged = self.compositor.compose_prefix(canvas, prefix.clone(), snapshot.static_prefix, storage)?;
@@ -231,7 +227,6 @@ impl Renderer {
             canvas.clear(Color::rgba(0, 0, 0, 255));
         }
         let mut emote_submitted = vec![0usize; snapshot.commands.len()];
-        let mut effekseer_pixels = super::effekseer_native::EffekseerPixels::default();
         let mut movies = Vec::new();
         let cache_legacy = snapshot.effects.is_none();
         let inherited_prefix = snapshot.prefix.is_some();
@@ -241,20 +236,26 @@ impl Renderer {
             } else {
                 snapshot.legacy.draw_legacy_layers(canvas)?;
             }
-            let mut draws = snapshot.commands.iter().enumerate().peekable();
+            let mut draws = snapshot.commands.iter().enumerate();
             while let Some((index, draw)) = draws.next() {
                 if !(lower <= draw.depth && draw.depth < upper) { continue; }
                 #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
-                if let SceneCommand::Emote(frame) = &draw.command
-                    && let Some(&(next_index, next)) = draws.peek()
-                    && lower <= next.depth && next.depth < upper
-                    && let SceneCommand::Emote(next_frame) = &next.command
-                    && let Some([first, second]) = frame.draw_pair(next_frame, canvas)?
-                {
-                    draws.next();
-                    emote_submitted[index] = emote_submitted[index].saturating_add(first);
-                    emote_submitted[next_index] = emote_submitted[next_index].saturating_add(second);
-                    continue;
+                if let SceneCommand::Emote(frame) = &draw.command {
+                    let mut frames = [frame; super::gpu_raster::MAX_SCENE_EMOTE_POSES];
+                    let mut length = 1;
+                    for (entry, next) in frames[1..].iter_mut().zip(&snapshot.commands[index + 1..]) {
+                        let SceneCommand::Emote(frame) = &next.command else { break };
+                        if !(lower <= next.depth && next.depth < upper) { break; }
+                        *entry = frame;
+                        length += 1;
+                    }
+                    if let Some((count, areas)) = emote_native::SceneEmoteFrame::draw_group(canvas, &frames[..length])? {
+                        let _ = draws.nth(count - 2);
+                        for (submitted, area) in emote_submitted[index..index + count].iter_mut().zip(areas) {
+                            *submitted = submitted.saturating_add(area);
+                        }
+                        continue;
+                    }
                 }
                 match &draw.command {
                     SceneCommand::Planes(planes) => plane_native::draw_scene_planes(canvas, planes)?,
@@ -270,9 +271,7 @@ impl Renderer {
                     SceneCommand::Movie(draw) => {
                         if let Some(receipt) = draw.draw(canvas)? { movies.push(receipt); }
                     }
-                    SceneCommand::Effekseer(draw) => {
-                        effekseer_pixels.append(draw.draw(canvas)?);
-                    }
+                    SceneCommand::Effekseer(draw) => draw.draw(canvas)?,
                 }
             }
             Ok(())
@@ -288,7 +287,7 @@ impl Renderer {
         #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
         super::gpu_raster::flush_native_scene_commands();
         Ok(Completed { snapshot, canvas: canvas.share_snapshot(), revision: self.compositor.revision,
-            emote_submitted, effekseer_pixels, effects, movies, exclusive, profile: None, worker_profile: None })
+            emote_submitted, effects, movies, exclusive, profile: None, worker_profile: None })
     }
 }
 
@@ -306,13 +305,21 @@ struct State {
     #[cfg(test)] gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
 }
 #[derive(Default)]
-struct Mailbox { state: Mutex<State>, wake: Condvar }
+struct Mailbox { state: Mutex<State>, wake: Condvar, has_completion: AtomicBool }
+
+impl Mailbox {
+    fn complete(&self, state: &mut State, sequence: u64, result: Result<Completed>) {
+        state.completed = Some((sequence, result));
+        self.has_completion.store(true, Ordering::Release);
+    }
+}
 
 pub(super) struct SceneRenderJobs {
     mailbox: Arc<Mailbox>,
     worker: Option<JoinHandle<()>>,
     sequence: u64,
     feedback_pending: bool,
+    preview_deadline: Option<std::time::Instant>,
 }
 
 /// A back-buffer-dependent native resolves exactly the last descriptor queued
@@ -442,12 +449,12 @@ impl SceneRenderJobs {
                         });
                         completed.worker_profile = worker_profile;
                     }
-                    state.completed = Some((request.sequence, result));
+                    shared.complete(&mut state, request.sequence, result);
                 }
                 shared.wake.notify_all();
             }
         }).context("start scene renderer")?;
-        Ok(Self { mailbox, worker: Some(worker), sequence: 0, feedback_pending: false })
+        Ok(Self { mailbox, worker: Some(worker), sequence: 0, feedback_pending: false, preview_deadline: None })
     }
 
     fn submit(&mut self, snapshot: SceneFrameSnapshot) {
@@ -471,16 +478,20 @@ impl SceneRenderJobs {
     }
 
     fn take_completed(&mut self) -> Option<Result<Completed>> {
-        self.mailbox.state.lock().unwrap_or_else(|poison| poison.into_inner())
-            .completed.take().map(|(_, result)| result)
+        if !self.mailbox.has_completion.load(Ordering::Acquire) { return None; }
+        let mut state = self.mailbox.state.lock().unwrap_or_else(|poison| poison.into_inner());
+        self.mailbox.has_completion.store(false, Ordering::Release);
+        state.completed.take().map(|(_, result)| result)
     }
 
     fn invalidate(&mut self) {
         self.feedback_pending = false;
+        self.preview_deadline = None;
         let mut state = self.mailbox.state.lock().unwrap_or_else(|poison| poison.into_inner());
         state.generation = state.generation.wrapping_add(1);
         state.pending = None;
         state.completed = None;
+        self.mailbox.has_completion.store(false, Ordering::Release);
     }
 
     fn flush(&mut self) -> Result<Option<Result<Completed>>> {
@@ -495,6 +506,7 @@ impl SceneRenderJobs {
             state = self.mailbox.wake.wait_timeout(state, remaining)
                 .unwrap_or_else(|poison| poison.into_inner()).0;
         }
+        self.mailbox.has_completion.store(false, Ordering::Release);
         Ok(state.completed.take().map(|(_, result)| result))
     }
 }
@@ -554,12 +566,13 @@ impl HeadlessPlayer {
                 self.movie_host.planes.presentations.clear();
                 for receipt in completed.movies { self.movie_host.record_movie_presentation(receipt); }
                 if let Some(exclusive) = completed.exclusive { self.movie_host.commit_exclusive_movie_draw(exclusive); }
-                completed.snapshot.acknowledge(self, &completed.emote_submitted, completed.effekseer_pixels)?;
+                completed.snapshot.acknowledge(self, &completed.emote_submitted)?;
                 if let Some(sample) = completed.profile { super::perf_detail::scene_render(sample); }
                 if let Some(sample) = completed.worker_profile {
                     super::perf_detail::scene_worker(completed.snapshot.frame, sample);
                 }
                 self.canvas = completed.canvas;
+                self.scene_compositor.stateless_frame = None;
                 self.scene_compositor.revision = completed.revision;
                 Ok(true)
             }
@@ -588,17 +601,21 @@ impl HeadlessPlayer {
     }
 
     pub fn poll_host_scene_render_jobs(&mut self) -> Result<bool> {
-        if !SceneFrameSnapshot::supports(self) {
-            self.invalidate_host_scene_render_jobs();
-            return Ok(false);
-        }
-        let Some(completed) = self.scene_render_jobs.as_mut().and_then(SceneRenderJobs::take_completed)
-            else { return Ok(false); };
+        let Some(completed) = self.scene_render_jobs.as_mut()
+            .filter(|jobs| jobs.preview_deadline.is_none())
+            .and_then(SceneRenderJobs::take_completed)
+        else { return Ok(false); };
         self.install_completed_scene(completed)
+    }
+
+    pub(super) fn scene_preview_pending(&self) -> bool {
+        self.scene_render_jobs.as_ref().is_some_and(|jobs| jobs.preview_deadline.is_some())
     }
 
     /// Loading/restoring a scene invalidates any prior preview generation.
     pub(super) fn invalidate_host_scene_render_jobs(&mut self) {
+        self.scene_compositor.stateless_frame = None;
+        self.scene_compositor.revision = None;
         if let Some(jobs) = &mut self.scene_render_jobs { jobs.invalidate(); }
     }
 
@@ -607,6 +624,7 @@ impl HeadlessPlayer {
     pub(super) fn flush_host_scene_render_jobs(&mut self) -> Result<bool> {
         let Some(mut jobs) = self.scene_render_jobs.take() else { return Ok(false); };
         let result = jobs.flush();
+        jobs.preview_deadline = None;
         self.scene_render_jobs = Some(jobs);
         let Some(completed) = result? else { return Ok(false); };
         self.install_completed_scene(completed)
@@ -615,23 +633,40 @@ impl HeadlessPlayer {
     pub(super) fn render_scene_async(&mut self) -> Result<Option<bool>> {
         let Some(mut jobs) = self.scene_render_jobs.take() else { return Ok(None); };
         let result = (|| {
+            if let Some(deadline) = jobs.preview_deadline {
+                if let Some(completed) = jobs.take_completed() {
+                    jobs.preview_deadline = None;
+                    return self.install_completed_scene(completed).map(Some);
+                }
+                if std::time::Instant::now() >= deadline
+                    || jobs.worker.as_ref().is_none_or(JoinHandle::is_finished)
+                {
+                    anyhow::bail!("scene renderer did not complete the pending preview");
+                }
+                return Ok(Some(false));
+            }
             // A prior descriptor must retire before logic captures GPU-backed
             // poses or feedback for the next one. This also covers a descriptor
             // invalidated by a scene restore while it was already in flight.
             if let Some(frame) = jobs.flush()? { self.install_completed_scene(frame)?; }
             jobs.feedback_pending = false;
-            if !SceneFrameSnapshot::supports(self) {
-                jobs.invalidate();
-                return Ok(None);
-            }
-            if let Some(frame) = jobs.take_completed() { self.install_completed_scene(frame)?; }
             let Some(snapshot) = SceneFrameSnapshot::capture(self)? else {
                 // An in-flight old descriptor owns separate output resources;
                 // invalidating its generation prevents a later stale publish.
                 jobs.invalidate();
                 return Ok(None);
             };
+            let asynchronous = self.host_work_budget.is_some()
+                && self.data_services.frame_capture.enabled == 0
+                && snapshot.effects.is_none() && snapshot.exclusive.is_none()
+                && self.movie_playbacks.is_empty() && !self.data_services.fast_forward;
             jobs.submit(snapshot);
+            if asynchronous {
+                #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
+                self.data_services.emote.finish_scene_pose_jobs();
+                jobs.preview_deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
+                return Ok(Some(false));
+            }
             // `true` means this logical frame has a completed canvas. The host
             // must never publish an older canvas and advance its 60 Hz pacer
             // merely because a request was accepted by the worker.
@@ -886,7 +921,7 @@ mod tests {
         completed.canvas.set_deferred_device_pixels(Arc::new(DeviceLease(reads.clone())));
         let mut jobs = SceneRenderJobs::new()?;
         jobs.sequence = 7;
-        jobs.mailbox.state.lock().unwrap().completed = Some((7, Ok(completed)));
+        jobs.mailbox.complete(&mut jobs.mailbox.state.lock().unwrap(), 7, Ok(completed));
         let fallback = Canvas::new(2, 1)?;
         let mut proxy = fallback.clone();
         proxy.set_deferred_device_pixels(Arc::new(FeedbackReadback { feedback: jobs.feedback(), fallback,

@@ -42,6 +42,6 @@ pub use movie::{
     MovieError, MovieMetadata, MovieTimeBase, MpegProgramStream, Webm, WebmError, WebmMetadata,
     WebmTrack,
 };
-pub use save::{CssError, CssFile, CssInflationStatus, CssRecord};
+pub use save::{CssError, CssFile, CssInflationStatus, CssReadView, CssRecord};
 pub use state_tree::{StateNode, StateTree, StateTreeError};
 pub use wss::{WssError, WssSource};

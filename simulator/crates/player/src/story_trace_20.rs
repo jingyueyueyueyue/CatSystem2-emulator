@@ -190,7 +190,7 @@ impl HeadlessPlayer {
                 let names = resources.category_names(b"fes", "confirm2").ok()?;
                 let candidate = names.iter().find_map(|name| resources.find(name))?;
                 let bytes = resources.read_candidate(candidate).ok()?;
-                if sha256(&bytes) != CONFIRM_FES || FesProgram::parse(&bytes).ok()? != driver.interpreter.program {
+                if sha256(&bytes) != CONFIRM_FES || FesProgram::parse(&bytes).ok()? != *driver.interpreter.program {
                     return None;
                 }
                 self.with_host(|host| {
@@ -426,7 +426,7 @@ impl HeadlessPlayer {
 fn match_fes_member(player: &HeadlessPlayer, owner: u32, (name, size, digest): (&str, usize, &str)) -> bool {
     let resources = player.resources();
     let program = player.data_services.tasks.fes.runtime(owner).and_then(|runtime| runtime.driver.as_ref())
-        .map(|driver| &driver.interpreter.program);
+        .map(|driver| driver.interpreter.program.as_ref());
     resources.category_names(b"fes", name).ok()
         .and_then(|names| names.iter().find_map(|name| resources.find(name)))
         .and_then(|candidate| resources.read_candidate_bounded(candidate, size).ok().flatten())
@@ -605,8 +605,8 @@ fn parent_sscript(player: &HeadlessPlayer, flow: u32, owner: u32) -> Option<u32>
 }
 
 fn exact_sscript(program: &KcsProgram) -> bool {
-    program.code.len() == 826_331 && program.data.len() == 416_746 && program.stack_size == 10240
-        && sha256(&program.code) == SSCRIPT_CODE && sha256(&program.data) == SSCRIPT_DATA
+    program.code().len() == 826_331 && program.data().len() == 416_746 && program.stack_size == 10240
+        && program.code_sha256() == SSCRIPT_CODE && program.data_sha256() == SSCRIPT_DATA
 }
 
 fn enter_region(player: &HeadlessPlayer, receiver: u32) -> Option<u32> {

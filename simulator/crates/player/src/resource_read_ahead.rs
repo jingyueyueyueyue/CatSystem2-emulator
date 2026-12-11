@@ -1,44 +1,15 @@
 //! Bounded cancellable background resource reads. Dropping a window revokes
 //! queued jobs/results; an already-started read may finish within its byte cap.
 use super::*;
-use cs2_runtime::ResourceLocation;
-use std::time::SystemTime;
+use crate::resource_workers::{self, Priority};
+pub(crate) use cs2_runtime::emote::EmoteArchiveVersion as ResourceStamp;
+use std::time::{Duration, Instant};
 
 const MAX_AHEAD: usize = 20;
 const MAX_RESOURCE: usize = 32 * 1024 * 1024;
 const MAX_AHEAD_BYTES: usize = 128 * 1024 * 1024;
 const MAX_CONFIG: usize = 4 * 1024 * 1024;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ResourceStamp {
-    location: ResourceLocation,
-    len: u64,
-    modified: SystemTime,
-    created: Option<SystemTime>,
-    #[cfg(unix)]
-    inode: (u64,u64,i64,i64),
-}
-impl ResourceStamp {
-    pub(super) fn observe(candidate: &ResourceCandidate) -> Option<Self> {
-        let path = match &candidate.location { ResourceLocation::File { path }
-            | ResourceLocation::Archive { path, .. } => path };
-        let metadata = std::fs::metadata(path).ok()?;
-        if !metadata.is_file() { return None; }
-        if let ResourceLocation::Archive { offset, size, .. } = &candidate.location
-            && offset.checked_add(*size)? > metadata.len() { return None; }
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        Some(Self { location: candidate.location.clone(), len: metadata.len(),
-            modified: metadata.modified().ok()?, created: metadata.created().ok(),
-            #[cfg(unix)]
-            inode: (metadata.dev(),metadata.ino(),metadata.ctime(),metadata.ctime_nsec()),
-        })
-    }
-    fn payload_size(&self) -> u64 {
-        match &self.location { ResourceLocation::File { .. } => self.len,
-            ResourceLocation::Archive { size, .. } => *size }
-    }
-}
+const REFRESH_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AheadRequest { Named(String), M2Spec(Vec<u8>) }
@@ -71,19 +42,75 @@ struct Job {
 #[derive(Debug, Clone, Default)]
 pub(super) struct ReadAhead {
     index: Option<Arc<ResourceIndex>>,
-    worker: Option<mpsc::SyncSender<Job>>,
     entries: Vec<Entry>,
+    host_budget: Option<usize>,
+    window: Vec<AheadRequest>,
+    refreshed: Option<Instant>,
     diagnostics: Vec<&'static str>,
     notes: Vec<&'static str>,
 }
 impl ReadAhead {
+    pub(super) fn set_host_budget(&mut self, bytes: usize) {
+        let limit = bytes.min(MAX_AHEAD_BYTES);
+        self.host_budget = Some(limit);
+        self.refreshed = None;
+        if limit == 0 {
+            self.entries.clear();
+            self.window.clear();
+            self.index = None;
+            return;
+        }
+        let mut left = limit;
+        self.entries.retain(|entry| {
+            let Some(remaining) = left.checked_sub(entry.reserved) else { return false; };
+            left = remaining;
+            true
+        });
+    }
+
     #[cfg(test)]
     pub(super) fn update(&mut self, resources: &ResourceIndex, names: &[String]) {
         self.update_requests(resources, &names.iter().cloned().map(AheadRequest::Named).collect::<Vec<_>>());
     }
     pub(super) fn update_requests(&mut self, resources: &ResourceIndex, requests: &[AheadRequest]) {
+        if self.host_budget == Some(0) { return; }
+        let requested = &requests[..requests.len().min(MAX_AHEAD)];
+        let changed = requested != self.window;
+        let now = Instant::now();
+        if changed || (!requested.is_empty() && self.refreshed.is_none_or(|then| now.duration_since(then) >= REFRESH_INTERVAL)) {
+            if changed { self.window = requested.to_vec(); }
+            self.refresh(resources, requested);
+            self.refreshed = Some(now);
+        }
+        if self.entries.is_empty() { return; }
+        let index = self.index.get_or_insert_with(|| Arc::new(resources.clone()));
+        let mut ready = 0;
+        let mut failed = 0;
+        for entry in &mut self.entries {
+            if !entry.finished {
+                if let Ok(mut slot) = entry.result.try_lock()
+                    && let ReadResult::Done(result) = &mut *slot {
+                    entry.ready = result.take().filter(|resource| resource.is_current()
+                        && entry.stamp.as_ref().is_none_or(|stamp| stamp == &resource.stamp));
+                    entry.finished = true;
+                    ready += usize::from(entry.ready.is_some());
+                    failed += usize::from(entry.ready.is_none());
+                }
+            }
+            if entry.submitted { continue; }
+            let job = Job { resources: index.clone(), request: entry.request.clone(),
+                result: Arc::downgrade(&entry.result), limit: entry.reserved };
+            if resource_workers::submit(Priority::Ahead, job, run_read).is_err() { break; }
+            entry.submitted = true;
+        }
+        if ready != 0 { self.note("read-ready (images/audio/model consumers enabled)"); }
+        if failed != 0 { self.note("read-miss/routing/budget"); }
+    }
+
+    fn refresh(&mut self, resources: &ResourceIndex, requests: &[AheadRequest]) {
+        let budget = self.host_budget.unwrap_or(MAX_AHEAD_BYTES);
         let mut keep = Vec::new();
-        for request in requests.iter().take(MAX_AHEAD) {
+        for request in requests {
             if keep.iter().any(|other: &AheadRequest| other.matches(request)) { continue; }
             keep.push(request.clone());
         }
@@ -110,40 +137,13 @@ impl ReadAhead {
                 },
                 AheadRequest::M2Spec(_) => MAX_RESOURCE,
             };
-            if bytes > MAX_RESOURCE || reserved.saturating_add(bytes) > MAX_AHEAD_BYTES {
+            if bytes > MAX_RESOURCE || reserved.saturating_add(bytes) > budget {
                 self.note("byte-budget"); continue;
             }
             reserved += bytes;
             self.entries.push(Entry { request, stamp, reserved: bytes,
                 result: Arc::new(Mutex::new(ReadResult::Pending)), ready: None, submitted: false, finished: false, warmed: false });
         }
-        if self.entries.is_empty() { return; }
-        if self.index.is_none() { self.index = Some(Arc::new(resources.clone())); }
-        if self.worker.is_none() { self.worker = start_worker(); }
-        let mut ready = 0;
-        let mut failed = 0;
-        for entry in &mut self.entries {
-            if !entry.finished {
-                if let Ok(mut slot) = entry.result.try_lock()
-                    && let ReadResult::Done(result) = &mut *slot {
-                    entry.ready = result.take();
-                    entry.finished = true;
-                    ready += usize::from(entry.ready.is_some());
-                    failed += usize::from(entry.ready.is_none());
-                }
-            }
-            if entry.submitted { continue; }
-            let Some(worker) = &self.worker else { break; };
-            let job = Job { resources: self.index.as_ref().unwrap().clone(), request: entry.request.clone(),
-                result: Arc::downgrade(&entry.result), limit: entry.reserved };
-            match worker.try_send(job) {
-                Ok(()) => entry.submitted = true,
-                Err(mpsc::TrySendError::Full(_)) => break,
-                Err(mpsc::TrySendError::Disconnected(_)) => { self.worker = None; break; }
-            }
-        }
-        if ready != 0 { self.note("read-ready (images/audio/model consumers enabled)"); }
-        if failed != 0 { self.note("read-miss/routing/budget"); }
     }
     fn note(&mut self, reason: &'static str) {
         if self.diagnostics.len() < 16 && !self.diagnostics.contains(&reason) {
@@ -171,31 +171,29 @@ impl ReadAhead {
     #[cfg(test)]
     pub(super) fn len(&self) -> usize { self.entries.len() }
 }
-fn start_worker() -> Option<mpsc::SyncSender<Job>> {
-    let (sender, receiver) = mpsc::sync_channel::<Job>(MAX_AHEAD);
-    std::thread::Builder::new().name("cs2-resource-ahead".into()).spawn(move || {
-        while let Ok(job) = receiver.recv() {
-            if job.result.strong_count() == 0 { continue; }
-            let name = match &job.request {
-                AheadRequest::Named(name) => Some(name.clone()),
-                AheadRequest::M2Spec(spec) => resolve_m2_name(&job.resources, spec),
-            };
-            if job.result.strong_count() == 0 { continue; }
-            let resource = name.and_then(|name| read_optional(&job.resources, &name, job.limit).ok()?.0);
-            if job.result.strong_count() == 0 { continue; }
-            if let Some(resource) = &resource {
-                // Reuses the actual bounded prepared-audio cache; no channel,
-                // clock, callback or playback operation is touched here.
-                if resource.bytes.starts_with(b"OggS") || resource.bytes.starts_with(b"RIFF") {
-                    let _ = crate::audio_decode::prepare_named_audio(resource.bytes.clone(), &resource.name);
-                }
+fn run_read(job: Job) {
+    if job.result.strong_count() == 0 { return; }
+    let name = match &job.request {
+        AheadRequest::Named(name) => Some(name.clone()),
+        AheadRequest::M2Spec(spec) => resolve_m2_name(&job.resources, spec),
+    };
+    if job.result.strong_count() == 0 { return; }
+    let resource = name.and_then(|name| read_optional(&job.resources, &name, job.limit).ok()?.0);
+    let audio = resource.as_ref().filter(|resource| {
+        resource.bytes.starts_with(b"OggS") || resource.bytes.starts_with(b"RIFF")
+    }).map(|resource| (Arc::downgrade(&resource.bytes), resource.name.clone()));
+    if let Some(result) = job.result.upgrade() && let Ok(mut slot) = result.lock() {
+        *slot = ReadResult::Done(resource);
+    }
+    if let Some((bytes, name)) = audio {
+        // Publish the read result immediately. Audio warming is opportunistic
+        // decode work below ahead reads and demand work in the shared queue.
+        let _ = resource_workers::submit(Priority::Prefetch, (bytes, name, job.result), |(bytes, name, owner)| {
+            if owner.strong_count() != 0 && let Some(bytes) = bytes.upgrade() {
+                let _ = crate::audio_decode::prepare_named_audio(bytes, &name);
             }
-            if let Some(result) = job.result.upgrade() && let Ok(mut slot) = result.lock() {
-                *slot = ReadResult::Done(resource);
-            }
-        }
-    }).ok()?;
-    Some(sender)
+        });
+    }
 }
 
 /// Resolve only the immutable profile selection required to name the PSZ.
@@ -205,8 +203,9 @@ fn resolve_m2_name(resources: &ResourceIndex, spec: &[u8]) -> Option<String> {
     let read = |category: &[u8], name: &[u8]| -> Option<Vec<u8>> {
         let name=String::from_utf8(crate::cp932_to_utf8(name)).ok()?;
         for name in resources.category_names(category,&name).ok()? {
-            let Some(candidate)=resources.resolve_mode_candidate(&name,ResourceMode::LooseFirst).ok()? else { continue; };
-            return resources.read_candidate_bounded(candidate,MAX_CONFIG).ok()?;
+            let Some(bytes) = resources.read_mode_bounded(&name, ResourceMode::LooseFirst, MAX_CONFIG).ok()?
+                else { continue; };
+            return bytes.ok()?;
         }
         None
     };
@@ -255,8 +254,8 @@ mod tests {
             if cache.cached("voice.ogg").is_some() { break; }
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        assert_eq!(cache.cached("pic.hg3").unwrap().bytes,b"prepared image");
-        assert_eq!(cache.cached("voice.ogg").unwrap().bytes,b"prepared audio");
+        assert_eq!(cache.cached("pic.hg3").unwrap().bytes.as_slice(), b"prepared image");
+        assert_eq!(cache.cached("voice.ogg").unwrap().bytes.as_slice(), b"prepared audio");
         cache.update(&resources,&[]);
         assert_eq!(cache.len(),0);
         assert!(cache.cached("voice.ogg").is_none());
@@ -296,7 +295,7 @@ mod tests {
         let mut cache = ReadAhead::default();
         cache.update(&resources,&["huge.bin".into()]);
         assert_eq!(cache.len(),0);
-        assert!(cache.worker.is_none());
+        assert!(cache.index.is_none());
         assert!(cache.drain_notes().contains(&"byte-budget"));
         std::fs::remove_dir_all(root).unwrap();
     }

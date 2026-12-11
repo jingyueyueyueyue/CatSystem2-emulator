@@ -1,8 +1,15 @@
 //! FES background and character gallery tables.
 use super::*;
+use crate::image_manager::GalleryImageLoad;
+use cs2_renderer::FramePixelIdentity;
 use cs2_runtime::resource_router::ResourceMode;
+use std::{collections::VecDeque, task::Poll};
 
 const NEUTRAL_TONE: [i32; 3] = [100; 3];
+const MAX_GALLERY_LOADS: usize = 8;
+const MAX_TONED_FRAMES: usize = 16;
+const MAX_TONED_BYTES: usize = 16 * 1024 * 1024;
+type Bank = (u32, Vec<u8>, i32);
 
 #[derive(
     Clone, Default, cs2_runtime::graph_serde::Serialize, cs2_runtime::graph_serde::Deserialize,
@@ -21,6 +28,80 @@ pub(super) struct TableCache {
     backgrounds: BTreeMap<String, Option<BackgroundTable>>,
     tones: BTreeMap<String, Option<ToneTable>>,
     characters: BTreeMap<String, Option<CharacterTable>>,
+    pending: BTreeMap<Bank, GalleryImageLoad>,
+    toned_frames: VecDeque<TonedFrame>,
+    toned_bytes: usize,
+    host_tone_budget: Option<usize>,
+}
+
+struct TonedFrame {
+    source: FramePixelIdentity,
+    composite: Option<(String, RgbaFrame)>,
+    tone: [i32; 3],
+    frame: RgbaFrame,
+}
+
+impl TonedFrame {
+    fn bytes(&self) -> usize {
+        self.frame.pixels().len()
+            + self.composite.as_ref().map_or(0, |(_, source)| source.pixels().len())
+    }
+}
+
+impl TableCache {
+    pub(super) fn set_tone_budget(&mut self, bytes: usize) {
+        let budget = bytes.min(MAX_TONED_BYTES);
+        self.host_tone_budget = Some(budget);
+        self.trim_tones(budget, MAX_TONED_FRAMES);
+    }
+
+    fn trim_tones(&mut self, bytes: usize, entries: usize) {
+        while self.toned_frames.len() > entries || self.toned_bytes > bytes {
+            let Some(expired) = self.toned_frames.pop_front() else { break; };
+            self.toned_bytes -= expired.bytes();
+        }
+    }
+
+    pub(super) fn forget_owner(&mut self, owner: u32) {
+        self.pending.retain(|(id, _, _), _| *id != owner);
+    }
+
+    pub(super) fn forget_bank(&mut self, bank: &Bank) {
+        self.pending.remove(bank);
+    }
+
+    fn apply_character_tone(&mut self, plan: &str, image: RgbaFrame, tone: [i32; 3]) -> Result<RgbaFrame> {
+        if tone == NEUTRAL_TONE {
+            return Ok(image);
+        }
+        if let Some(index) = self.toned_frames.iter().position(|entry|
+            entry.tone == tone && entry.frame.dimensions() == image.dimensions()
+                && (entry.source.matches(&image) || entry.composite.as_ref()
+                    .is_some_and(|(cached_plan, source)| cached_plan == plan && source.pixels() == image.pixels())))
+            && let Some(mut entry) = self.toned_frames.remove(index)
+        {
+            entry.source = image.pixel_identity();
+            let frame = entry.frame.clone().with_raw_metadata(image.metadata());
+            self.toned_frames.push_back(entry);
+            return Ok(frame);
+        }
+
+        let source = image.pixel_identity();
+        // Composing layered plans produces a new pixel allocation even when
+        // all the layers are unchanged. Retain source pixels within the same
+        // budget to verify these hits without recomputing the tint.
+        let composite = plan.contains(',').then(|| (plan.to_owned(), image.clone()));
+        let frame = apply_tone(image, tone)?;
+        let entry = TonedFrame { source, composite, tone, frame: frame.clone() };
+        let bytes = entry.bytes();
+        let budget = self.host_tone_budget.unwrap_or(MAX_TONED_BYTES);
+        if bytes <= budget && budget != 0 {
+            self.trim_tones(budget - bytes, MAX_TONED_FRAMES - 1);
+            self.toned_bytes += bytes;
+            self.toned_frames.push_back(entry);
+        }
+        Ok(frame)
+    }
 }
 
 pub(super) fn is_gallery_kind(kind: &[u8]) -> bool {
@@ -465,7 +546,28 @@ impl TextTable {
 
 #[cfg(test)]
 mod text_table_tests {
-    use super::{CharacterTable, TextTable};
+    use super::{CharacterTable, TableCache, TextTable};
+    use cs2_renderer::RgbaFrame;
+
+    #[test]
+    fn gallery_tone_cache_proves_composite_pixels_and_preserves_current_metadata() -> anyhow::Result<()> {
+        let mut cache = TableCache::default();
+        let image = |red| RgbaFrame::from_rgba8(1, 1, vec![red, 50, 25, 128]);
+        let plan = "sprite,1,2";
+        let tone = [150, 100, 0];
+        let first = cache.apply_character_tone(plan, image(80)?, tone)?;
+        let input = image(80)?;
+        let mut metadata = input.metadata();
+        metadata.base = [3, 4];
+        let repeated = cache.apply_character_tone(plan, input.with_raw_metadata(metadata), tone)?;
+        assert!(first.pixel_identity().matches(&repeated));
+        assert_eq!(repeated.metadata(), metadata);
+        assert_eq!(repeated.pixels(), &[120, 50, 0, 128]);
+        let changed = cache.apply_character_tone(plan, image(90)?, tone)?;
+        assert_eq!(changed.pixels(), &[135, 50, 0, 128]);
+        assert!(!first.pixel_identity().matches(&changed));
+        Ok(())
+    }
 
     #[test]
     fn text_table_uses_unsigned_indices_and_composes_image_selectors() {
@@ -503,59 +605,73 @@ pub(super) fn update_characters(
     host: &mut LoggingHost<'_>,
     view: &FesTaskView,
     runtime: &mut FesRuntime,
-) -> Result<()> {
+) -> Result<bool> {
     let objects = &host.data_services.tasks.fes.platform.objects;
     let pending: Vec<_> = objects
-        .iter()
-        .filter(|((owner, _, _), binding)| *owner == view.id && binding.gallery.dirty)
-        .map(|(identity, binding)| {
-            (
-                identity.clone(),
-                binding.key.clone(),
-                binding.gallery.image_plan.clone(),
-                binding.gallery.tone.unwrap_or(NEUTRAL_TONE),
-                binding.gallery.base_option.clone(),
-            )
+        .range((view.id, Vec::new(), i32::MIN)..)
+        .take_while(|((owner, _, _), _)| *owner == view.id)
+        .filter_map(|(identity, binding)| {
+            let gallery = &binding.gallery;
+            let plan = gallery.image_plan.as_ref().filter(|_| gallery.dirty)?;
+            Some((
+                identity.clone(), binding.key.clone(), plan.clone(),
+                gallery.tone.unwrap_or(NEUTRAL_TONE), gallery.base_option.first().copied(),
+            ))
         })
         .collect();
+    let mut ready = true;
     for (identity, key, plan, tone, base_option) in pending {
-        let Some(plan) = plan else {
-            continue;
-        };
-        let mut image = None;
-        for name in host.resources.category_names(b"image", &plan)? {
-            if let Some(frame) = host.load_managed_image_plan(&name, false)? {
-                image = Some(apply_tone(frame, tone)?);
-                break;
+        let asynchronous = host.async_gallery_images();
+        let loads = &mut host.data_services.tasks.fes.platform.gallery_tables.pending;
+        let active = loads.remove(&identity).filter(|active| active.plan == plan);
+        let image = if asynchronous && (active.is_some() || loads.len() < MAX_GALLERY_LOADS) {
+            let mut active = match active {
+                Some(active) => active,
+                None => GalleryImageLoad::new(host.resources, &plan)?,
+            };
+            match host.poll_gallery_image(&mut active)? {
+                Poll::Ready(image) => image,
+                Poll::Pending => {
+                    host.data_services.tasks.fes.platform.gallery_tables.pending.insert(identity, active);
+                    ready = false;
+                    continue;
+                }
             }
-        }
+        } else {
+            let mut image = None;
+            for name in host.resources.category_names(b"image", &plan)? {
+                image = host.load_managed_image_plan(&name, false)?;
+                if image.is_some() {
+                    break;
+                }
+            }
+            image
+        };
+        let platform = &mut host.data_services.tasks.fes.platform;
         let layer = runtime
             .media
             .get_mut(&key)
             .context("FES character image has no media binding")?;
-        layer.file = Some(plan);
-        layer.image = None;
-        if let Some(mut image) = image {
+        if let Some(image) = image {
+            let image = platform.gallery_tables.apply_character_tone(&plan, image, tone)?;
             let mut metadata = image.metadata();
-            match base_option.first() {
+            match base_option {
                 Some(b's') => metadata.base = [metadata.canvas_size[0] as i32 / 2, 0],
                 Some(b'c') => metadata.base = metadata.canvas_size.map(|extent| extent as i32 / 2),
                 _ => {}
             }
-            image = image.with_raw_metadata(metadata);
-            crate::fes_media::install_ordinary_frame(layer, image);
+            crate::fes_media::install_ordinary_frame(layer, image.with_raw_metadata(metadata));
+            layer.file = Some(plan);
+        } else if layer.image.is_none() {
+            layer.file = Some(plan);
         }
-        host.data_services
-            .tasks
-            .fes
-            .platform
-            .objects
+        platform.objects
             .get_mut(&identity)
             .context("FES character bank disappeared during loading")?
             .gallery
             .dirty = false;
     }
-    Ok(())
+    Ok(ready)
 }
 
 pub(in crate) fn apply_tone(image: RgbaFrame, tone: [i32; 3]) -> Result<RgbaFrame> {

@@ -1,5 +1,5 @@
 use super::{MAX_PCM, error};
-use cs2_formats::{AudioMetadata, OggVorbis};
+use cs2_formats::AudioMetadata;
 use cs2_runtime::RuntimeError;
 use lewton::audio::{PreviousWindowRight, read_audio_packet_generic};
 use lewton::header::{IdentHeader, SetupHeader};
@@ -26,20 +26,17 @@ impl From<RuntimeError> for DecodeError {
 }
 
 pub(super) fn decode(encoded: &[u8]) -> Result<(AudioMetadata, Vec<i16>), DecodeError> {
-    // Retain full validation, including archives that end at a completed
-    // page without the Ogg end-of-stream flag.
-    let metadata = OggVorbis::metadata_at_entry_boundary(encoded)
-        .map_err(|cause| error(format!("probe Ogg/Vorbis: {cause}")))?;
     if encoded.len() >= MIN_PARALLEL_BYTES {
         let lanes = thread::available_parallelism().map_or(1, |threads| threads.get().min(3));
         if lanes > 1
-            && let Some(samples) = decode_parallel(encoded, lanes)?
+            && let Some(decoded) = decode_parallel(encoded, lanes)?
         {
-            return Ok((metadata, samples));
+            return Ok(decoded);
         }
     }
     let mut stream = OggStreamReader::new(Cursor::new(encoded))
         .map_err(|cause| error(format!("open Ogg/Vorbis decoder: {cause}")))?;
+    let metadata = metadata(&stream.ident_hdr)?;
     let mut samples = Vec::new();
     while let Some(packet) = stream.read_dec_packet_itl().map_err(packet_error)? {
         append_samples(&mut samples, &packet)?;
@@ -47,10 +44,25 @@ pub(super) fn decode(encoded: &[u8]) -> Result<(AudioMetadata, Vec<i16>), Decode
     Ok((metadata, samples))
 }
 
-fn decode_parallel(encoded: &[u8], lanes: usize) -> Result<Option<Vec<i16>>, DecodeError> {
+pub(super) fn metadata(ident: &IdentHeader) -> Result<AudioMetadata, RuntimeError> {
+    let sample_rate = ident.audio_sample_rate;
+    let channels = ident.audio_channels;
+    if sample_rate == 0 || !matches!(channels, 1 | 2) {
+        return Err(error(format!(
+            "probe Ogg/Vorbis: invalid Vorbis stream metadata: {sample_rate} Hz, {channels} channels"
+        )));
+    }
+    Ok(AudioMetadata { sample_rate, channels })
+}
+
+fn decode_parallel(
+    encoded: &[u8],
+    lanes: usize,
+) -> Result<Option<(AudioMetadata, Vec<i16>)>, DecodeError> {
     let mut reader = PacketReader::new(Cursor::new(encoded));
     let ((ident, _, setup), _) = read_headers(&mut reader)
         .map_err(|cause| error(format!("open Ogg/Vorbis decoder: {cause}")))?;
+    let metadata = metadata(&ident)?;
     let mut packets = Vec::new();
     while let Some(packet) = reader.read_packet().map_err(packet_error)? {
         if packets.len() == MAX_PARALLEL_PACKETS {
@@ -76,7 +88,8 @@ fn decode_parallel(encoded: &[u8], lanes: usize) -> Result<Option<Vec<i16>>, Dec
         }
     }
     if starts.len() == 1 {
-        return Ok(None);
+        let samples = decode_range(&ident, &setup, None, &packets, &AtomicUsize::new(0))?;
+        return Ok(Some((metadata, samples)));
     }
     starts.push(packets.len());
 
@@ -115,7 +128,7 @@ fn decode_parallel(encoded: &[u8], lanes: usize) -> Result<Option<Vec<i16>>, Dec
         for mut piece in pieces {
             result.append(&mut piece);
         }
-        Ok(Some(result))
+        Ok(Some((metadata, result)))
     })
 }
 

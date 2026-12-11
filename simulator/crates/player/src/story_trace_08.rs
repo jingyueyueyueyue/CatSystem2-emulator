@@ -459,7 +459,7 @@ pub(super) fn observe(player: &HeadlessPlayer, frame: u64) -> Option<(&'static s
         return None;
     }
     let document = FesDocument::parse(&bytes).ok()?;
-    (tasks.fes.runtime(owner)?.document == document).then_some(("eyecatch", owner))
+    (*tasks.fes.runtime(owner)?.document == document).then_some(("eyecatch", owner))
 }
 
 fn settled_poll(

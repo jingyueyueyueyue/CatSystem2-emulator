@@ -49,6 +49,27 @@ fn invalid(message: &'static str) -> ScriptError {
 }
 
 impl Vm {
+    /// Validate the current native instruction of a suspended host operation.
+    /// Reading its operands leaves the saved VM stack untouched.
+    pub fn retry_native_position(&self, index: u32) -> Option<usize> {
+        if self.native_arguments.is_some() { return None; }
+        let instruction = self.program()?.instruction_at(self.instruction_pointer)?;
+        if instruction.opcode != super::NATIVE_CALL_OPCODE { return None; }
+        let mut stack = self.sp;
+        let mut operand = |value: super::Operand| {
+            let raw = if value.flags.from_stack() {
+                stack = stack.checked_sub(4)?;
+                self.read_local_u32(stack).ok()?
+            } else {
+                value.payload
+            };
+            self.resolve_value(value, raw).ok()
+        };
+        if operand(instruction.operands[0])? != index { return None; }
+        let args = operand(instruction.operands[1])? as usize;
+        (stack.checked_sub(self.frame_top)? >= args).then_some(instruction.offset)
+    }
+
     fn capture_execution(&self, external_id: usize) -> Result<VmExecutionSnapshot> {
         if self.native_arguments.is_some() {
             return Err(invalid("cannot snapshot a VM inside an active native callback"));
@@ -151,7 +172,6 @@ impl VmExecutionSnapshot {
         if let Some(receiver) = vm.control.receiver {
             vm.read(receiver, 16)?;
         }
-        vm.sync_stack_view();
         Ok(vm)
     }
 }

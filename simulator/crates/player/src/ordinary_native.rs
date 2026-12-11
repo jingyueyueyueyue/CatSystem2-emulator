@@ -1,6 +1,7 @@
 //! Persistent ordinary-table objects. All allocations use LoggingHost's
 //! existing shared counter; these handles are never host or VM pointers.
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use cs2_formats::CssFile;
 use cs2_runtime::{NativeSequence, ResourceIndex, RuntimeError, native_image_metadata};
@@ -15,7 +16,7 @@ const MAX_LIVE_IMAGE_BYTES: usize = 256 * 1024 * 1024;
 #[derive(Debug, Clone, Default)]
 pub(super) struct OrdinaryNativeServices {
     sequences: BTreeMap<u32, NativeSequence>,
-    image_data: BTreeMap<u32, Vec<u8>>,
+    image_data: BTreeMap<u32, Arc<Vec<u8>>>,
     image_bytes: usize,
     pair_tables: BTreeMap<u32, GroupPairs>,
     preloads: super::resource_preload::ResourcePreloads,
@@ -27,9 +28,15 @@ pub(super) struct OrdinaryNativeServices {
 
 pub(super) struct PreparedOrdinaryData {
     sequences: BTreeMap<u32, NativeSequence>,
-    image_data: BTreeMap<u32, Vec<u8>>,
+    image_data: BTreeMap<u32, Arc<Vec<u8>>>,
     image_bytes: usize,
     pair_tables: BTreeMap<u32, GroupPairs>,
+}
+
+impl PreparedOrdinaryData {
+    pub(super) fn shared_raw_image(&self, handle: u32) -> Option<Arc<Vec<u8>>> {
+        self.image_data.get(&handle).cloned()
+    }
 }
 
 impl OrdinaryNativeServices {
@@ -42,7 +49,7 @@ impl OrdinaryNativeServices {
     }
 
     pub(super) fn raw_image_snapshots(&self) -> BTreeMap<u32, Vec<u8>> {
-        self.image_data.clone()
+        self.image_data.iter().map(|(&handle, bytes)| (handle, bytes.as_ref().clone())).collect()
     }
 
     pub(super) fn pair_snapshots(&self) -> BTreeMap<u32, cs2_script::data_snapshot::PairTableSnapshot> {
@@ -53,7 +60,8 @@ impl OrdinaryNativeServices {
         let sequences = saved.sequences.iter().map(|(&handle, sequence)|
             Ok((handle, NativeSequence::from_snapshot(sequence)?))).collect::<Result<_>>()?;
         Ok(PreparedOrdinaryData {
-            sequences, image_data: saved.raw_images.clone(),
+            sequences, image_data: saved.raw_images.iter().map(|(&handle, bytes)|
+                (handle, Arc::new(bytes.clone()))).collect(),
             image_bytes: saved.raw_images.values().map(Vec::len).sum(),
             pair_tables: saved.pair_tables.iter().map(|(&handle, table)|
                 (handle, GroupPairs::from_snapshot(table))).collect(),
@@ -67,6 +75,10 @@ impl OrdinaryNativeServices {
         self.pair_tables = prepared.pair_tables;
     }
     pub(super) fn raw_image(&self, handle: u32) -> Result<Vec<u8>> {
+        Ok(self.shared_raw_image(handle)?.as_ref().clone())
+    }
+
+    pub(super) fn shared_raw_image(&self, handle: u32) -> Result<Arc<Vec<u8>>> {
         self.image_data
             .get(&handle)
             .cloned()
@@ -97,7 +109,7 @@ impl OrdinaryNativeServices {
                     Err(error) => return Err(error),
                 }
                 vm.write(output, &[0; 36])?;
-                let bytes = self.raw_image(handle)?;
+                let bytes = self.shared_raw_image(handle)?;
                 if !bytes.starts_with(b"HG-3") && !bytes.starts_with(b"HG-2") {
                     return Err(native_state_error("native 431 aggregate metadata requires verified HG input"));
                 }
@@ -194,7 +206,7 @@ impl OrdinaryNativeServices {
                         native_state_error("native 365 live image data exceeds 256 MiB")
                     })?;
                 let handle = self.allocate(next_handle)?;
-                self.image_data.insert(handle, bytes);
+                self.image_data.insert(handle, Arc::new(bytes));
                 self.image_bytes = total;
                 Ok(NativeReturn::Value(handle))
             }
@@ -386,8 +398,26 @@ impl OrdinaryNativeServices {
 
     pub(super) fn predecode_image(&mut self, bytes: &[u8]) { self.preloads.predecode_image(bytes); }
 
-    pub(super) fn image_predecode_snapshot(&self) -> Vec<(std::sync::Arc<[u8]>, cs2_renderer::RgbaFrame)> {
+    pub(super) fn preload_fes_image(&mut self, request: super::resource_preload::FesPreloadRequest, resources: &ResourceIndex) -> bool {
+        self.preloads.preload_fes_image(request, resources)
+    }
+
+    pub(super) fn drain_fes_preload_diagnostics(&mut self) -> Vec<(u32, cs2_runtime::compatibility_policy::CompatibilityDiagnostic)> {
+        self.preloads.drain_fes_preload_diagnostics()
+    }
+
+    pub(super) fn enable_async_preloads(&mut self) { self.preloads.enable_async(); }
+
+    pub(super) fn set_preload_budgets(&mut self, explicit: usize, fes_images: usize, images: usize, ahead: usize, models: usize) {
+        self.preloads.set_host_budgets(explicit, fes_images, images, ahead, models);
+    }
+
+    pub(super) fn image_predecode_snapshot(&self) -> Vec<crate::resource_preload::WarmFrame> {
         self.preloads.image_predecode_snapshot()
+    }
+
+    pub(super) fn image_ahead_snapshot(&self) -> Vec<crate::resource_preload::PreparedRead> {
+        self.preloads.image_ahead_snapshot()
     }
 
     pub(super) fn take_predecoded_image(&mut self, bytes: &[u8], id: u32) -> Option<cs2_renderer::RgbaFrame> {

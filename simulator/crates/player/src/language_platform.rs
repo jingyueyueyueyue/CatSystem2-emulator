@@ -1,6 +1,6 @@
-//! Resource-backed language tables and in-place FES image refresh.
+//! Resource-backed language tables.
 //!
-//! Window/menu, current CST text, button-region and task-specific configuration
+//! Window/menu, current CST text and task-specific configuration
 //! effects are explicit adapters. Missing effects retain their pending request.
 
 use std::collections::BTreeMap;
@@ -11,27 +11,22 @@ use cs2_runtime::language::{LanguageChangeRequest, LanguageState, LanguageTarget
 use cs2_runtime::resource_router::{GameLanguage, ResourceMode};
 use cs2_runtime::{ResourceIndex, ResourceLocation, RuntimeError};
 
-use super::{HeadlessPlayer, load_fes_media_image};
+use super::HeadlessPlayer;
 
 const MAX_TABLE_BYTES: u64 = 64 * 1024 * 1024;
 
 pub(super) type InterfaceRefresh = fn(&mut HeadlessPlayer) -> Result<()>;
 pub(super) type TextRefresh = fn(&mut HeadlessPlayer, LanguageTarget) -> Result<()>;
-pub(super) type ButtonRefresh = fn(&mut HeadlessPlayer, &str) -> Result<()>;
 pub(super) type ConfigurationRefresh = fn(&mut HeadlessPlayer) -> Result<bool>;
-pub(super) type ResourceName = fn(&[u8]) -> Result<String>;
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct LanguagePlatformState {
     configuration: TableConfiguration,
     tables: BTreeMap<u32, BTreeMap<Vec<u16>, Vec<u16>>>,
-    media: BTreeMap<String, MediaSource>,
     prepared_request: Option<(LanguageChangeRequest, LanguageState)>,
     pub(super) interface_refresh: Option<InterfaceRefresh>,
     pub(super) text_refresh: Option<TextRefresh>,
-    pub(super) button_refresh: Option<ButtonRefresh>,
     pub(super) configuration_refresh: Option<ConfigurationRefresh>,
-    pub(super) resource_name: Option<ResourceName>,
     pub(super) adapters: super::language_adapters::LanguageAdapterState,
 }
 
@@ -40,12 +35,6 @@ struct TableConfiguration {
     prefixes: Vec<Vec<u16>>,
     game_table: Vec<u16>,
     title: Option<Vec<u16>>,
-}
-
-#[derive(Debug, Clone)]
-struct MediaSource {
-    requested: String,
-    resolved: String,
 }
 
 impl LanguagePlatformState {
@@ -58,7 +47,7 @@ impl LanguagePlatformState {
     }
 
     pub(crate) fn graph_has_continuation(&self) -> bool {
-        self.prepared_request.is_some() || !self.media.is_empty()
+        self.prepared_request.is_some()
             || self.adapters.has_configuration_continuation()
     }
 }
@@ -146,7 +135,6 @@ impl HeadlessPlayer {
         {
             return self.finish_language_configuration();
         }
-        self.refresh_language_media()?;
         loop {
             let request = self
                 .data_services
@@ -188,13 +176,7 @@ impl HeadlessPlayer {
                 LanguageTarget::MainText | LanguageTarget::Subtitle => {
                     if let Some(refresh) = self.data_services.language.platform.text_refresh {
                         refresh(self, request.target)?;
-                    } else if self.cst.is_some()
-                        || self.fes.as_ref().is_some_and(|fes| {
-                            fes.media.values().any(|layer| {
-                                matches!(layer.kind.as_str(), "STRING" | "STRING8" | "NOVEL")
-                            })
-                        })
-                    {
+                    } else if self.cst.is_some() {
                         bail!(
                             "text language request retained: current text refresh adapter is absent"
                         );
@@ -252,111 +234,10 @@ impl HeadlessPlayer {
         self.data_services.language.platform.text_refresh = Some(callback);
     }
 
-    pub(super) fn set_language_button_refresh(&mut self, callback: ButtonRefresh) {
-        self.data_services.language.platform.button_refresh = Some(callback);
-    }
-
     /// Callback owns complete tree traversal and resumable command-19 delivery;
     /// use LanguageNativeServices::consume_configuration_change for its cursor.
     pub(super) fn set_language_configuration_refresh(&mut self, callback: ConfigurationRefresh) {
         self.data_services.language.platform.configuration_refresh = Some(callback);
-    }
-
-    pub(super) fn set_language_resource_name(&mut self, callback: ResourceName) {
-        self.data_services.language.platform.resource_name = Some(callback);
-    }
-
-    pub(super) fn refresh_language_media(&mut self) -> Result<()> {
-        let Some(fes) = &self.fes else {
-            self.data_services.language.platform.media.clear();
-            return Ok(());
-        };
-        let names: Vec<_> = fes.media.keys().cloned().collect();
-        self.data_services
-            .language
-            .platform
-            .media
-            .retain(|name, _| fes.media.contains_key(name));
-        for name in names {
-            let Some(layer) = self.fes.as_ref().and_then(|fes| fes.media.get(&name)) else {
-                continue;
-            };
-            if !matches!(layer.kind.as_str(), "IMAGE" | "BUTTON") {
-                continue;
-            }
-            let Some(current) = layer.file.as_ref() else {
-                continue;
-            };
-            let previous = self.data_services.language.platform.media.get(&name);
-            if current.is_empty() {
-                if let Some(previous) = previous {
-                    let old = previous.resolved.clone();
-                    if let Some(layer) = self.fes.as_mut().and_then(|fes| fes.media.get_mut(&name))
-                    {
-                        layer.file = Some(old);
-                    }
-                }
-                continue;
-            }
-            let requested = previous
-                .filter(|source| source.resolved == *current)
-                .map(|source| source.requested.clone())
-                .unwrap_or_else(|| current.clone());
-            let expanded = self
-                .data_services
-                .language
-                .languages
-                .expand_image(requested.as_bytes())?;
-            let resolved = match self.data_services.language.platform.resource_name {
-                _ if expanded == requested.as_bytes() => requested.clone(),
-                Some(convert) => convert(&expanded)?,
-                None if expanded.is_ascii() => String::from_utf8(expanded)
-                    .context("ASCII FES language resource name is invalid")?,
-                None => {
-                    bail!("FES language resource bytes need an explicit filename encoding adapter")
-                }
-            };
-            let changed = *current != resolved;
-            if changed {
-                let button = layer.kind == "BUTTON";
-                let button_refresh = self.data_services.language.platform.button_refresh;
-                if button && button_refresh.is_none() {
-                    bail!(
-                        "FES BUTTON {name:?} language source retained: input-region refresh adapter is absent"
-                    );
-                }
-                let mut replacement = layer.clone();
-                replacement.file = Some(resolved.clone());
-                load_fes_media_image(&mut replacement, &self.scan.resources)
-                    .with_context(|| format!("reload FES language image {name:?}"))?;
-                // Commit pixels and source in the existing wrapper. Animation,
-                // position, selected frame, visibility and object identity remain.
-                let old = self
-                    .fes
-                    .as_mut()
-                    .and_then(|fes| fes.media.get_mut(&name))
-                    .context("FES language image disappeared during refresh")?;
-                std::mem::swap(old, &mut replacement);
-                if let Some(refresh) = button_refresh.filter(|_| button) {
-                    if let Err(error) = refresh(self, &name) {
-                        if let Some(old) =
-                            self.fes.as_mut().and_then(|fes| fes.media.get_mut(&name))
-                        {
-                            *old = replacement;
-                        }
-                        return Err(error);
-                    }
-                }
-            }
-            self.data_services.language.platform.media.insert(
-                name,
-                MediaSource {
-                    requested,
-                    resolved,
-                },
-            );
-        }
-        Ok(())
     }
 
     fn finish_language_configuration(&mut self) -> Result<bool> {

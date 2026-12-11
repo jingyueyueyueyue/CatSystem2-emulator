@@ -101,14 +101,14 @@ pub(crate) fn synchronize_motion_properties(
 /// never substitute an identity matrix or a 2D angle for those matrix words.
 pub(crate) fn prepare_motion_projection(
     host: &LoggingHost<'_>, view: &FesTaskView, runtime: &FesRuntime,
-    mut projection: FesTextProjection,
-) -> Result<FesTextProjection> {
+    projection: &FesTextProjection, mut options: ImageDrawOptions,
+) -> Result<(RgbaFrame, ImageDrawOptions)> {
     let Some(mut words) = host.data_services.fes_motion.text_properties(
         &host.data_services.fes_text, view.id, &projection.name, projection.bank,
-    )? else { return Ok(projection); };
+    )? else { return Ok((projection.frame.clone(), options)); };
     // An unreachable/hidden message still updates playback, but has no
     // submitted pixels to transform until it is bound and shown.
-    if view.list.is_none() || !projection.options.visible { return Ok(projection); }
+    if view.list.is_none() || !options.visible { return Ok((projection.frame.clone(), options)); }
     let bank = bank(&host.data_services.fes_text, view.id, &projection.name, projection.bank)?;
     if let Some(parent) = bank.parent_plane.as_ref().and_then(|name| runtime.planes.get(name)) {
         let (position, _) = parent_projection(Some(parent), is_canvas_parent(bank, runtime));
@@ -122,9 +122,9 @@ pub(crate) fn prepare_motion_projection(
     if plain {
         let xy = [0, 1].map(|axis| f32::from_bits(words[6 + axis]) - f32::from_bits(words[3 + axis]));
         if xy.iter().all(|&v| v.is_finite() && v == x86_integer(v) as f32) {
-            projection.options.position = Point::new(x86_integer(xy[0]), x86_integer(xy[1]));
-            projection.options.rotation_radians = 0.;
-            return Ok(projection);
+            options.position = Point::new(x86_integer(xy[0]), x86_integer(xy[1]));
+            options.rotation_radians = 0.;
+            return Ok((projection.frame.clone(), options));
         }
     }
     let binding = view.list.as_ref().context("STRING motion projection needs its real bound list")?;
@@ -135,10 +135,10 @@ pub(crate) fn prepare_motion_projection(
     }
     let (size, _) = bank.message.registered_geometry()
         .context("STRING motion projection has no submitted message geometry")?;
-    let mut options = ImageDrawOptions::new(Point::new(0, 0));
-    options.visible = projection.options.visible;
-    options.scale_x = size[0] as f32 / projection.frame.width().max(1) as f32;
-    options.scale_y = size[1] as f32 / projection.frame.height().max(1) as f32;
+    let mut draw = ImageDrawOptions::new(Point::new(0, 0));
+    draw.visible = options.visible;
+    draw.scale_x = size[0] as f32 / projection.frame.width().max(1) as f32;
+    draw.scale_y = size[1] as f32 / projection.frame.height().max(1) as f32;
     // RGB is already in render_bank's real submitted glyphs. Alpha stays on
     // the final list entry, including its documented integer mix lookup.
     words[28] = u32::MAX;
@@ -146,15 +146,54 @@ pub(crate) fn prepare_motion_projection(
     // as drawing depth. Motion word5 remains abstract base Z in the owner;
     // using that value here would clip half an X-rotated selection at Z=0.
     words[5] = (bank.priority as f32).to_bits();
-    let mut canvas = cs2_renderer::Canvas::new(list.size[0], list.size[1])?;
+    let buffers = &host.data_services.fes_text.motion_buffers;
+    let mut canvas = motion_canvas(&mut buffers.borrow_mut(), list.size)?;
     crate::plane_native::draw_fes_motion_frame(
-        &mut canvas, &projection.frame, &options, None, Some(&words), Some([0.; 2]),
+        &mut canvas, &projection.frame, &draw, None, Some(&words), Some([0.; 2]),
     )?;
-    projection.frame = canvas.try_into_frame()?;
     let mut projected = ImageDrawOptions::new(Point::new(0, 0));
-    projected.visible = projection.options.visible;
-    projected.opacity = projection.options.opacity;
-    projected.clip = projection.options.clip;
-    projection.options = projected;
-    Ok(projection)
+    projected.visible = options.visible;
+    projected.opacity = options.opacity;
+    projected.clip = options.clip;
+    let frame = canvas.try_into_frame()?;
+    let mut buffers = buffers.borrow_mut();
+    while buffers.len() >= 4 || buffers.iter().map(|frame| frame.pixels().len()).sum::<usize>()
+        + frame.pixels().len() > MAX_TEXT_BYTES
+    {
+        buffers.pop_front();
+    }
+    buffers.push_back(frame.clone());
+    Ok((frame, projected))
+}
+
+fn motion_canvas(buffers: &mut VecDeque<RgbaFrame>, size: [u32; 2]) -> Result<Canvas> {
+    for index in (0..buffers.len()).rev() {
+        if [buffers[index].width(), buffers[index].height()] != size { continue; }
+        let Some(frame) = buffers.remove(index) else { continue };
+        match frame.try_into_canvas() {
+            Ok(mut canvas) => {
+                canvas.clear(cs2_renderer::Color::rgba(0, 0, 0, 0));
+                return Ok(canvas);
+            }
+            Err(frame) => buffers.insert(index, frame),
+        }
+    }
+    Ok(Canvas::new(size[0], size[1])?)
+}
+
+#[test]
+fn motion_canvas_reuses_only_unpublished_pixels() -> Result<()> {
+    let frame = RgbaFrame::from_rgba8(2, 1, vec![255; 8])?;
+    let pixels = frame.pixels().as_ptr();
+    let mut buffers = VecDeque::from([frame.clone()]);
+    let separate = motion_canvas(&mut buffers, [2, 1])?;
+    assert_ne!(separate.pixels().as_ptr(), pixels);
+    assert_eq!(frame.pixels(), &[255; 8]);
+    drop(frame);
+
+    let reused = motion_canvas(&mut buffers, [2, 1])?;
+    assert_eq!(reused.pixels().as_ptr(), pixels);
+    assert_eq!(reused.pixels(), &[0; 8]);
+    assert!(buffers.is_empty());
+    Ok(())
 }

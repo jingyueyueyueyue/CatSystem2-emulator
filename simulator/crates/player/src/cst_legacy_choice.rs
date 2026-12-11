@@ -38,7 +38,7 @@ fn uses_legacy_select(program: &KcsProgram) -> bool {
     // The old sscript command map is initialized with PUSH map, key and
     // dispatch value, followed by native 517 (insert into integer map).
     // Reject programs with an initialized fselect command key anywhere.
-    if program.data.windows(b"fselect\0".len()).any(|key| key == b"fselect\0") {
+    if program.data().windows(b"fselect\0".len()).any(|key| key == b"fselect\0") {
         return false;
     }
     program.instructions.windows(4).any(|registration| {
@@ -51,7 +51,7 @@ fn uses_legacy_select(program: &KcsProgram) -> bool {
             return false;
         }
         let [key] = key.operands.as_slice() else { return false; };
-        key.flags.bits() == 3 && program.data.get(key.payload as usize..)
+        key.flags.bits() == 3 && program.data().get(key.payload as usize..)
             .is_some_and(|bytes| bytes.starts_with(b"select\0"))
     })
 }
@@ -116,9 +116,8 @@ mod tests {
         }
         let mut program = KcsProgram::from_code(&code, b"select\0".to_vec(), 1024).unwrap();
         assert!(uses_legacy_select(&program));
-        program.data.extend_from_slice(b"fselect\0");
-        assert!(!uses_legacy_select(&program));
-        program.data.truncate(b"select\0".len());
+        let with_fselect = KcsProgram::from_code(&code, b"select\0fselect\0".to_vec(), 1024).unwrap();
+        assert!(!uses_legacy_select(&with_fselect));
         program.instructions.pop();
         assert!(!uses_legacy_select(&program));
     }

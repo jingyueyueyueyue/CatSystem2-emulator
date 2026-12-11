@@ -178,10 +178,10 @@ impl LoggingHost<'_> {
             let end = tail.iter().position(|byte| *byte == 0)
                 .ok_or_else(|| native_state_error("movie load name is not terminated"))?;
             let name = self.decode_movie_name(&tail[..end])?;
-            self.load_movie_plane_name(target, if code == 43 { PlaneMovieKind::Movie }
+            let done = self.load_movie_plane_name(command, if code == 43 { PlaneMovieKind::Movie }
                 else { PlaneMovieKind::Effect }, &name, at)?;
             *output = 0;
-            return Ok(Some(consumed()));
+            return Ok(Some(TaskCommandOutcome { done, propagate: false }));
         }
         if matches!(code, 87 | 88) {
             let handle = self.media.movie_host.as_ref().map_or(0, |host|

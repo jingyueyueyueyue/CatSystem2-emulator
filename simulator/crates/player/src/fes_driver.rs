@@ -19,10 +19,14 @@ use cs2_script::{
     FesProgram, FesStep, SharedExternalStorage,
     scene::FesControlPosition,
 };
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::{cell::RefCell, sync::Arc};
+
+type EdenMessageProgram = (crate::resource_preload::ResourceStamp, Option<Arc<FesProgram>>);
 
 #[path = "fes_files.rs"]
 mod files;
+pub(super) use files::FesSaveCache;
 #[path = "fes_statement.rs"]
 mod statement;
 #[path = "fes_main_flow.rs"]
@@ -210,11 +214,21 @@ struct SystemBlockRequest {
     object: Option<FesDriverTarget>,
 }
 
+#[derive(Clone, Debug, Default)]
+struct ButtonDeclarations {
+    scanned: usize,
+    ends: Vec<(u64, usize)>,
+}
+
 #[derive(Clone, Debug, cs2_runtime::graph_serde::Serialize, cs2_runtime::graph_serde::Deserialize)]
 #[serde(crate = "cs2_runtime::graph_serde")]
 pub(crate) struct FesScriptDriver {
     pub(crate) interpreter: FesInterpreter,
     pub(crate) adapter: FesRuntimeAdapter,
+    #[serde(skip)]
+    button_declarations: RefCell<ButtonDeclarations>,
+    #[serde(skip)]
+    prefetch_lookahead: std::cell::RefCell<Option<((usize, usize, bool), std::sync::Arc<cs2_script::scene::FesStaticLookahead>)>>,
     #[serde(skip)]
     island_gbk_fes_source: bool,
     #[serde(skip)]
@@ -227,6 +241,8 @@ pub(crate) struct FesScriptDriver {
     pub(super) newton_message_fes_source: Option<bool>,
     #[serde(skip)]
     pub(super) sudden_message_fes_source: Option<bool>,
+    #[serde(skip)]
+    pub(super) eden_message_program: RefCell<Option<EdenMessageProgram>>,
     expression: ExpressionState,
     #[serde(skip)]
     external: SharedExternalStorage,
@@ -290,15 +306,22 @@ pub(crate) struct FesMediaNotificationScope {
 impl FesScriptDriver {
     pub(crate) fn new(document: &FesDocument) -> Result<Self> {
         let program = FesProgram::from_document(document)?;
+        Ok(Self::from_interpreter(FesInterpreter::new(program)?))
+    }
+
+    pub(super) fn from_interpreter(interpreter: FesInterpreter) -> Self {
         let mut driver = Self {
-            interpreter: FesInterpreter::new(program)?,
+            interpreter,
             adapter: FesRuntimeAdapter::new(),
+            button_declarations: Default::default(),
+            prefetch_lookahead: Default::default(),
             island_gbk_fes_source: false,
             rebellions_message_fes_source: false,
             bounded_message_fes_source: None,
             neko_message_fes_source: None,
             newton_message_fes_source: None,
             sudden_message_fes_source: None,
+            eden_message_program: RefCell::default(),
             expression: ExpressionState::default(),
             external: SharedExternalStorage::default(),
             inputs: VecDeque::new(),
@@ -332,7 +355,7 @@ impl FesScriptDriver {
         };
         // Zero is a completed child result. A fresh task has no such result.
         driver.set_child_exit_code(-1);
-        Ok(driver)
+        driver
     }
 
     pub(crate) fn is_island_gbk_fes_source(&self) -> bool {
@@ -365,7 +388,11 @@ impl FesScriptDriver {
     }
 
     pub(crate) fn set_named_value(&mut self, name: &str, index: i32, value: i32) {
-        self.interpreter.named.entry(name.to_owned()).or_default().insert(index, value);
+        if let Some(values) = self.interpreter.named.get_mut(name) {
+            values.insert(index, value);
+        } else {
+            self.interpreter.named.insert(name.to_owned(), BTreeMap::from([(index, value)]));
+        }
     }
 
     pub(crate) fn select_main_block(&mut self, name: &[u8]) -> bool {
@@ -573,6 +600,47 @@ impl FesScriptDriver {
     pub(crate) fn initialization_pending(&self) -> bool {
         self.interpreter.initialization_pending()
             || self.interpreter.pending().is_some_and(is_declaration)
+    }
+
+    pub(crate) fn prefetch_lookahead(&self) -> std::sync::Arc<cs2_script::scene::FesStaticLookahead> {
+        let (block, pc) = self.interpreter.position();
+        let cursor = (block, pc, self.interpreter.initialization_pending());
+        let mut cached = self.prefetch_lookahead.borrow_mut();
+        if let Some((previous, scan)) = &*cached && *previous == cursor {
+            return scan.clone();
+        }
+        let scan = std::sync::Arc::new(self.interpreter.static_lookahead(20));
+        *cached = Some((cursor, scan.clone()));
+        scan
+    }
+
+    pub(super) fn replace_loaded_program(&mut self, interpreter: FesInterpreter, adapter: FesRuntimeAdapter) {
+        self.interpreter = interpreter;
+        self.adapter = adapter;
+        *self.button_declarations.get_mut() = ButtonDeclarations::default();
+        *self.prefetch_lookahead.get_mut() = None;
+    }
+
+    pub(super) fn button_declaration(&self, ordinal: usize) -> Option<(usize, &[u8], i32)> {
+        let objects = &self.adapter.objects;
+        let mut index = self.button_declarations.borrow_mut();
+        // The adapter appends declarations. Released banks keep their ordinal.
+        if index.scanned < objects.len() {
+            let mut end = index.ends.last().map_or(0, |&(end, _)| end);
+            for (declaration, object) in objects.iter().enumerate().skip(index.scanned) {
+                if object.definition.kind_name == b"BUTTON" {
+                    end = end.saturating_add(object.definition.bank_count as u64);
+                    index.ends.push((end, declaration));
+                }
+            }
+            index.scanned = objects.len();
+        }
+        let ordinal = ordinal as u64;
+        let slot = index.ends.partition_point(|&(end, _)| end <= ordinal);
+        let &(_, declaration) = index.ends.get(slot)?;
+        let start = slot.checked_sub(1).map_or(0, |previous| index.ends[previous].0);
+        let name = objects[declaration].definition.name.as_slice();
+        Some((declaration, name, (ordinal - start) as i32))
     }
 
     /// Command 338 prepares declarations without entering START or changing
@@ -810,40 +878,36 @@ impl FesScriptDriver {
                     return Ok(FesDriverEffect::SharedStringWrite { destination, source });
                 }
             }
+            if matches!(self.interpreter.pending(), Some(FesEvent::Command(_))) {
+                let (line, mut parameters) = self.adapter.take_pending_inline_command(&mut self.interpreter)?;
+                let object_event = self.handler.as_ref()
+                    .filter(|handler| handler.phase != HandlerPhase::System
+                        || !handler.target.name.is_empty())
+                    .map(|handler| handler.target.clone());
+                if parameters.first().is_some_and(|word| word == b"@") {
+                    if let Some(target) = object_event.as_ref() {
+                        parameters[0] = target.parameter();
+                    } else {
+                        self.interpreter.eval_fallback(&line.bytes, &mut self.expression)?;
+                        continue;
+                    }
+                }
+                let command = FesDriverCommand {
+                    offset: line.offset,
+                    source: line.bytes,
+                    parameters,
+                    context: self.interpreter.context(&self.expression),
+                    object_event,
+                };
+                if let Some(effect) = self.command(command, frame)? {
+                    return Ok(effect);
+                }
+                continue;
+            }
             let event = self.interpreter.pending().cloned()
                 .ok_or_else(|| anyhow::anyhow!("FES interpreter reported an event without data"))?;
             let dispatch = self.adapter.dispatch_pending(&self.interpreter)?;
             match event {
-                FesEvent::Command(line) => {
-                    let (_, parameters) = self.adapter.take_command_with_parameters()
-                        .ok_or_else(|| anyhow::anyhow!("FES adapter lost its pending command"))?;
-                    let mut parameters = parameters
-                        .ok_or_else(|| anyhow::anyhow!("FES command has no structured parameters"))?;
-                    let object_event = self.handler.as_ref()
-                        .filter(|handler| handler.phase != HandlerPhase::System
-                            || !handler.target.name.is_empty())
-                        .map(|handler| handler.target.clone());
-                    if parameters.first().is_some_and(|word| word == b"@") {
-                        if let Some(target) = object_event.as_ref() {
-                            parameters[0] = target.parameter();
-                        } else {
-                            self.interpreter.resume();
-                            self.interpreter.eval_fallback(&line.bytes, &mut self.expression)?;
-                            continue;
-                        }
-                    }
-                    let command = FesDriverCommand {
-                        offset: line.offset,
-                        source: line.bytes,
-                        parameters,
-                        context: self.interpreter.context(&self.expression),
-                        object_event,
-                    };
-                    self.interpreter.resume();
-                    if let Some(effect) = self.command(command, frame)? {
-                        return Ok(effect);
-                    }
-                }
                 FesEvent::Wait(count) => return self.install_frame_wait(frame, count),
                 FesEvent::WaitFrame => {
                     return self.install_wait(FesDriverWait::Control {

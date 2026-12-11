@@ -26,14 +26,20 @@ impl ParticlePlugin {
 }
 
 impl PluginState {
+    #[cfg(test)]
     pub(crate) fn prepare(self, bytes: &[u8], count: u32, image_size: [f32; 2]) -> Result<ParticlePlugin> {
         let digest = super::super::particle_plugin_digest::sha256(bytes);
-        if digest != self.digest || image_size != self.image_size {
+        self.prepare_verified(bytes, &digest, count, image_size)
+    }
+
+    pub(crate) fn prepare_verified(self, bytes: &[u8], verified_digest: &str, count: u32, image_size: [f32; 2])
+        -> Result<ParticlePlugin> {
+        if verified_digest != self.digest || image_size != self.image_size {
             bail!("saved PPI source identity or texture extent changed");
         }
         // Recover the model from the same resource used by live loading, then
         // bind the saved state to it without running a start callback.
-        let mut plugin = ParticlePlugin::load(bytes, count, image_size, self.canvas)?;
+        let mut plugin = ParticlePlugin::load_with_digest(bytes, count, image_size, self.canvas, Some(self.digest))?;
         plugin.family.as_mut().context("saved PPI family absent")?
             .restore_checkpoint(count, image_size, self.family)?;
         plugin.source_position = self.source_position;

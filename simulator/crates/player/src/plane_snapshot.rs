@@ -204,6 +204,7 @@ impl HeadlessPlayer {
             Ok((id, restore_proxy_node(node)?))).collect::<HostResult<_>>()?;
         Ok(PreparedPlaneVisuals {
             services: PlaneServices { planes: s.planes, order: s.order,
+                order_scratch: Vec::new(),
                 order_depths: s.order_depths, order_index_valid: false, order_dirty: s.order_dirty,
                 grid_records: s.grid_records, histories: s.histories,
                 history_owners: s.history_owners, inert_media: s.inert_media, raster: s.raster,
@@ -242,7 +243,7 @@ fn restore_proxy_node(n: &wire::SceneNodeSnapshot) -> HostResult<SceneNode> {
         scale: n.scale_bits.map(f32::from_bits), color: n.color, overlay_color: n.overlay_color,
         visible: n.visible, initialized: n.initialized, fes_block_name: n.fes_block_name.clone(),
         fes_object_prefix: n.fes_object_prefix.clone(), fes_bank: n.fes_bank,
-        fes_parameters: n.fes_parameters.as_slice().try_into()? })
+        fes_parameters: std::sync::Arc::new(n.fes_parameters.as_slice().try_into()?) })
 }
 
 fn validate_meshes<'a>(s: &KxGraphSnapshot,

@@ -5,6 +5,7 @@ use cs2_script::{Host, KcsProgram, NativeReturn, Result, ScriptError, Step, Vm};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use cs2_runtime::graph_serde::{Deserialize, Serialize};
+use super::mt19937::Mt19937;
 
 #[path = "particle_vm_state.rs"]
 pub(crate) mod checkpoint;
@@ -128,8 +129,7 @@ mod allocation_loan_tests {
                 assert_eq!(actual.flags(), reference.flags());
                 assert_eq!(actual.parameters()?, reference.parameters()?);
                 assert_eq!(*actual_bytes.lock().unwrap(), *reference_bytes.lock().unwrap());
-                assert_eq!(actual_random.integer.words, reference_random.integer.words);
-                assert_eq!(actual_random.integer.cursor, reference_random.integer.cursor);
+                assert_eq!(actual_random.integer, reference_random.integer);
             }
         }
         Ok(())
@@ -147,7 +147,7 @@ impl ParticleProgram {
     }
 
     pub(super) fn from_program(program: KcsProgram) -> Result<Self> {
-        let storage = program.data.len().checked_add(program.stack_size);
+        let storage = program.data().len().checked_add(program.stack_size);
         if storage.is_none_or(|length| length > MAX_STORAGE) {
             return Err(invalid(0, "particle program storage exceeds 64 MiB"));
         }
@@ -399,45 +399,6 @@ impl ParticleRandomSource for ParticleRandom {
 
     fn next_float_bits(&mut self) -> u32 {
         ParticleRandom::next_float_bits(self)
-    }
-}
-
-#[derive(Clone, Debug)]
-struct Mt19937 {
-    words: [u32; 624],
-    cursor: usize,
-}
-
-impl Mt19937 {
-    fn seeded(mut seed: u32) -> Self {
-        let words = std::array::from_fn(|_| {
-            let upper = seed & 0xffff_0000;
-            seed = seed.wrapping_mul(69_069).wrapping_add(1);
-            let word = upper | (seed >> 16);
-            seed = seed.wrapping_mul(69_069).wrapping_add(1);
-            word
-        });
-        Self { words, cursor: 624 }
-    }
-
-    fn next(&mut self) -> u32 {
-        if self.cursor == self.words.len() {
-            for index in 0..624 {
-                let adjacent = if index == 623 { 0 } else { index + 1 };
-                let remote = if index < 227 { index + 397 } else { index - 227 };
-                let joined = (self.words[index] & 0x8000_0000)
-                    | (self.words[adjacent] & 0x7fff_ffff);
-                let odd = 0_u32.wrapping_sub(joined & 1);
-                self.words[index] = self.words[remote] ^ (joined >> 1) ^ (odd & 0x9908_b0df);
-            }
-            self.cursor = 0;
-        }
-        let mut word = self.words[self.cursor];
-        self.cursor += 1;
-        word ^= word >> 11;
-        word ^= (word << 7) & 0x9d2c_5680;
-        word ^= (word << 15) & 0xefc6_0000;
-        word ^ (word >> 18)
     }
 }
 

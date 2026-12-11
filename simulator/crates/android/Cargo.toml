@@ -11,6 +11,7 @@ crate-type = ["cdylib"]
 [features]
 default = []
 diagnostics = ["cs2-player-core/diagnostics"]
+perf-allocations = ["cs2-player-core/perf-allocations"]
 
 [dependencies]
 cs2-player-core = { path = "../player" }

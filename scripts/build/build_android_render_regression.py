@@ -1,4 +1,4 @@
-"""Build paired Android renderer APKs with one Java host and one media payload.
+"""Build paired Android renderer APKs with compatible hosts and one media payload.
 
 This focused performance workflow reuses FFmpeg libraries and their notices
 from an existing APK. Rust and the JNI bridge are rebuilt for each source tree.
@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 from datetime import datetime
@@ -18,8 +19,9 @@ from zipfile import ZipFile
 from android_workspace import (
     ANDROID_LOCAL_FILES, ROOT, ascii_path, default_sdk, gradle_wrapper_command,
 )
+from generate_android_host_contract import fnv
 
-def package_shiori(args: argparse.Namespace, native_apk: Path) -> Path:
+def package_shiori(args: argparse.Namespace, native_apk: Path, host: Path | None = None) -> Path:
     project = args.cache / "shiori"
     if not project.exists():
         shutil.copytree(args.shiori_host, project, ignore=shutil.ignore_patterns(
@@ -39,6 +41,9 @@ def package_shiori(args: argparse.Namespace, native_apk: Path) -> Path:
         end = source.index("/>", start)
         activity = source[start:end].replace('android:exported="false"', 'android:exported="true"')
         manifest.write_text(source[:start] + activity + source[end:], encoding="utf-8")
+    if host is not None:
+        shutil.copy2(host / "app/src/main/java/org/catsystem2/player/HostWire.java",
+                     project / "engine-cs2/src/main/java/org/catsystem2/player/HostWire.java")
     payload = project / "engine-cs2/src/main/jniLibs/arm64-v8a"
     with ZipFile(native_apk) as apk:
         for name in ("libcs2_android.so", "libcs2_android_bridge.so"):
@@ -65,12 +70,6 @@ def build(args: argparse.Namespace) -> None:
         raise ValueError("--cargo-target must resolve to an ASCII directory")
     staging = args.cache.resolve() / "paired-apk"
     staging.mkdir(parents=True, exist_ok=True)
-    project = staging / "project"
-    if not project.exists():
-        shutil.copytree(ROOT / "simulator/android", project,
-                        ignore=shutil.ignore_patterns(*ANDROID_LOCAL_FILES))
-    # All variants must use the host copy established by this invocation's
-    # first build; refresh it by selecting a new cache for a new comparison.
     media = staging / "media-libs"
     notices = staging / "media-notices"
     media.mkdir(exist_ok=True)
@@ -107,27 +106,37 @@ def build(args: argparse.Namespace) -> None:
     })
     env["PATH"] = os.pathsep.join([str(cargo.parent), "C:/msys64/mingw64/bin",
                                   str(args.java_home / "bin"), str(ndk), env.get("PATH", "")])
-    # SDK discovery uses this fixed, ASCII host copy for both variants.
-    (project / "local.properties").write_text(
-        "sdk.dir=" + sdk.as_posix() + "\n", encoding="utf-8")
-    original_java = os.environ.get("JAVA_HOME")
-    os.environ["JAVA_HOME"] = str(args.java_home)
-    try:
-        gradle = gradle_wrapper_command(project)
-    finally:
-        if original_java is None:
-            os.environ.pop("JAVA_HOME", None)
-        else:
-            os.environ["JAVA_HOME"] = original_java
     stages = [args.stage] if args.stage != "both" else ["before", "after"]
     for label in stages:
         source = getattr(args, label + "_source").resolve()
-        # The Rust ABI contract includes this host schema at compile time.
-        # A core-only frozen baseline still uses this same shared Java host.
+        host_source = source / "android"
+        if not (host_source / "settings.gradle").is_file() and not (host_source / "settings.gradle.kts").is_file():
+            host_source = ROOT / "simulator/android"
+        project = staging / label / "project"
+        shutil.copytree(host_source, project, dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns(*ANDROID_LOCAL_FILES))
+        (project / "local.properties").write_text(
+            "sdk.dir=" + sdk.as_posix() + "\n", encoding="utf-8")
+        previous_java = os.environ.get("JAVA_HOME")
+        os.environ["JAVA_HOME"] = str(args.java_home)
+        try:
+            gradle = gradle_wrapper_command(project)
+        finally:
+            if previous_java is None:
+                os.environ.pop("JAVA_HOME", None)
+            else:
+                os.environ["JAVA_HOME"] = previous_java
+
         schema = source / "android/host_wire_schema.json"
         if not schema.exists():
             schema.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(project / "host_wire_schema.json", schema)
+        elif schema.read_bytes() != (project / "host_wire_schema.json").read_bytes():
+            raise ValueError(f"{label} host schema differs from its Rust ABI schema: {host_source}")
+        header = (project / "app/src/main/cpp/cs2_android_ffi.h").read_text(encoding="ascii")
+        signature = re.search(r"CS2_ANDROID_WIRE_SIGNATURE UINT64_C\(0x([0-9a-f]+)\)", header)
+        if signature is None or int(signature[1], 16) != fnv(schema.read_bytes()):
+            raise ValueError(f"{label} HostWire signature does not match its schema bytes: {schema}")
         result = output / label
         result.mkdir(exist_ok=True)
         for old in (result / "build.json", result / "rust-release.log", result / "assemble.log"):
@@ -137,7 +146,7 @@ def build(args: argparse.Namespace) -> None:
         record = {
             "schema": "cs2-android-render-regression-build/v1", "variant": label,
             "source": str(source), "profile": "release", "diagnostics": True,
-            "shared_host": str(project), "media_apk": str(args.media_apk.resolve()),
+            "host_source": str(host_source), "host_project": str(project), "media_apk": str(args.media_apk.resolve()),
             "started_at": datetime.now().astimezone().isoformat(), "steps": [],
         }
         receipt = result / "build.json"
@@ -162,7 +171,7 @@ def build(args: argparse.Namespace) -> None:
         shutil.copy2(built, rust / built.name)
         env["CS2_ANDROID_RUST_LIBS"] = rust.parent.as_posix()
         env["CS2_ANDROID_BUILD_ROOT"] = (staging / label / "app").as_posix()
-        run("assemble", [*gradle, "--no-daemon", "--project-cache-dir", str(staging / "gradle-cache"),
+        run("assemble", [*gradle, "--no-daemon", "--project-cache-dir", str(staging / label / "gradle-cache"),
                          "-p", str(project), ":app:assembleDebug", "--rerun-tasks"], source)
         apk = staging / label / "app/outputs/apk/debug/app-debug.apk"
         shutil.copy2(apk, result / "cs2-player.apk")
@@ -170,7 +179,7 @@ def build(args: argparse.Namespace) -> None:
                       apk_bytes=apk.stat().st_size,
                       finished_at=datetime.now().astimezone().isoformat())
         if args.shiori_host is not None:
-            record["shiori_apk"] = str(package_shiori(args, result / "cs2-player.apk"))
+            record["shiori_apk"] = str(package_shiori(args, result / "cs2-player.apk", project))
         receipt.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
         print(f"{label}: built {result / 'cs2-player.apk'}", flush=True)
 

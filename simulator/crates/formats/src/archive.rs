@@ -54,6 +54,28 @@ pub struct Archive {
     file_key: Option<u32>,
 }
 
+/// A KIF directory whose payload ranges are validated and whose names still
+/// need the executable's name seed.
+#[derive(Clone)]
+pub struct PreparedEncryptedDirectory(Archive);
+
+impl PreparedEncryptedDirectory {
+    pub fn decode(mut self, name_seed: u32) -> Archive {
+        decode_entry_names(&mut self.0.entries, name_seed);
+        self.0
+    }
+}
+
+pub struct RawEncryptedDirectory(Archive);
+
+impl RawEncryptedDirectory {
+    pub fn prepare(mut self, archive_length: u64) -> Result<PreparedEncryptedDirectory, ArchiveError> {
+        decrypt_entry_metadata(&mut self.0.entries, self.0.file_key, archive_length)?;
+        self.0.entries.remove(0);
+        Ok(PreparedEncryptedDirectory(self.0))
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum ArchiveError {
     #[error("invalid KIF signature")]
@@ -147,19 +169,10 @@ impl Archive {
                 }
                 None => return Err(ArchiveError::EncryptedArchiveRequiresSeed),
             };
-            let key = file_key.ok_or(ArchiveError::InvalidTable)?;
-            let cipher = BlowfishLE::new_from_slice(&key.to_le_bytes())
-                .map_err(|_| ArchiveError::InvalidTable)?;
-
-            decrypt_entry_metadata(&mut entries, &cipher);
-            for (index, entry) in entries.iter_mut().enumerate().skip(1) {
-                let index = index as u32;
-                unobfuscate_name(&mut entry.name, name_seed.wrapping_add(index));
-            }
             entries.remove(0);
+            decode_entry_names(&mut entries, name_seed);
         }
 
-        validate_ranges_u64(&entries, archive_length)?;
         Ok(Self {
             entries,
             layout,
@@ -193,6 +206,13 @@ impl Archive {
             encrypted,
             file_key,
         })
+    }
+
+    /// Validates the encrypted table structure before a seed is available.
+    pub fn parse_raw_encrypted_directory(data: &[u8]) -> Result<RawEncryptedDirectory, ArchiveError> {
+        let raw = Self::parse_raw(data)?;
+        if !raw.encrypted { return Err(ArchiveError::InvalidTable); }
+        Ok(RawEncryptedDirectory(raw))
     }
 
     pub fn layout(&self) -> ArchiveLayout {
@@ -324,22 +344,6 @@ fn parse_raw_entries_with_layout(
             None,
         ));
     }
-    let mut candidates = Vec::new();
-    let mut errors = Vec::new();
-
-    for name_size in [KIF_NAME_SIZE, KIF_LEGACY_NAME_SIZE] {
-        match parse_entries_with_name_size(
-            data,
-            count,
-            name_size,
-            archive_length,
-            validate_encrypted_ranges,
-        ) {
-            Ok(candidate) => candidates.push((name_size, candidate)),
-            Err(error) => errors.push(error),
-        }
-    }
-
     // In encrypted archives the first entry is the key marker. In the old
     // layout bytes 40..72 contain its metadata and the next name, while the
     // standard layout contains zero name padding there.
@@ -355,32 +359,21 @@ fn parse_raw_entries_with_layout(
                     .get(40..data.len().min(72))
                     .is_some_and(|bytes| bytes.iter().any(|&byte| byte != 0))
         });
-    let layout_hint = requested_layout
-        .map(|layout| match layout {
-            ArchiveLayout::Name32 => KIF_LEGACY_NAME_SIZE,
-            ArchiveLayout::Name64 => KIF_NAME_SIZE,
-        })
-        .or_else(|| {
-            Some(if legacy_layout_hint {
-                KIF_LEGACY_NAME_SIZE
-            } else {
-                KIF_NAME_SIZE
-            })
-        });
-    candidates.retain(|(name_size, _)| Some(*name_size) == layout_hint);
-
-    match candidates.len() {
-        0 => Err(preferred_layout_error(errors)),
-        1 => {
-            let (name_size, candidate) = candidates.pop().unwrap();
-            let layout = if name_size == KIF_LEGACY_NAME_SIZE {
-                ArchiveLayout::Name32
-            } else {
-                ArchiveLayout::Name64
-            };
-            Ok((candidate.0, layout, candidate.1, candidate.2))
-        }
-        _ => Err(ArchiveError::InvalidTable),
+    let layout = requested_layout.unwrap_or(if legacy_layout_hint { ArchiveLayout::Name32 } else { ArchiveLayout::Name64 });
+    let (chosen, other) = match layout {
+        ArchiveLayout::Name32 => (KIF_LEGACY_NAME_SIZE, KIF_NAME_SIZE),
+        ArchiveLayout::Name64 => (KIF_NAME_SIZE, KIF_LEGACY_NAME_SIZE),
+    };
+    let parse = |name_size| parse_entries_with_name_size(data, count, name_size, archive_length, validate_encrypted_ranges);
+    match parse(chosen) {
+        Ok((entries, encrypted, file_key)) => Ok((entries, layout, encrypted, file_key)),
+        Err(chosen_error) => match parse(other) {
+            Ok(_) => Err(chosen_error),
+            Err(other_error) => match layout {
+                ArchiveLayout::Name32 => Err(preferred_layout_error([other_error, chosen_error])),
+                ArchiveLayout::Name64 => Err(preferred_layout_error([chosen_error, other_error])),
+            },
+        },
     }
 }
 
@@ -430,7 +423,7 @@ fn parse_entries_with_name_size(
         random.next()
     });
     if encrypted && validate_encrypted_ranges {
-        validate_candidate_ranges(&entries, encrypted, file_key, archive_length)?;
+        decrypt_entry_metadata(&mut entries, file_key, archive_length)?;
     } else if !encrypted {
         validate_ranges_u64(&entries, archive_length)?;
     }
@@ -438,36 +431,7 @@ fn parse_entries_with_name_size(
     Ok((entries, encrypted, file_key))
 }
 
-fn validate_candidate_ranges(
-    entries: &[ArchiveEntry],
-    encrypted: bool,
-    file_key: Option<u32>,
-    archive_length: u64,
-) -> Result<(), ArchiveError> {
-    if !encrypted {
-        return validate_ranges_u64(entries, archive_length);
-    }
-
-    let key = file_key.ok_or(ArchiveError::InvalidTable)?;
-    let cipher =
-        BlowfishLE::new_from_slice(&key.to_le_bytes()).map_err(|_| ArchiveError::InvalidTable)?;
-    for (index, entry) in entries.iter().enumerate().skip(1) {
-        let mut metadata = [0; 8];
-        metadata[..4].copy_from_slice(
-            &(entry.offset as u32)
-                .wrapping_add(index as u32)
-                .to_le_bytes(),
-        );
-        metadata[4..].copy_from_slice(&(entry.size as u32).to_le_bytes());
-        cipher.decrypt_block((&mut metadata).into());
-        let offset = u32::from_le_bytes(metadata[..4].try_into().unwrap()) as u64;
-        let size = u32::from_le_bytes(metadata[4..].try_into().unwrap()) as u64;
-        validate_range(offset, size, archive_length)?;
-    }
-    Ok(())
-}
-
-fn preferred_layout_error(errors: Vec<ArchiveError>) -> ArchiveError {
+fn preferred_layout_error(errors: [ArchiveError; 2]) -> ArchiveError {
     errors
         .into_iter()
         .max_by_key(|error| match error {
@@ -480,7 +444,11 @@ fn preferred_layout_error(errors: Vec<ArchiveError>) -> ArchiveError {
         .unwrap_or(ArchiveError::InvalidTable)
 }
 
-fn decrypt_entry_metadata(entries: &mut [ArchiveEntry], cipher: &BlowfishLE) {
+fn decrypt_entry_metadata(entries: &mut [ArchiveEntry], file_key: Option<u32>, archive_length: u64)
+    -> Result<(), ArchiveError>
+{
+    let key = file_key.ok_or(ArchiveError::InvalidTable)?;
+    let cipher = BlowfishLE::new_from_slice(&key.to_le_bytes()).map_err(|_| ArchiveError::InvalidTable)?;
     for (index, entry) in entries.iter_mut().enumerate().skip(1) {
         let mut metadata = [0; 8];
         metadata[..4].copy_from_slice(
@@ -490,8 +458,17 @@ fn decrypt_entry_metadata(entries: &mut [ArchiveEntry], cipher: &BlowfishLE) {
         );
         metadata[4..].copy_from_slice(&(entry.size as u32).to_le_bytes());
         cipher.decrypt_block((&mut metadata).into());
-        entry.offset = u32::from_le_bytes(metadata[..4].try_into().unwrap()) as u64;
-        entry.size = u32::from_le_bytes(metadata[4..].try_into().unwrap()) as u64;
+        let [o0, o1, o2, o3, s0, s1, s2, s3] = metadata;
+        entry.offset = u64::from(u32::from_le_bytes([o0, o1, o2, o3]));
+        entry.size = u64::from(u32::from_le_bytes([s0, s1, s2, s3]));
+        validate_range(entry.offset, entry.size, archive_length)?;
+    }
+    Ok(())
+}
+
+fn decode_entry_names(entries: &mut [ArchiveEntry], name_seed: u32) {
+    for (index, entry) in entries.iter_mut().enumerate() {
+        unobfuscate_name(&mut entry.name, name_seed.wrapping_add(index as u32).wrapping_add(1));
     }
 }
 
@@ -730,8 +707,16 @@ mod tests {
         assert_eq!(archive.entries[0].offset, 100);
         assert_eq!(archive.payload_key().is_some(), true);
 
+        let prepared = Archive::parse_raw_encrypted_directory(&data).unwrap().prepare(116).unwrap();
+        assert_eq!(prepared.clone().decode(0), archive);
+        assert_eq!(prepared.decode(9), Archive::parse_directory(&data, 116, Some(9)).unwrap());
+
         assert!(matches!(
             Archive::parse_directory(&data, 115, Some(0)),
+            Err(ArchiveError::OutOfBounds)
+        ));
+        assert!(matches!(
+            Archive::parse_raw_encrypted_directory(&data).unwrap().prepare(115),
             Err(ArchiveError::OutOfBounds)
         ));
     }
@@ -797,6 +782,8 @@ mod tests {
         assert!(raw.is_encrypted());
         assert_eq!(raw.entries.len(), 2);
         assert_eq!(raw.entries[0].name, b"__key__.dat");
+        assert_eq!(Archive::parse_raw_encrypted_directory(&directory).unwrap()
+            .prepare(archive_bytes.len() as u64).unwrap().decode(0), archive);
     }
 
     #[test]

@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 #[path = "emote_node_cache.rs"]
 mod node_cache;
-use node_cache::BoundedMemo;
+use node_cache::{BoundedMemo, MeshAdmission};
 
 const NODE_CACHE_SHARDS: usize = 4;
 
@@ -32,6 +32,7 @@ const NODE_CACHE_SHARDS: usize = 4;
 struct DerivedNodeCache {
     affine: BoundedMemo<[f64; 6]>,
     meshes: BoundedMemo<Arc<Vec<[f64; 4]>>>,
+    mesh_admission: MeshAdmission,
 }
 
 impl Default for DerivedNodeCache {
@@ -39,8 +40,15 @@ impl Default for DerivedNodeCache {
         Self {
             affine: BoundedMemo::new(256 * 1024 / NODE_CACHE_SHARDS),
             meshes: BoundedMemo::new(8 * 1024 * 1024 / NODE_CACHE_SHARDS),
+            mesh_admission: MeshAdmission::default(),
         }
     }
+}
+
+fn node_cache_hash(key: &[u64]) -> u64 {
+    let mut hash = DefaultHasher::new();
+    key.hash(&mut hash);
+    hash.finish()
 }
 
 fn use_node_cache() -> bool {
@@ -242,38 +250,183 @@ pub struct CpuTexture {
     pub width: usize,
     pub height: usize,
     pixels: TexturePixels,
+    key: Option<CpuTextureKey>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CpuTextureKey {
+    slot: u32,
+    name: Arc<str>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CpuTextures {
+    names: BTreeMap<Arc<str>, u32>,
+    slots: Vec<CpuTexture>,
+}
+
+impl CpuTextures {
+    pub fn len(&self) -> usize { self.slots.len() }
+
+    pub fn is_empty(&self) -> bool { self.slots.is_empty() }
+
+    pub fn clear(&mut self) {
+        self.names.clear();
+        self.slots.clear();
+    }
+
+    pub fn insert(&mut self, name: String, mut texture: CpuTexture) -> Result<Option<CpuTexture>> {
+        if let Some((name, &slot)) = self.names.get_key_value(name.as_str()) {
+            texture.key = Some(CpuTextureKey { name: name.clone(), slot });
+            return Ok(Some(std::mem::replace(&mut self.slots[slot as usize], texture)));
+        }
+        let slot = u32::try_from(self.slots.len()).map_err(|_| EmoteError::Capacity)?;
+        let name: Arc<str> = name.into();
+        texture.key = Some(CpuTextureKey { name: name.clone(), slot });
+        self.names.insert(name, slot);
+        self.slots.push(texture);
+        Ok(None)
+    }
+
+    pub fn values(&self) -> impl ExactSizeIterator<Item = &CpuTexture> {
+        self.names.values().map(|&slot| &self.slots[slot as usize])
+    }
+
+    pub fn by_key(&self, key: &CpuTextureKey) -> Option<&CpuTexture> {
+        if let Some(texture) = self.slots.get(key.slot as usize)
+            && texture.key().is_some_and(|entry| Arc::ptr_eq(&entry.name, &key.name))
+        {
+            return Some(texture);
+        }
+        // A standalone sprite or a caller supplying a second model resolves
+        // the same source name under the original public lookup behavior.
+        self.get(&key.name)
+    }
+
+    pub fn get(&self, name: &str) -> Option<&CpuTexture> {
+        self.names.get(name).map(|&slot| &self.slots[slot as usize])
+    }
+
+    fn get_key_value(&self, name: &str) -> Option<(&str, &CpuTexture)> {
+        let (name, &slot) = self.names.get_key_value(name)?;
+        Some((name, &self.slots[slot as usize]))
+    }
+
+    fn estimated_storage_bytes(&self) -> usize {
+        self.slots.capacity() * size_of::<CpuTexture>() + self.names.iter().map(|(name, &slot)|
+            name.len() + size_of::<(Arc<str>, u32)>() + self.slots[slot as usize].extra_storage_bytes())
+            .sum::<usize>()
+    }
 }
 
 #[derive(Debug, Clone)]
 enum TexturePixels {
     Rgba(Vec<u8>),
-    Bgra { source: Arc<Vec<u8>>, range: std::ops::Range<usize> },
+    Raw { source: Arc<Vec<u8>>, range: std::ops::Range<usize>, bgra: bool },
+    Encoded(Arc<EncodedTexture>),
+}
+
+#[derive(Debug)]
+struct EncodedTexture {
+    source: Arc<Vec<u8>>,
+    range: std::ops::Range<usize>,
+    kind: Box<str>,
+    platform: &'static str,
+    dimensions: [usize; 2],
+    byte_len: usize,
+    filter: u32,
+    decoded: OnceLock<Vec<u8>>,
+    decode_lock: Mutex<()>,
+}
+
+impl EncodedTexture {
+    fn rgba(&self) -> Result<&[u8]> {
+        if let Some(rgba) = self.decoded.get() {
+            return Ok(rgba);
+        }
+        let _decode = self.decode_lock.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(rgba) = self.decoded.get() {
+            return Ok(rgba);
+        }
+        let [width, height] = self.dimensions;
+        let mut rgba = decode_emote_texture(&self.kind, self.platform, width, height,
+            &self.source[self.range.clone()])?;
+        super::texture::apply_m2_texture_filter(&mut rgba, self.filter);
+        Ok(self.decoded.get_or_init(|| rgba))
+    }
 }
 
 impl CpuTexture {
     pub fn from_rgba(width: usize, height: usize, rgba: Vec<u8>) -> Result<Self> {
-        let texture = Self { width, height, pixels: TexturePixels::Rgba(rgba) };
+        let texture = Self { width, height, pixels: TexturePixels::Rgba(rgba), key: None };
         texture.check()?;
         Ok(texture)
     }
 
-    /// Returns the upload bytes and whether the red and blue channels are reversed.
-    pub fn upload_pixels(&self) -> (&[u8], bool) {
+    fn from_psb(
+        width: usize, height: usize, kind: &str, platform: &'static str, filter: u32,
+        source: Arc<Vec<u8>>, range: std::ops::Range<usize>,
+    ) -> Result<Self> {
+        let bytes = &source[range.clone()];
+        let byte_len = super::texture::texture_byte_size(kind, platform, width, height, bytes.len())?;
+        let raw = kind == "RGBA8" && bytes.len() == byte_len;
+        if kind == "RGBA8" && !raw {
+            visit_rgba_rle(bytes, byte_len, |_, _| {})?;
+        }
+        let pixels = if raw && filter == 0 {
+            TexturePixels::Raw { source, range, bgra: platform == "win" }
+        } else {
+            TexturePixels::Encoded(Arc::new(EncodedTexture {
+                source, range, kind: kind.into(), platform, dimensions: [width, height], byte_len,
+                filter, decoded: OnceLock::new(), decode_lock: Mutex::new(()),
+            }))
+        };
+        Ok(Self { width, height, pixels, key: None })
+    }
+
+    pub fn key(&self) -> Option<&CpuTextureKey> { self.key.as_ref() }
+
+    fn key_for_source(&self, source: &str) -> Option<&CpuTextureKey> {
+        self.key().filter(|key| std::ptr::eq(key.name.as_ref(), source) || key.name.as_ref() == source)
+    }
+
+    /// Materialize the upload bytes on demand and report their channel order.
+    pub fn upload_pixels(&self) -> Result<(&[u8], bool)> {
+        Ok(match &self.pixels {
+            TexturePixels::Rgba(bytes) => (bytes.as_slice(), false),
+            TexturePixels::Raw { source, range, bgra } => (&source[range.clone()], *bgra),
+            TexturePixels::Encoded(texture) => (texture.rgba()?, false),
+        })
+    }
+
+    /// Size of the upload without materializing deferred pixels.
+    pub fn upload_byte_len(&self) -> usize {
         match &self.pixels {
-            TexturePixels::Rgba(bytes) => (bytes, false),
-            TexturePixels::Bgra { source, range } => (&source[range.clone()], true),
+            TexturePixels::Rgba(bytes) => bytes.len(),
+            TexturePixels::Raw { range, .. } => range.len(),
+            TexturePixels::Encoded(texture) => texture.byte_len,
+        }
+    }
+
+    /// Whether a speculative upload can send pixels without decoding.
+    pub fn pixels_available(&self) -> bool {
+        match &self.pixels {
+            TexturePixels::Encoded(texture) => texture.decoded.get().is_some(),
+            _ => true,
         }
     }
 
     fn extra_storage_bytes(&self) -> usize {
         match &self.pixels {
             TexturePixels::Rgba(bytes) => bytes.capacity(),
-            TexturePixels::Bgra { .. } => 0,
+            TexturePixels::Raw { .. } => 0,
+            // Cache admission reserves for the texture's eventual decoded size.
+            TexturePixels::Encoded(texture) => texture.byte_len + size_of::<EncodedTexture>() + texture.kind.len(),
         }
     }
 
     pub fn is_bgra(&self) -> bool {
-        matches!(self.pixels, TexturePixels::Bgra { .. })
+        matches!(self.pixels, TexturePixels::Raw { bgra: true, .. })
     }
 
     fn check(&self) -> Result<()> {
@@ -283,7 +436,7 @@ impl CpuTexture {
             .and_then(|n| n.checked_mul(4))
             .filter(|&n| n != 0 && n <= MAX_TEXTURE_BYTES)
             .ok_or(EmoteError::Capacity)?;
-        if self.upload_pixels().0.len() != size {
+        if self.upload_byte_len() != size {
             return Err(unsupported("invalid CPU texture storage"));
         }
         Ok(())
@@ -299,7 +452,7 @@ pub struct CpuMotionModel {
     // Exact resolved inputs, independent of instance clocks/controllers. Shared
     // by transactional player clones without deep-copying cached mesh buffers.
     node_cache: Arc<[Mutex<DerivedNodeCache>; NODE_CACHE_SHARDS]>,
-    pub textures: BTreeMap<String, CpuTexture>,
+    pub textures: CpuTextures,
     pub base_object: String,
     pub base_motion: String,
 }
@@ -309,9 +462,8 @@ impl CpuMotionModel {
         Self::load_model(resource, 0, None)
     }
 
-    /// Decode a model within the caller's estimated resident-memory budget.
-    /// Native BGRA atlases borrow the PSB backing; other supported formats may
-    /// decode here as well, with their extra texels charged to the same budget.
+    /// Validate a model within the caller's estimated resident-memory budget.
+    /// Reserve against the eventual cost of decoding every converted atlas.
     pub fn load_for_preload(resource: &EmoteResource, memory_limit: usize) -> Result<Self> {
         Self::load_model(resource, 0, Some(memory_limit))
     }
@@ -325,14 +477,14 @@ impl CpuMotionModel {
         if preload_budget.is_some_and(|(document_bytes, limit)| document_bytes > limit) {
             return Err(EmoteError::Capacity);
         }
-        let spec = string(&document.root, "spec").unwrap_or("");
-        if !matches!(spec, "win" | "common") {
-            return Err(unsupported(format!(
-                "PSB texture platform {spec:?} not decoded"
-            )));
-        }
-        let mut textures = BTreeMap::new();
+        let spec = match string(&document.root, "spec").unwrap_or("") {
+            "win" => "win",
+            "common" => "common",
+            spec => return Err(unsupported(format!("PSB texture platform {spec:?} not decoded"))),
+        };
+        let mut textures = CpuTextures::default();
         let mut total = 0usize;
+        let mut extra_bytes = 0usize;
         let sources = field(&document.root, "source")?
             .object()
             .ok_or_else(|| unsupported("PSB source dictionary"))?;
@@ -353,22 +505,12 @@ impl CpuMotionModel {
             let kind = string(texture, "type").ok_or_else(|| unsupported("texture format"))?;
             let pixel = field(texture, "pixel")?;
             let range = document.resource_range(pixel)?;
-            let pixels = if filter == 0 && kind == "RGBA8" && spec == "win"
-                && size != 0 && range.len() == size
-            {
-                TexturePixels::Bgra { source: document.resource_backing(), range }
-            } else {
-                if preload_budget.is_some_and(|(document_bytes, limit)| {
-                    document_bytes.saturating_add(size).saturating_add(
-                        textures.values().map(CpuTexture::extra_storage_bytes).sum::<usize>()) > limit
-                }) {
-                    return Err(EmoteError::Capacity);
-                }
-                let mut rgba = decode_emote_texture(kind, spec, width, height, document.resource(pixel)?)?;
-                super::texture::apply_m2_texture_filter(&mut rgba, filter);
-                TexturePixels::Rgba(rgba)
-            };
-            textures.insert(name.clone(), CpuTexture { width, height, pixels });
+            let texture = CpuTexture::from_psb(width, height, kind, spec, filter, document.resource_backing(), range)?;
+            extra_bytes = extra_bytes.saturating_add(texture.extra_storage_bytes());
+            if preload_budget.is_some_and(|(document_bytes, limit)| document_bytes.saturating_add(extra_bytes) > limit) {
+                return Err(EmoteError::Capacity);
+            }
+            textures.insert(name.clone(), texture)?;
         }
         let base = document.root.get("metadata").and_then(|m| m.get("base"));
         let base_object = base
@@ -422,25 +564,26 @@ impl CpuMotionModel {
         total
     }
 
-    fn node_cache(&self, key: &[u64]) -> MutexGuard<'_, DerivedNodeCache> {
-        let mut hash = DefaultHasher::new();
-        key.hash(&mut hash);
-        let shard = hash.finish() as usize % NODE_CACHE_SHARDS;
+    fn node_cache(&self, hash: u64) -> MutexGuard<'_, DerivedNodeCache> {
+        let shard = hash as usize % NODE_CACHE_SHARDS;
         self.node_cache[shard].lock().unwrap_or_else(|error| error.into_inner())
     }
 
     fn layer_affine(&self, order: [u8; 4], content: &FrameContent<'_>) -> Result<[f64; 6]> {
         if !use_node_cache() { return timeline::layer_affine(order, content); }
-        let key = affine_cache_key(order, content);
-        if let Some(key) = key.as_ref()
-            && let Some(value) = self.node_cache(key.as_slice()).affine.get(key.as_slice()).copied()
+        let key = affine_cache_key(order, content).map(|key| {
+            let hash = node_cache_hash(key.as_slice());
+            (key, hash)
+        });
+        if let Some((key, hash)) = key.as_ref()
+            && let Some(value) = self.node_cache(*hash).affine.get(key.as_slice()).copied()
         {
             return Ok(value);
         }
         let value = timeline::layer_affine(order, content)?;
-        if let Some(key) = key {
-            let mut cache = self.node_cache(key.as_slice());
-            cache.affine.insert(key.into_vec(), value, size_of::<[f64; 6]>());
+        if let Some((key, hash)) = key {
+            let mut cache = self.node_cache(hash);
+            cache.affine.insert(key.as_slice(), value, size_of::<[f64; 6]>());
         }
         Ok(value)
     }
@@ -460,8 +603,7 @@ impl CpuMotionModel {
     /// This is a cache accounting estimate, not allocator RSS or GPU residency.
     pub fn estimated_storage_bytes(&self) -> usize {
         self.estimated_document_bytes()
-            .saturating_add(self.textures.iter().map(|(name, texture)|
-                name.capacity() + size_of::<CpuTexture>() + texture.extra_storage_bytes()).sum::<usize>())
+            .saturating_add(self.textures.estimated_storage_bytes())
             .saturating_add(self.node_cache_counters()[4] as usize)
             .saturating_add(size_of::<Self>())
     }
@@ -521,7 +663,27 @@ pub(super) fn decode_rgba_rle_with_order(bytes: &[u8], expected: usize, swap_red
     if expected > MAX_TEXTURE_BYTES || expected % 4 != 0 {
         return Err(EmoteError::Capacity);
     }
-    let mut output = Vec::with_capacity(expected);
+    let mut output = Vec::new();
+    output.try_reserve_exact(expected).map_err(|_| EmoteError::Capacity)?;
+    visit_rgba_rle(bytes, expected, |data, emitted| {
+        let start = output.len();
+        output.extend_from_slice(data);
+        if swap_red_blue {
+            for pixel in output[start..].chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+            }
+        }
+        while output.len() < start + emitted {
+            let filled = output.len() - start;
+            let remaining = emitted - filled;
+            output.extend_from_within(start..start + filled.min(remaining));
+        }
+    })?;
+    Ok(output)
+}
+
+fn visit_rgba_rle(bytes: &[u8], expected: usize, mut visit: impl FnMut(&[u8], usize)) -> Result<()> {
+    let mut decoded = 0usize;
     let mut cursor = 0usize;
     while cursor < bytes.len() {
         let code = bytes[cursor];
@@ -532,40 +694,20 @@ pub(super) fn decode_rgba_rle_with_order(bytes: &[u8], expected: usize, swap_red
             usize::from(code) + 1
         };
         let emitted = count.checked_mul(4).ok_or(EmoteError::Capacity)?;
-        if output
-            .len()
-            .checked_add(emitted)
-            .filter(|&n| n <= expected)
-            .is_none()
-        {
-            return Err(unsupported("RGBA RL expands beyond declared texture size"));
-        }
+        decoded = decoded.checked_add(emitted).filter(|&n| n <= expected)
+            .ok_or_else(|| unsupported("RGBA RL expands beyond declared texture size"))?;
         let take = if code & 128 != 0 { 4 } else { emitted };
         let end = cursor
             .checked_add(take)
             .filter(|&n| n <= bytes.len())
             .ok_or_else(|| unsupported("truncated RGBA RL stream"))?;
-        let data = &bytes[cursor..end];
-        let start = output.len();
-        output.extend_from_slice(data);
-        if swap_red_blue {
-            for pixel in output[start..].chunks_exact_mut(4) {
-                pixel.swap(0, 2);
-            }
-        }
-        if code & 128 != 0 {
-            while output.len() < start + emitted {
-                let filled = output.len() - start;
-                let remaining = emitted - filled;
-                output.extend_from_within(start..start + filled.min(remaining));
-            }
-        }
+        visit(&bytes[cursor..end], emitted);
         cursor = end;
     }
-    if output.len() != expected {
+    if decoded != expected {
         return Err(unsupported("RGBA RL output length mismatch"));
     }
-    Ok(output)
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -742,21 +884,21 @@ impl CpuPlayer {
         let mut next = self.clone();
         next.variable_timelines
             .play(&self.model.document.root, label, flags)?;
-        next.consume_controller_targets()?;
+        next.consume_controller_targets(&mut BTreeMap::new())?;
         *self = next;
         Ok(())
     }
-    fn consume_controller_targets(&mut self) -> Result<()> {
+    fn consume_controller_targets(&mut self, current: &mut BTreeMap<String, f64>) -> Result<()> {
         for (name, value) in self.variable_timelines.take_immediate_writes() {
             self.m2_timed_variables.cancel(&name);
             self.variables.insert(name, f64::from(value));
         }
         let targets = self.variable_timelines.take_controller_targets();
         if !targets.is_empty() {
-            let current = self.controller_variables()?;
-            self.m2_timed_variables.submit_targets(
+            self.controller_variables_into(current)?;
+            self.m2_timed_variables.submit_targets_in_place(
                 &self.model.document.root,
-                &current,
+                current,
                 &mut self.variables,
                 &targets,
             )?;
@@ -768,39 +910,61 @@ impl CpuPlayer {
     }
     pub fn effective_variables(&self) -> Result<BTreeMap<String, f64>> {
         let mut values = self.controller_variables()?;
-        self.variable_timelines.apply(&mut values)?;
+        self.apply_driver_outputs(&mut values)?;
+        Ok(values)
+    }
+    fn apply_driver_outputs(&self, values: &mut BTreeMap<String, f64>) -> Result<()> {
+        self.variable_timelines.apply(values)?;
         //13530 ->1c930: clamp the evaluated driver values after additive
         //timeline/offset lanes; do not feed these outputs back into owners.
-        super::clamp::apply(&self.model.document.root, &mut values)?;
-        Ok(values)
+        super::clamp::apply(&self.model.document.root, values)
     }
     fn controller_variables(&self) -> Result<BTreeMap<String, f64>> {
         let mut variables = self.variables.clone();
-        super::evaluate_emote_immediate_controls(&self.model.document.root, &mut variables)?;
-        super::timeline::apply_mouth_outputs(&self.model.document.root, &mut variables)?;
-        super::timeline::apply_transition_outputs(&self.model.document.root, &mut variables)?;
+        self.apply_controller_outputs(&mut variables)?;
+        Ok(variables)
+    }
+    fn controller_variables_into(&self, variables: &mut BTreeMap<String, f64>) -> Result<()> {
+        // Reset the previous phase's derived values before evaluating the
+        // current phase. Keep the names and nodes for keys shared with the base.
+        if variables.len() == self.variables.len() && variables.keys().eq(self.variables.keys()) {
+            for (output, base) in variables.values_mut().zip(self.variables.values()) {
+                *output = *base;
+            }
+        } else {
+            variables.retain(|name, _| self.variables.contains_key(name));
+            for (name, &base) in &self.variables {
+                super::m2timed::write_base_value(variables, name, base);
+            }
+        }
+        self.apply_controller_outputs(variables)
+    }
+    fn apply_controller_outputs(&self, variables: &mut BTreeMap<String, f64>) -> Result<()> {
+        super::evaluate_emote_immediate_controls(&self.model.document.root, variables)?;
+        super::timeline::apply_mouth_outputs(&self.model.document.root, variables)?;
+        super::timeline::apply_transition_outputs(&self.model.document.root, variables)?;
         self.m2_timed_variables
-            .apply_selector_outputs(&self.variables, &mut variables);
+            .apply_selector_outputs(&self.variables, variables);
         //Selector options are real controller base values. Driver20170 adds
         //active difference tracks after controller outputs; do not overwrite
         //a genuine fade option difference with its selector base afterward.
-        Ok(variables)
+        Ok(())
     }
     pub fn advance_frames(&mut self, delta: f32) -> Result<()> {
         let mut next = self.clone();
-        next.advance_frames_in_place(delta)?;
+        next.advance_frames_in_place(delta, &mut BTreeMap::new())?;
         *self = next;
         Ok(())
     }
 
-    fn advance_frames_in_place(&mut self, delta: f32) -> Result<()> {
+    fn advance_frames_in_place(&mut self, delta: f32, current: &mut BTreeMap<String, f64>) -> Result<()> {
         let frame = self.frame as f32 + delta;
         if !frame.is_finite() {
             return Err(unsupported("motion time overflow"));
         }
         self.variable_timelines.advance_in_place(delta)?;
-        self.consume_controller_targets()?;
-        self.m2_timed_variables.advance(delta, &mut self.variables)?;
+        self.consume_controller_targets(current)?;
+        self.m2_timed_variables.advance_in_place(delta, &mut self.variables)?;
         self.frame = f64::from(frame);
         Ok(())
     }
@@ -813,9 +977,14 @@ impl CpuPlayer {
     fn consume_m2_values_with_mode(&mut self, owner: &mut CpuM2LiveOwner,
         engine_zero: bool) -> Result<()> {
         let current = self.controller_variables()?;
+        self.update_m2_values(owner, engine_zero, &current)
+    }
+
+    fn update_m2_values(&mut self, owner: &mut CpuM2LiveOwner,
+        engine_zero: bool, current: &BTreeMap<String, f64>) -> Result<()> {
         let (timeline_busy, names) = self.variable_timelines.owner_busy_inputs();
         owner.value_table.begin_update(
-            &self.model.document.root, &current, &mut self.variables,
+            &self.model.document.root, current, &mut self.variables,
             &mut self.m2_timed_variables, engine_zero,
             timeline_busy, &names,
         )
@@ -830,7 +999,7 @@ impl CpuPlayer {
     fn finish_pending(&mut self, owner: &mut CpuM2LiveOwner) -> Result<()> {
         self.consume_m2_values(owner)?;
         self.variable_timelines.finish_all()?;
-        self.consume_controller_targets()?;
+        self.consume_controller_targets(&mut BTreeMap::new())?;
         self.m2_timed_variables.finish_all(&mut self.variables);
         self.advance_frames(1.0)?;
         self.consume_m2_values(owner)?;
@@ -869,12 +1038,13 @@ impl CpuPlayer {
             reference_path: Vec::new(), reference_update: true, reference_tick_current: false,
             visible_layers: Vec::new(),
             parameter_values: Vec::new(), parameter_cursors: Vec::new(),
+            mesh_key: Vec::new(),
             reference_raw_time: self.frame,
         };
         if self.enabled {
             context.collect_motion(&self.object, &self.motion, self.frame,
                 Transform { m: self.root_affine, opacity: 255, z: 0.0 },
-                &[], 0, &[], &mut Vec::new(), false)?;
+                None, 0, &[], &mut Vec::new(), false)?;
         }
         context.references.finish();
         context.references.record_visible_layers(context.visible_layers);
@@ -897,25 +1067,19 @@ impl CpuPlayer {
     }
 
     fn render_resolved(
-        &self, viewport: CpuViewport, variables: &BTreeMap<String, f64>, mut pixels: Vec<u8>,
+        &self, viewport: CpuViewport, variables: &BTreeMap<String, f64>, pixels: Vec<u8>,
     ) -> Result<DiagnosticFrame> {
-        let byte_count = viewport.width as usize * viewport.height as usize * 4;
-        pixels.clear();
-        pixels.reserve_exact(byte_count);
-        pixels.resize(byte_count, 0);
-        let mut target = CpuDrawTarget {
-            pixels,
-            sampled_pixels: 0,
-            columns: None,
-        };
-        let draws = self.draw_primitives_resolved(viewport, variables, &mut target)?;
-        let frame = EmoteRasterFrame::new(viewport.width, viewport.height, [0, 0], target.pixels)?;
-        Ok(DiagnosticFrame {
-            frame,
-            warnings: draws.warnings,
-            layers: draws.layers,
-            triangles: draws.triangles,
-            sampled_pixels: target.sampled_pixels,
+        raster_cpu(viewport, pixels, |target| self.draw_primitives_resolved(viewport, variables, target))
+    }
+
+    fn render_cpu_meshes(
+        &self, viewport: CpuViewport, meshes: &CpuRasterMeshes, diagnostics: EmoteDrawDiagnostics, pixels: Vec<u8>,
+    ) -> Result<DiagnosticFrame> {
+        raster_cpu(viewport, pixels, |target| {
+            for mesh in &meshes.draws {
+                target.draw_sprite(viewport, mesh.clone().restore(&self.model)?, EmoteSpritePass::Color(None))?;
+            }
+            Ok(diagnostics)
         })
     }
 
@@ -954,6 +1118,7 @@ impl CpuPlayer {
             reference_update: false,
             reference_tick_current,
             visible_layers: Vec::new(),
+            mesh_key: Vec::new(),
             parameter_values: Vec::new(),
             parameter_cursors: Vec::new(),
             reference_raw_time: self.frame,
@@ -997,7 +1162,6 @@ impl CpuPlayer {
                     opacity: 255,
                     z: 0.0,
                 },
-                &[],
                 0,
             )?;
         }
@@ -1030,6 +1194,25 @@ pub struct DiagnosticFrame {
     pub layers: usize,
     pub triangles: usize,
     pub sampled_pixels: usize,
+}
+
+fn raster_cpu(
+    viewport: CpuViewport, mut pixels: Vec<u8>,
+    draw: impl FnOnce(&mut CpuDrawTarget<'_>) -> Result<EmoteDrawDiagnostics>,
+) -> Result<DiagnosticFrame> {
+    let byte_count = viewport.width as usize * viewport.height as usize * 4;
+    pixels.clear();
+    pixels.reserve_exact(byte_count);
+    pixels.resize(byte_count, 0);
+    let mut target = CpuDrawTarget { pixels, sampled_pixels: 0, columns: None };
+    let draws = draw(&mut target)?;
+    Ok(DiagnosticFrame {
+        frame: EmoteRasterFrame::new(viewport.width, viewport.height, [0, 0], target.pixels)?,
+        warnings: draws.warnings,
+        layers: draws.layers,
+        triangles: draws.triangles,
+        sampled_pixels: target.sampled_pixels,
+    })
 }
 
 impl DiagnosticFrame {
@@ -1083,12 +1266,6 @@ impl AffineMemoKey {
         }
     }
 
-    fn into_vec(self) -> Vec<u64> {
-        match self {
-            Self::Held(key) => key.to_vec(),
-            Self::Interpolated(key) => key,
-        }
-    }
 }
 
 fn affine_cache_key(order: [u8; 4], content: &FrameContent<'_>) -> Option<AffineMemoKey> {
@@ -1256,25 +1433,31 @@ fn mesh_raster_plan(
 }
 
 fn mesh_vertex_key(
-    viewport: CpuViewport, transform: Transform, grid: CpuMeshGrid,
+    key: &mut Vec<u64>, viewport: CpuViewport, transform: Transform, grid: CpuMeshGrid,
     coordinates: [f64; 6], chain: &[MeshAncestor], mesh_owner: usize,
-) -> Vec<u64> {
-    let mut key = Vec::with_capacity(17 + chain.len() * 43);
+) {
+    key.clear();
     key.extend([u64::from(grid.columns), u64::from(grid.rows)]);
     key.extend(transform.m.map(f64::to_bits));
     key.extend([viewport.origin_x, viewport.origin_y, viewport.scale].map(f64::to_bits));
     key.extend(coordinates.map(f64::to_bits));
-    for ancestor in chain {
-        key.push(u64::from(ancestor.stops_geometry)
-            | (u64::from(ancestor.owner == mesh_owner) << 1)
-            | (u64::from(ancestor.warp.is_some()) << 2));
-        if let Some(warp) = ancestor.warp.as_deref() {
+    let mut stopped = false;
+    for ancestor in chain.iter().rev() {
+        let own = ancestor.owner == mesh_owner;
+        let stops_geometry = ancestor.stops_geometry && !stopped;
+        let warp = ancestor.warp.as_deref().filter(|_| !stopped || !own);
+        if stops_geometry || warp.is_some() {
+            key.push(u64::from(stops_geometry)
+                | (u64::from(own && warp.is_some()) << 1)
+                | (u64::from(warp.is_some()) << 2));
+        }
+        if let Some(warp) = warp {
             key.extend(warp.transform.m.map(f64::to_bits));
             key.extend([warp.width, warp.height, warp.ox, warp.oy].map(f64::to_bits));
             key.extend(warp.patch.points().iter().flatten().map(|value| u64::from(value.to_bits())));
         }
+        stopped |= stops_geometry;
     }
-    key
 }
 
 struct RenderContext<'a, T> {
@@ -1297,6 +1480,7 @@ struct RenderContext<'a, T> {
     // Resolve each variable once, then cache each motion-specific cursor.
     parameter_values: Vec<Option<f64>>,
     parameter_cursors: Vec<Option<f64>>,
+    mesh_key: Vec<u64>,
     ///Caller player+100, distinct from sampled+104.41087 uses the raw
     ///clock when selecting a new reference on an unparameterized layer.
     reference_raw_time: f64,
@@ -1306,17 +1490,17 @@ struct DrawLayer<'a> {
     kind: i32,
     content: FrameContent<'a>,
     transform: Transform,
-    warps: Vec<MeshAncestor>,
+    warps: Option<Arc<Vec<MeshAncestor>>>,
     ///41afd/43cbd copy the referencing layer's effective2c4 into the
     ///referenced motion root. Its own BP/c1 is not part of that pointer.
-    motion_parent_warps: Vec<MeshAncestor>,
+    motion_parent_warps: Option<Arc<Vec<MeshAncestor>>>,
     mesh_owner: usize,
     time: f64,
     frame_begin: f32,
     reference: Option<super::timeline::CpuReferenceSample>,
     depth: usize,
     mesh_grid: Option<CpuMeshGrid>,
-    stencil_owners: Vec<usize>,
+    stencil_owners: Option<Arc<Vec<usize>>>,
 }
 
 /// Physical owners are outermost first within each scope. Scopes are linked
@@ -1343,7 +1527,7 @@ struct MotionPrimitives<'a> {
 
 #[derive(Clone)]
 struct OwnedStencilScope<'a> {
-    owners: Vec<usize>,
+    owners: Arc<Vec<usize>>,
     motion: Arc<MotionPrimitives<'a>>,
 }
 
@@ -1451,11 +1635,10 @@ impl<'a, T: EmoteDrawTarget> RenderContext<'a, T> {
         name: &str,
         time: f64,
         parent: Transform,
-        warps: &[MeshAncestor],
         depth: usize,
     ) -> Result<()> {
         let mut primitives = Vec::new();
-        self.collect_motion(object, name, time, parent, warps, depth, &[], &mut primitives, false)?;
+        self.collect_motion(object, name, time, parent, None, depth, &[], &mut primitives, false)?;
         //44c13 stores world26c in primitive+24.4810/486a sorts the complete
         //expanded color list with2dd20: ascending f32 depth. Its secondary
         //key is the common player priority (35310/42e04), equal within this
@@ -1495,7 +1678,7 @@ impl<'a, T: EmoteDrawTarget> RenderContext<'a, T> {
                 clip.as_deref().map(|(buffer, reference)| (buffer, *reference)),
             );
             self.sprite(
-                &draw.content, draw.transform, &draw.warps, draw.mesh_grid,
+                &draw.content, draw.transform, draw.warps.as_deref().map_or(&[], Vec::as_slice), draw.mesh_grid,
                 draw.mesh_owner, pass,
             )?;
         }
@@ -1508,7 +1691,7 @@ impl<'a, T: EmoteDrawTarget> RenderContext<'a, T> {
         name: &str,
         time: f64,
         parent: Transform,
-        warps: &[MeshAncestor],
+        warps: Option<&Arc<Vec<MeshAncestor>>>,
         depth: usize,
         inherited_stencils: &[OwnedStencilScope<'a>],
         primitives: &mut Vec<ColorPrimitive<'a>>,
@@ -1551,10 +1734,10 @@ impl<'a, T: EmoteDrawTarget> RenderContext<'a, T> {
                 parent,
                 parent.opacity,
                 warps,
-                &[],
+                None,
                 params,
                 depth + 1,
-                &[],
+                None,
                 &mut pending,
             )?;
         }
@@ -1623,11 +1806,11 @@ impl<'a, T: EmoteDrawTarget> RenderContext<'a, T> {
             }
             let source = needs_ranges && sources[index];
             let mut scopes = Vec::with_capacity(
-                inherited_stencils.len() + usize::from(!draw.stencil_owners.is_empty()),
+                inherited_stencils.len() + usize::from(draw.stencil_owners.is_some()),
             );
-            if !draw.stencil_owners.is_empty() {
+            if let Some(owners) = &draw.stencil_owners {
                 scopes.push(OwnedStencilScope {
-                    owners: draw.stencil_owners.clone(),
+                    owners: Arc::clone(owners),
                     motion: scope.clone(),
                 });
             }
@@ -1714,7 +1897,7 @@ impl<'a, T: EmoteDrawTarget> RenderContext<'a, T> {
         let caller_raw = std::mem::replace(&mut self.reference_raw_time, reference.raw_frame);
         let result = self.collect_motion(
             object, motion, reference.frame, draw.transform,
-            &draw.motion_parent_warps, draw.depth + 1, stencils, primitives, capture,
+            draw.motion_parent_warps.as_ref(), draw.depth + 1, stencils, primitives, capture,
         );
         self.reference_path.truncate(path_len);
         self.reference_raw_time = caller_raw;
@@ -1728,11 +1911,11 @@ impl<'a, T: EmoteDrawTarget> RenderContext<'a, T> {
         time: f64,
         parent: Transform,
         motion_opacity: u8,
-        warps: &[MeshAncestor],
-        mesh_chain: &[PatchAncestor],
+        warps: Option<&Arc<Vec<MeshAncestor>>>,
+        mesh_chain: Option<&Arc<Vec<PatchAncestor>>>,
         params: &[PsbValue],
         depth: usize,
-        stencil_owners: &[usize],
+        stencil_owners: Option<&Arc<Vec<usize>>>,
         pending: &mut Vec<Option<DrawLayer<'a>>>,
     ) -> Result<()> {
         let preorder_index = pending.len();
@@ -1788,17 +1971,17 @@ impl<'a, T: EmoteDrawTarget> RenderContext<'a, T> {
             }
             if kind == 3 {
                 pending[preorder_index] = Some(DrawLayer {
-                    kind, content: FrameContent::borrowed(content), transform: parent, warps: Vec::new(),
-                    motion_parent_warps: Vec::new(), mesh_owner: self.layers,
+                    kind, content: FrameContent::borrowed(content), transform: parent, warps: None,
+                    motion_parent_warps: None, mesh_owner: self.layers,
                     time: parameter_time.unwrap_or(self.reference_raw_time),
                     frame_begin,
-                    reference: None, depth, mesh_grid: None, stencil_owners: Vec::new(),
+                    reference: None, depth, mesh_grid: None, stencil_owners: None,
                 });
             }
             if let Some(children) = layer.get("children").and_then(PsbValue::list) {
                 for child in children {
-                    self.layer(child, indexed_layers, time, parent, motion_opacity, &[], &[], params,
-                        depth + 1, &[], pending)?;
+                    self.layer(child, indexed_layers, time, parent, motion_opacity, None, None, params,
+                        depth + 1, None, pending)?;
                 }
             }
             return Ok(());
@@ -1884,7 +2067,7 @@ impl<'a, T: EmoteDrawTarget> RenderContext<'a, T> {
         let mesh_combine =
             number(LayerField::MeshTransform)? != 0.0 && number(LayerField::MeshCombine)? != 0.0;
         let inherited_mesh = inherit_mask as u32 & 0x02000000 != 0;
-        let stops_geometry = !inherited_mesh && !warps.is_empty();
+        let stops_geometry = !inherited_mesh && warps.is_some_and(|warps| !warps.is_empty());
         if let Some((mesh, interpolated)) = content.mesh() {
             let points;
             let sampled_points;
@@ -1912,7 +2095,7 @@ impl<'a, T: EmoteDrawTarget> RenderContext<'a, T> {
                         //3f876 copies own raw BP;3f880..3f8ca adds each
                         //ancestor's raw1c BP through2bdb0, stopping after the
                         //first ancestor with meshCombine==0, active or not.
-                        for ancestor in mesh_chain {
+                        for ancestor in mesh_chain.into_iter().flat_map(|chain| chain.iter()) {
                             patch.combine_offsets(&ancestor.raw)?;
                         }
                     }
@@ -1935,39 +2118,35 @@ impl<'a, T: EmoteDrawTarget> RenderContext<'a, T> {
                 }
             }
         }
-        let mut draw_warps = warps.to_vec();
-        if own_warp.is_some() {
-            if mesh_combine {
-                //3f889..3f897 rewires2c4 past the consumed active ancestors.
-                //Their raw offsets are already in this patch.
-                draw_warps.retain(|parent| {
-                    parent.warp.is_none() || !mesh_chain.iter().any(|a| a.owner == parent.owner)
-                });
-            }
+        let mut draw_warps = warps.cloned();
+        if own_warp.is_some() && mesh_combine
+            && let (Some(draw_warps), Some(mesh_chain)) = (&mut draw_warps, mesh_chain)
+        {
+            //3f889..3f897 rewires2c4 past the consumed active ancestors.
+            //Their raw offsets are already in this patch.
+            Arc::make_mut(draw_warps).retain(|parent| {
+                parent.warp.is_none() || !mesh_chain.iter().any(|a| a.owner == parent.owner)
+            });
         }
         //The new motion has an independent physical/raw BP tree. The
         //driver transfers only the current effective parent pointer2c4,
         //after any consumed-parent rewiring, before adding this layer's
         //own BP/c1. Keep original owner identities and world transforms.
-        let motion_parent_warps = if kind == 3 { draw_warps.clone() } else { Vec::new() };
+        let motion_parent_warps = if kind == 3 { draw_warps.clone() } else { None };
         //402e2 tests sampled_frame+10 (hidden), at layer+b0+index*d4+10.
         //It does not test layer+2c0 (the propagated mesh activity flag).
         //Hidden samples returned above; a visible BP owner remains eligible
         //and its real deformed primitive feeds the same stencil schedule.
         if own_warp.is_some() || stops_geometry {
-            draw_warps.push(MeshAncestor {
+            Arc::make_mut(draw_warps.get_or_insert_with(Arc::default)).push(MeshAncestor {
                 owner: self.layers,
                 warp: own_warp.clone(),
                 stops_geometry,
             });
         }
-        let mut child_mesh_chain = if mesh_combine {
-            mesh_chain.to_vec()
-        } else {
-            Vec::new()
-        };
+        let mut child_mesh_chain = if mesh_combine { mesh_chain.cloned() } else { None };
         if let Some(raw) = own_raw {
-            child_mesh_chain.insert(
+            Arc::make_mut(child_mesh_chain.get_or_insert_with(Arc::default)).insert(
                 0,
                 PatchAncestor {
                     owner: self.layers,
@@ -1975,10 +2154,11 @@ impl<'a, T: EmoteDrawTarget> RenderContext<'a, T> {
                 },
             );
         }
+        let draw_warp_slice = draw_warps.as_deref().map_or(&[][..], Vec::as_slice);
         let mut mesh_grid = None;
         if kind == 0
             && content.text("src") != Some("blank")
-            && draw_warps.iter().any(|ancestor| ancestor.warp.is_some())
+            && draw_warp_slice.iter().any(|ancestor| ancestor.warp.is_some())
         {
             if number(LayerField::MeshTransform)? == 1.0 {
                 let dims = self.mesh_dimensions(&content)?;
@@ -1998,7 +2178,7 @@ impl<'a, T: EmoteDrawTarget> RenderContext<'a, T> {
                     self.player.mesh_quality_scale,
                 )?);
             } else {
-                let ancestor = draw_warps
+                let ancestor = draw_warp_slice
                     .iter()
                     .rev()
                     .find_map(|ancestor| ancestor.warp.as_ref())
@@ -2034,29 +2214,24 @@ impl<'a, T: EmoteDrawTarget> RenderContext<'a, T> {
             reference: None,
             depth,
             mesh_grid,
-            stencil_owners: stencil_owners.to_vec(),
+            stencil_owners: stencil_owners.cloned(),
         });
-        let mut child_stencils = stencil_owners.to_vec();
+        let mut child_stencils = stencil_owners.cloned();
         if number(LayerField::StencilType)? != 0.0 {
-            child_stencils.push(preorder_index);
+            Arc::make_mut(child_stencils.get_or_insert_with(Arc::default)).push(preorder_index);
         }
         //3f5db selects a physical parent only when its c0/c1 is active;
         //otherwise descendants use that parent's effective2c4 chain. Keep
         //the own patch for drawing, but pass it on only with recovered bit8.
         let mut child_warps = draw_warps;
-        if let Some(own) = child_warps
-            .last_mut()
-            .filter(|entry| entry.owner == self.layers)
+        if let Some(chain) = &mut child_warps
+            && chain.last().is_some_and(|entry| entry.owner == self.layers
+                && entry.warp.as_ref().is_none_or(|warp| !warp.propagate_to_children))
         {
-            if own
-                .warp
-                .as_ref()
-                .is_some_and(|warp| !warp.propagate_to_children)
-            {
+            let chain = Arc::make_mut(chain);
+            if let Some(own) = chain.last_mut() {
                 own.warp = None;
-            }
-            if own.warp.is_none() && !own.stops_geometry {
-                child_warps.pop();
+                if !own.stops_geometry { chain.pop(); }
             }
         }
         if let Some(children) = layer.get("children").and_then(PsbValue::list) {
@@ -2077,11 +2252,11 @@ impl<'a, T: EmoteDrawTarget> RenderContext<'a, T> {
                     time,
                     child_parent,
                     motion_opacity,
-                    &child_warps,
-                    &child_mesh_chain,
+                    child_warps.as_ref(),
+                    child_mesh_chain.as_ref(),
                     params,
                     depth + 1,
-                    &child_stencils,
+                    child_stencils.as_ref(),
                     pending,
                 )?;
             }
@@ -2114,7 +2289,7 @@ impl<'a, T: EmoteDrawTarget> RenderContext<'a, T> {
             self.sprite(
                 &draw.content,
                 draw.transform,
-                &draw.warps,
+                draw.warps.as_deref().map_or(&[], Vec::as_slice),
                 draw.mesh_grid,
                 draw.mesh_owner,
                 pass,
@@ -2180,7 +2355,7 @@ impl<'a, T: EmoteDrawTarget> RenderContext<'a, T> {
                 self.sprite(
                     &draw.content,
                     draw.transform,
-                    &draw.warps,
+                    draw.warps.as_deref().map_or(&[], Vec::as_slice),
                     draw.mesh_grid,
                     draw.mesh_owner,
                     pass,
@@ -2314,12 +2489,23 @@ impl<'a, T: EmoteDrawTarget> RenderContext<'a, T> {
         let (_, vertex_count) = grid.raster_layout()?;
         // Tiny unwarped quads are cheaper to rebuild. Larger grids reuse the
         // exact resolved world/ancestor inputs across ticks and mask passes.
-        let cache_key = (use_node_cache() && vertex_count > 4).then(|| mesh_vertex_key(self.viewport, transform, grid,
-            [left, top, width, height, ox, oy], warps, mesh_owner));
         let model = &self.player.model;
-        let cached = cache_key.as_ref().and_then(|key| {
-            model.node_cache(key).meshes.get(key).cloned()
-        });
+        let mut cache_hash = None;
+        let mut cached = None;
+        if use_node_cache() && vertex_count > 4 {
+            mesh_vertex_key(&mut self.mesh_key, self.viewport, transform, grid,
+                [left, top, width, height, ox, oy], warps, mesh_owner);
+            let hash = node_cache_hash(&self.mesh_key);
+            let mut cache = model.node_cache(hash);
+            // Admit recurring inputs. A moving mesh usually bypasses both
+            // the memo lookup and LRU insertion after the fingerprint check.
+            if cache.mesh_admission.observe(hash) {
+                cache_hash = Some(hash);
+                cached = cache.meshes.get(&self.mesh_key).cloned();
+            } else {
+                cache.meshes.misses += 1;
+            }
+        }
         let vertices = if let Some(vertices) = cached {
             vertices
         } else {
@@ -2344,11 +2530,11 @@ impl<'a, T: EmoteDrawTarget> RenderContext<'a, T> {
                 }
             }
             let vertices = Arc::new(vertices);
-            if let Some(key) = cache_key {
+            if let Some(hash) = cache_hash {
                 let value_bytes = vertices.capacity() * size_of::<[f64; 4]>();
                 let cached = Arc::clone(&vertices);
-                let mut cache = model.node_cache(&key);
-                cache.meshes.insert(key, cached, value_bytes);
+                let mut cache = model.node_cache(hash);
+                cache.meshes.insert(&self.mesh_key, cached, value_bytes);
             }
             vertices
         };
@@ -2547,7 +2733,7 @@ impl<'a> EmoteSpriteMesh<'a> {
 
 #[derive(Clone)]
 pub struct OwnedEmoteSpriteMesh {
-    source: String,
+    source: CpuTextureKey,
     opacity: f64,
     vertices: Arc<Vec<[f64; 4]>>,
     grid: CpuMeshGrid,
@@ -2556,14 +2742,15 @@ pub struct OwnedEmoteSpriteMesh {
 impl OwnedEmoteSpriteMesh {
     /// Resolve immutable draw state without copying an already prepared mesh.
     pub fn texture_opacity<'a>(&self, model: &'a CpuMotionModel) -> Result<(&'a CpuTexture, f64)> {
-        let texture = model.textures.get(&self.source)
+        let texture = model.textures.by_key(&self.source)
             .ok_or_else(|| unsupported("E-mote draw texture does not belong to model"))?;
         Ok((texture, self.opacity))
     }
 
     pub fn restore<'a>(self, model: &'a CpuMotionModel) -> Result<EmoteSpriteMesh<'a>> {
-        let (source, texture) = model.textures.get_key_value(&self.source)
+        let texture = model.textures.by_key(&self.source)
             .ok_or_else(|| unsupported("E-mote draw texture does not belong to model"))?;
+        let source = texture.key().ok_or_else(|| unsupported("E-mote draw texture does not belong to model"))?.name.as_ref();
         Ok(EmoteSpriteMesh {
             source, texture, opacity: self.opacity, vertices: self.vertices, grid: self.grid,
         })
@@ -2576,17 +2763,21 @@ impl EmoteSpriteMesh<'_> {
     }
 
     pub fn into_owned(self) -> OwnedEmoteSpriteMesh {
+        let source = self.texture.key_for_source(self.source).cloned()
+            .unwrap_or_else(|| CpuTextureKey { slot: u32::MAX, name: self.source.into() });
         OwnedEmoteSpriteMesh {
-            source: self.source.to_owned(), opacity: self.opacity,
+            source, opacity: self.opacity,
             vertices: self.vertices, grid: self.grid,
         }
     }
 
     /// Keep evaluated geometry and borrow its texture from the shared model.
     pub fn retain<'a>(self, model: &'a CpuMotionModel) -> Result<EmoteSpriteMesh<'a>> {
-        let (source, texture) = model.textures.get_key_value(self.source)
-            .filter(|(_, texture)| std::ptr::eq(*texture, self.texture))
+        let texture = self.texture.key_for_source(self.source).and_then(|key| model.textures.by_key(key))
+            .or_else(|| model.textures.get(self.source))
+            .filter(|texture| std::ptr::eq(*texture, self.texture))
             .ok_or_else(|| unsupported("E-mote draw texture does not belong to model"))?;
+        let source = texture.key().ok_or_else(|| unsupported("E-mote draw texture does not belong to model"))?.name.as_ref();
         Ok(EmoteSpriteMesh { source, texture, opacity: self.opacity, vertices: self.vertices, grid: self.grid })
     }
 
@@ -2757,6 +2948,49 @@ impl EmoteDrawTarget for CpuDrawTarget<'_> {
                 self.columns,
             )?;
         }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct CpuRasterMeshes {
+    draws: Vec<OwnedEmoteSpriteMesh>,
+    bytes: usize,
+    declined: bool,
+}
+
+impl CpuRasterMeshes {
+    fn matches(&self, other: &Self) -> bool {
+        !self.declined && !other.declined && self.draws.len() == other.draws.len()
+            && self.draws.iter().zip(&other.draws).all(|(left, right)| {
+                left.source.slot == right.source.slot
+                    && Arc::ptr_eq(&left.source.name, &right.source.name)
+                    && left.grid.columns == right.grid.columns && left.grid.rows == right.grid.rows
+                    && left.opacity.to_bits() == right.opacity.to_bits()
+                    && (Arc::ptr_eq(&left.vertices, &right.vertices)
+                        || left.vertices.len() == right.vertices.len()
+                        && left.vertices.iter().zip(right.vertices.iter()).all(|(left, right)|
+                            left.map(f64::to_bits) == right.map(f64::to_bits)))
+            })
+    }
+}
+
+impl EmoteDrawTarget for CpuRasterMeshes {
+    type Stencil = ();
+
+    fn new_stencil(&mut self, _viewport: CpuViewport, _clear: u8) -> Result<()> {
+        Err(unsupported("E-mote CPU raster reuse requires color-only draws"))
+    }
+
+    fn draw_sprite(&mut self, _viewport: CpuViewport, mesh: EmoteSpriteMesh<'_>, pass: EmoteSpritePass<'_, ()>) -> Result<()> {
+        const MAX_RETAINED_BYTES: usize = 512 * 1024;
+        self.bytes = self.bytes.saturating_add(
+            size_of::<OwnedEmoteSpriteMesh>() * 2 + mesh.vertices.capacity() * size_of::<[f64; 4]>(),
+        );
+        if self.bytes > MAX_RETAINED_BYTES || !matches!(pass, EmoteSpritePass::Color(None)) {
+            return Err(EmoteError::Capacity);
+        }
+        self.draws.push(mesh.into_owned());
         Ok(())
     }
 }
@@ -2993,6 +3227,9 @@ fn raster(
         .fold(f64::NEG_INFINITY, f64::max)
         .ceil()
         .clamp(0.0, f64::from(height)) as usize;
+    if xmin >= xmax || ymin >= ymax {
+        return Ok(());
+    }
     let top_left = |a: [f64; 4], b: [f64; 4]| b[1] < a[1] || (b[1] == a[1] && b[0] > a[0]);
     let inclusive = [
         top_left(v[1], v[2]),
@@ -3007,7 +3244,7 @@ fn raster(
     let edges = [(v[1], v[2]), (v[2], v[0]), (v[0], v[1])].map(|(a, b)| {
         (a[0], a[1], b[0] - a[0], b[1] - a[1])
     });
-    let (bytes, bgra) = texture.upload_pixels();
+    let (bytes, bgra) = texture.upload_pixels()?;
     let texels = bytes.as_chunks::<4>().0;
     for y in ymin..ymax {
         let selected = if let Some(rows) = columns {
@@ -3204,8 +3441,8 @@ impl CpuPlayerRenderState {
     ) -> bool {
         self.matches(player, viewport, variables)
             || (self.same_draw_parameters(player, viewport)
-            && self.references.has_tick(f64::from_bits(self.pose.time) as f32, &self.variables)
-            && player.reference_timelines.has_tick(player.frame as f32, variables)
+            && self.references.has_render_tick(f64::from_bits(self.pose.time) as f32, &self.variables)
+            && player.reference_timelines.has_render_tick(player.frame as f32, variables)
             && self.references.same_selected_owners(&player.reference_timelines)
             )
     }
@@ -3234,14 +3471,19 @@ struct CachedRaster {
     variables: BTreeMap<String, f64>,
     references: super::timeline::CpuReferenceTimelines,
     frame: EmoteRasterFrame,
+    cpu_meshes: Option<CpuRasterMeshes>,
 }
 
 impl CachedRaster {
-    fn matches(&self, player: &CpuPlayer, pose: &RasterPose, variables: &BTreeMap<String, f64>) -> bool {
-        self.frame.is_valid()
-            && std::ptr::eq(self.model.as_ptr(), Arc::as_ptr(&player.model))
+    fn same_motion(&self, player: &CpuPlayer) -> bool {
+        std::ptr::eq(self.model.as_ptr(), Arc::as_ptr(&player.model))
             && self.object == player.object
             && self.motion == player.motion
+    }
+
+    fn matches(&self, player: &CpuPlayer, pose: &RasterPose, variables: &BTreeMap<String, f64>) -> bool {
+        self.frame.is_valid()
+            && self.same_motion(player)
             && self.pose == *pose
             && super::timeline::same_variable_bits(&self.variables, variables)
             && self.references.same_render_state(&player.reference_timelines)
@@ -3373,7 +3615,7 @@ impl CpuTask {
             check_strict_warnings(&warnings)?;
             return Ok(cached.frame.clone());
         }
-        self.raster_cache = None;
+        let previous = self.raster_cache.take();
         let accelerated = if let Some(rasterizer) = rasterizer {
             let mut warnings = Vec::new();
             self.append_owner_warnings(&mut warnings);
@@ -3382,12 +3624,36 @@ impl CpuTask {
         } else {
             None
         };
-        let frame = match accelerated {
-            Some(frame) => frame,
+        let (frame, cpu_meshes) = match accelerated {
+            Some(frame) => (frame, None),
             None => {
-                let mut preview = player.render_resolved(viewport, &variables, std::mem::take(scratch))?;
-                self.append_owner_warnings(&mut preview.warnings);
-                preview.into_strict()?
+                let prior = previous.as_ref().filter(|cached| cached.same_motion(player));
+                let mut meshes = CpuRasterMeshes::default();
+                let capture = prior.and_then(|cached| cached.cpu_meshes.as_ref()).is_none_or(|meshes| !meshes.declined);
+                let (frame, retained) = if capture
+                    && let Ok(mut diagnostics) = player.draw_primitives_resolved(viewport, &variables, &mut meshes)
+                {
+                    if let Some(cached) = prior.filter(|cached| cached.pose.size == pose.size
+                        && cached.pose.mapping == pose.mapping && cached.frame.is_valid()
+                        && cached.cpu_meshes.as_ref().is_some_and(|previous| previous.matches(&meshes)))
+                    {
+                        self.append_owner_warnings(&mut diagnostics.warnings);
+                        check_strict_warnings(&diagnostics.warnings)?;
+                        (cached.frame.clone(), previous.and_then(|entry| entry.cpu_meshes))
+                    } else {
+                        let mut preview = player.render_cpu_meshes(viewport, &meshes, diagnostics, std::mem::take(scratch))?;
+                        self.append_owner_warnings(&mut preview.warnings);
+                        (preview.into_strict()?, Some(meshes))
+                    }
+                } else {
+                    // Preserve the normal streaming render for stencils,
+                    // large geometry and errors from pose collection.
+                    drop(meshes);
+                    let mut preview = player.render_resolved(viewport, &variables, std::mem::take(scratch))?;
+                    self.append_owner_warnings(&mut preview.warnings);
+                    (preview.into_strict()?, Some(CpuRasterMeshes { declined: true, ..Default::default() }))
+                };
+                (frame, retained)
             }
         };
         self.raster_cache = Some(CachedRaster {
@@ -3398,6 +3664,7 @@ impl CpuTask {
             variables,
             references: player.reference_timelines.clone(),
             frame: frame.clone(),
+            cpu_meshes,
         });
         Ok(frame)
     }
@@ -3441,10 +3708,12 @@ pub struct CpuEmoteBackend {
     models: BTreeMap<(Vec<u8>, u32), Vec<Weak<CpuMotionModel>>>,
     archived_models: Vec<ArchivedModel>,
     recent_m2_model: Option<RecentM2Model>,
+    recent_m2_budget: usize,
     retained_m2_models: Vec<(RecentM2Model, usize)>,
     retained_m2_budget: usize,
     retained_m2_bytes: usize,
     raster_scratch: Vec<u8>,
+    controller_scratch: BTreeMap<String, f64>,
     rasterizer: Option<HostRasterizer>,
     surface_mixer: Option<super::EmoteSurfaceMixer>,
     surface_prepare: Option<super::EmoteSurfacePrepare>,
@@ -3485,10 +3754,12 @@ impl CpuEmoteBackend {
             models: BTreeMap::new(),
             archived_models: Vec::new(),
             recent_m2_model: None,
+            recent_m2_budget: RECENT_M2_MODEL_BYTES,
             retained_m2_models: Vec::new(),
             retained_m2_budget: 0,
             retained_m2_bytes: 0,
             raster_scratch: Vec::new(),
+            controller_scratch: BTreeMap::new(),
             rasterizer: None,
             surface_mixer: None,
             surface_prepare: None,
@@ -3578,10 +3849,8 @@ impl CpuEmoteBackend {
     fn remember_recent_m2_model(&mut self, prior: Option<RecentM2Model>) {
         if let Some(prior) = prior.filter(|prior| Arc::strong_count(&prior.model) == 1) {
             let model = &prior.model;
-            let estimated = model.estimated_document_bytes() + model.textures.iter()
-                .map(|(name, texture)| name.capacity() + texture.extra_storage_bytes() + size_of::<CpuTexture>())
-                .sum::<usize>();
-            if estimated <= RECENT_M2_MODEL_BYTES {
+            let estimated = model.estimated_document_bytes() + model.textures.estimated_storage_bytes();
+            if estimated <= self.recent_m2_budget {
                 self.recent_m2_model = Some(prior);
             }
         }
@@ -3708,6 +3977,15 @@ impl CpuEmoteBackend {
     }
 }
 impl EmoteBackend for CpuEmoteBackend {
+    fn set_model_cache_budget(&mut self, bytes: usize) {
+        let recent = (bytes / 4).min(RECENT_M2_MODEL_BYTES);
+        if recent < self.recent_m2_budget {
+            self.recent_m2_model = None;
+        }
+        self.recent_m2_budget = recent;
+        self.set_m2_retention_budget(bytes - recent);
+    }
+
     fn debug_m2_text_cp932(&self) -> Result<Vec<u8>> {
         let mut text = super::m2live::CpuM2DebugText::default();
         for (&task, state) in &self.players {
@@ -4484,6 +4762,7 @@ impl EmoteBackend for CpuEmoteBackend {
             .clone();
         let p = &mut player;
         let mut next_owner = state.m2_owner.clone();
+        let current = &mut self.controller_scratch;
         let mut clock = state.original_clock;
         let step = if self.original_task_clock {
             clock.advance(tick.task_elapsed)
@@ -4496,8 +4775,8 @@ impl EmoteBackend for CpuEmoteBackend {
                 // one update producing the new static surface, then restores
                 // it after 174040. Preserve the original requested raw word.
                 let raw = owner.state.requested_raw_10c.unwrap_or(1);
-                let current = p.controller_variables()?;
-                owner.apply_907(0, &mut p.variables, &current)?;
+                p.controller_variables_into(current)?;
+                owner.apply_907(0, &mut p.variables, current)?;
                 owner.state.requested_raw_10c = Some(raw);
             }
             let immediate = owner.state.engine_enable_10 == Some(0);
@@ -4506,14 +4785,15 @@ impl EmoteBackend for CpuEmoteBackend {
             }
             //173f0e prepares the distinct force accumulator before16d250.
             owner.force.prepare();
-            p.consume_m2_values(owner)?;
+            p.controller_variables_into(current)?;
+            p.update_m2_values(owner, immediate, current)?;
             owner.pending_timed.clear();
             //193090 runs after the value table and before blink/lip. Its
             //1837a0 output uses the real zero-duration driver setter.
-            let current = p.controller_variables()?;
-            let force_targets = owner.advance_force(tick.task_elapsed, &current)?;
-            p.m2_timed_variables.submit_targets(
-                &p.model.document.root, &current, &mut p.variables, &force_targets,
+            p.controller_variables_into(current)?;
+            let force_targets = owner.advance_force(tick.task_elapsed, current)?;
+            p.m2_timed_variables.submit_targets_in_place(
+                &p.model.document.root, current, &mut p.variables, &force_targets,
             )?;
             //Original173f1f consumes the owner table before bank writes;
             //173fde/17401e stage the next update's absolute values.
@@ -4521,24 +4801,23 @@ impl EmoteBackend for CpuEmoteBackend {
             owner.advance_lip(tick.lip_elapsed, &mut p.variables)?;
             //174083 invokes191910 before virtualfc. It waits for the same
             //live chain map and driverf0 timers used by the ordinary wait.
-            let current = p.controller_variables()?;
-            let action_targets = owner.action.advance(tick.task_elapsed, &current,
+            p.controller_variables_into(current)?;
+            let action_targets = owner.action.advance(tick.task_elapsed, current,
                 owner.value_table.chain_count() != 0, p.driver_busy())?;
-            p.m2_timed_variables.submit_targets(
-                &p.model.document.root, &current, &mut p.variables, &action_targets,
+            p.m2_timed_variables.submit_targets_in_place(
+                &p.model.document.root, current, &mut p.variables, &action_targets,
             )?;
         }
-        p.advance_frames_in_place(step)?;
+        p.advance_frames_in_place(step, current)?;
         if surface_pending && surface_enabled {
             if let Some(owner) = next_owner.as_mut() {
-                let current = p.controller_variables()?;
-                owner.apply_907(owner.state.requested_raw_10c.unwrap_or(1), &mut p.variables, &current)?;
+                p.controller_variables_into(current)?;
+                owner.apply_907(owner.state.requested_raw_10c.unwrap_or(1), &mut p.variables, current)?;
             }
         }
         //Commit reference clocks on every complete driver update, even when
         //this tick has no draw or only captures a manager surface.
         p.update_reference_timelines_in_place()?;
-        let mut surface = state.surface.clone();
         if surface_pending {
             if next_owner.as_ref().is_some_and(|owner|
                 !owner.pending_effects.is_empty() || owner.sidecar_diagnostics().next().is_some()) {
@@ -4547,18 +4826,21 @@ impl EmoteBackend for CpuEmoteBackend {
             let device_modulation = state.tint_argb() == 0xffff_ffff || self.surface_tinter.is_some();
             let prepare = self.surface_prepare.filter(|_| device_modulation);
             let accelerated = if let Some(rasterizer) = self.surface_rasterizer.filter(|_| device_modulation && surface_enabled) {
-                rasterizer(p, self.viewport, &p.effective_variables()?)
+                p.controller_variables_into(current)?;
+                p.apply_driver_outputs(current)?;
+                rasterizer(p, self.viewport, current)
             } else { None };
             let endpoint = match accelerated {
                 Some(frame) => frame,
                 None => p.render_strict(self.viewport)?,
             };
+            let mut surface = state.surface.clone();
             surface.begin(endpoint, surface_enabled, prepare)?;
+            state.surface = surface;
         }
         state.player = Some(player);
         state.m2_owner = next_owner;
         state.original_clock = clock;
-        state.surface = surface;
         Ok(())
     }
     fn bind_m2_lip_curve(
@@ -4934,15 +5216,47 @@ mod tests {
             layer_timelines: None,
             parameter_slots: Arc::default(),
             node_cache: Arc::default(),
-            textures: [("atlas".into(), CpuTexture::from_rgba(1, 1, vec![200, 100, 50, 255]).unwrap())].into(),
+            textures: CpuTextures::default(),
             base_object: "actor".into(), base_motion: "idle".into(),
         };
+        model.textures.insert("atlas".into(), CpuTexture::from_rgba(1, 1, vec![200, 100, 50, 255])?)?;
         model.prepare_layer_timelines();
         let mut backend = CpuEmoteBackend::new(CpuViewport { width: 3, height: 2,
             origin_x: 0.0, origin_y: 0.0, scale: 1.0, time_units_per_frame: 1.0 })?;
         backend.create_task(1)?;
         backend.players.get_mut(&1).unwrap().player = Some(CpuPlayer::new(model));
         Ok(backend)
+    }
+
+    #[test]
+    fn controller_scratch_reuses_base_names_and_resets_derived_values() -> Result<()> {
+        let mut backend = backend()?;
+        let player = backend.players.get_mut(&1).unwrap().player.as_mut().unwrap();
+        Arc::get_mut(&mut player.model).unwrap().document = Arc::new(PsbDocument::from_test_root(object([
+            ("metadata", object([("mouthControl", PsbValue::List(vec![object([
+                ("label", PsbValue::String("mouth".into())),
+                ("talkLabel", PsbValue::String("talk".into())),
+                ("beginFrame", PsbValue::Integer(3)),
+            ])]))])),
+        ])));
+        player.variables.insert("signed zero".into(), -0.0);
+        player.variables.insert("talk".into(), 8.0);
+        let mut current = BTreeMap::new();
+        player.controller_variables_into(&mut current)?;
+        let zero_key = current.get_key_value("signed zero").unwrap().0.as_ptr();
+        assert_eq!(current["mouth"], 3.0);
+        assert_eq!(current["talk"], 8.0);
+
+        player.variables.remove("talk");
+        player.variables.insert("mouth".into(), 1.75);
+        player.variables.insert("nan".into(), f64::from_bits(0x7ff8_0000_0000_0011));
+        player.controller_variables_into(&mut current)?;
+        assert!(super::super::timeline::same_variable_bits(&current, &player.controller_variables()?));
+        assert_eq!(current.get_key_value("signed zero").unwrap().0.as_ptr(), zero_key);
+        assert_eq!(current["signed zero"].to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(current["talk"].to_bits(), 0.0_f64.to_bits());
+        assert_eq!(current["mouth"], 1.0);
+        Ok(())
     }
 
     #[test]
@@ -4969,7 +5283,7 @@ mod tests {
                 let mut model = CpuMotionModel {
                     document: Arc::new(PsbDocument::from_test_root(root)),
                     layer_timelines: None, parameter_slots: Arc::default(), node_cache: Arc::default(),
-                    textures: BTreeMap::new(), base_object: "actor".into(), base_motion: "idle".into(),
+                    textures: CpuTextures::default(), base_object: "actor".into(), base_motion: "idle".into(),
                 };
                 if indexed { model.prepare_layer_timelines(); }
                 let mut player = CpuPlayer::new(model);
@@ -5014,7 +5328,7 @@ mod tests {
                 layer_timelines: None,
                 parameter_slots: Arc::default(),
                 node_cache: Arc::default(),
-                textures: BTreeMap::new(),
+                textures: CpuTextures::default(),
                 base_object: "actor".into(),
                 base_motion: "idle".into(),
             })
@@ -5041,10 +5355,11 @@ mod tests {
                 visible_layers: Vec::new(),
                 parameter_values: Vec::new(),
                 parameter_cursors: Vec::new(),
+                mesh_key: Vec::new(),
                 reference_raw_time: player.frame,
             };
             assert!(context.collect_motion("actor", "idle", 0.0, Transform::identity(),
-                &[], 0, &[], &mut Vec::new(), false).is_err());
+                None, 0, &[], &mut Vec::new(), false).is_err());
             assert!(context.reference_path.is_empty());
             assert_eq!(context.reference_raw_time, player.frame);
             assert_eq!(context.references.owner_paths(), expected_owners);
@@ -5115,20 +5430,31 @@ mod tests {
         let grid = CpuMeshGrid { columns: 4, rows: 4 };
         let transform = Transform::identity();
         let coords = [0.0, 0.0, 10.0, 20.0, 0.0, 0.0];
-        let key = mesh_vertex_key(viewport, transform, grid, coords, &[], 0);
+        let key_for = |viewport, transform, coords, chain: &[MeshAncestor], owner| {
+            let mut key = Vec::new();
+            mesh_vertex_key(&mut key, viewport, transform, grid, coords, chain, owner);
+            key
+        };
+        let key = key_for(viewport, transform, coords, &[], 0);
         let mut moved = transform; moved.m[4] = 1.0;
-        assert_ne!(key, mesh_vertex_key(viewport, moved, grid, coords, &[], 0));
+        assert_ne!(key, key_for(viewport, moved, coords, &[], 0));
         let mut faded = transform; faded.opacity = 31;
-        assert_eq!(key, mesh_vertex_key(viewport, faded, grid, coords, &[], 0));
+        assert_eq!(key, key_for(viewport, faded, coords, &[], 0));
         let mut resized = viewport; resized.scale = 1.5;
-        assert_ne!(key, mesh_vertex_key(resized, transform, grid, coords, &[], 0));
+        assert_ne!(key, key_for(resized, transform, coords, &[], 0));
         let mut next_icon = coords; next_icon[0] = 20.0;
-        assert_ne!(key, mesh_vertex_key(viewport, transform, grid, next_icon, &[], 0));
+        assert_ne!(key, key_for(viewport, transform, next_icon, &[], 0));
         let parent = MeshAncestor { owner: 1, warp: None, stops_geometry: true };
         let chain = [parent];
-        let parent_key = mesh_vertex_key(viewport, transform, grid, coords, &chain, 0);
+        let parent_key = key_for(viewport, transform, coords, &chain, 0);
         assert_ne!(key, parent_key);
-        assert_ne!(parent_key, mesh_vertex_key(viewport, transform, grid, coords, &chain, 1));
+        assert_eq!(parent_key, key_for(viewport, transform, coords, &chain, 1));
+        let chain = [
+            MeshAncestor { owner: 2, warp: None, stops_geometry: true },
+            MeshAncestor { owner: 3, warp: None, stops_geometry: false },
+            chain[0].clone(),
+        ];
+        assert_eq!(parent_key, key_for(viewport, transform, coords, &chain, 0));
     }
 
     #[test]
@@ -5218,6 +5544,67 @@ mod tests {
     }
 
     #[test]
+    fn cpu_pose_decodes_only_referenced_psb_atlas_and_reuses_filtered_pixels() -> Result<()> {
+        let mut backend = backend()?;
+        let viewport = backend.viewport;
+        let raw = Arc::new(vec![0x80, 50, 100, 200, 255, 0xf0, 0x0f]);
+        let active = CpuTexture::from_psb(3, 1, "RGBA8", "win", 2, raw.clone(), 0..5)?;
+        let idle = CpuTexture::from_psb(1, 1, "RGBA4444", "common", 0, raw.clone(), 5..7)?;
+        assert!(!active.pixels_available());
+        assert!(!idle.pixels_available());
+        assert_eq!(active.upload_byte_len(), 12);
+        active.check()?;
+        assert!(!active.pixels_available());
+        assert!(CpuTexture::from_psb(3, 1, "RGBA8", "win", 2, raw.clone(), 0..4).is_err());
+        assert!(CpuTexture::from_psb(2, 1, "RGBA4444", "common", 0, raw.clone(), 5..7).is_err());
+        let borrowed = CpuTexture::from_psb(1, 1, "RGBA8", "common", 0, raw.clone(), 1..5)?;
+        assert_eq!(borrowed.upload_pixels()?.0.as_ptr(), raw[1..5].as_ptr());
+
+        let mut reference = backend.player(1)?.model.as_ref().clone();
+        let mut rgba = decode_emote_texture("RGBA8", "win", 3, 1, &raw[..5])?;
+        super::super::texture::apply_m2_texture_filter(&mut rgba, 2);
+        reference.textures.insert("atlas".into(), CpuTexture::from_rgba(3, 1, rgba)?)?;
+        let reference = CpuPlayer::new(reference).render_strict(viewport)?;
+        let player = backend.player_mut(1)?;
+        let model = Arc::get_mut(&mut player.model).unwrap();
+        model.textures.insert("atlas".into(), active.clone())?;
+        model.textures.insert("unused".into(), idle.clone())?;
+        for (x, y) in [(-3.0, 0.0), (0.0, 2.0)] {
+            backend.player_mut(1)?.set_root_affine([1.0, 0.0, 0.0, 1.0, x, y])?;
+            let clipped = backend.render_rgba(1)?;
+            assert!(clipped.rgba()?.iter().all(|&byte| byte == 0));
+            assert!(!active.pixels_available());
+        }
+        backend.player_mut(1)?.set_root_affine([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])?;
+        let output = backend.render_rgba(1)?;
+        assert_eq!(output.rgba()?, reference.rgba()?);
+        assert!(active.pixels_available());
+        assert!(!idle.pixels_available());
+        let texture = backend.player(1)?.model.textures.get("atlas").unwrap();
+        assert_eq!(texture.upload_pixels()?.0.as_ptr(), active.upload_pixels()?.0.as_ptr());
+        Ok(())
+    }
+
+    #[test]
+    fn owned_sprite_texture_slots_follow_model_identity_and_fall_back_by_name() -> Result<()> {
+        let backend = backend()?;
+        let model = backend.player(1)?.shared_motion_model();
+        let texture = model.textures.get("atlas").unwrap();
+        let mesh = EmoteSpriteMesh::from_grid("atlas", texture, 1.0, vec![[0.0; 4]; 4],
+            CpuMeshGrid { columns: 1, rows: 1 })?.into_owned();
+        assert!(Arc::ptr_eq(&mesh.source.name, &texture.key().unwrap().name));
+        assert!(std::ptr::eq(mesh.texture_opacity(model)?.0, texture));
+
+        let mut replacement = (**model).clone();
+        replacement.textures.clear();
+        replacement.textures.insert("other".into(), CpuTexture::from_rgba(1, 1, vec![33; 4])?)?;
+        assert!(mesh.texture_opacity(&replacement).is_err());
+        replacement.textures.insert("atlas".into(), CpuTexture::from_rgba(1, 1, vec![11; 4])?)?;
+        assert_eq!(mesh.restore(&replacement)?.texture.upload_pixels()?.0, &[11; 4]);
+        Ok(())
+    }
+
+    #[test]
     fn final_quad_tint_prefers_host_hook_without_recoloring_manager_capture() -> Result<()> {
         let mut backend = backend()?;
         backend.set_surface_tinter(|frame, argb| {
@@ -5285,6 +5672,7 @@ mod tests {
             pose: RasterPose::new(player, backend.viewport), variables: player.effective_variables()?,
             references: player.reference_timelines.clone(),
             frame: EmoteRasterFrame::from_device(3, 2, [0, 0], Arc::new(RetiredDevice))?,
+            cpu_meshes: None,
         });
         let rebuilt = state.render_model(backend.viewport, &mut Vec::new(), None)?;
         assert!(rebuilt.device().is_none(), "retired cached GPU frame must not bypass the rasterizer");
@@ -5430,11 +5818,12 @@ mod tests {
         assert_eq!(moved.rgba().unwrap(), backend.render_preview(1)?.frame.rgba().unwrap());
         backend.player_mut(1)?.reference_timelines.mark_tick(1.0, BTreeMap::new());
         let refreshed = backend.render_rgba(1)?;
-        assert!(!Arc::ptr_eq(&moved.pixels, &refreshed.pixels));
+        assert!(Arc::ptr_eq(&moved.pixels, &refreshed.pixels),
+            "the reference tick leaves the sampled raster inputs unchanged");
         assert_eq!(moved.rgba().unwrap(), refreshed.rgba().unwrap());
 
         let mut model = (*backend.player(1)?.model).clone();
-        model.textures.insert("atlas".into(), CpuTexture::from_rgba(1, 1, vec![60, 100, 50, 255])?);
+        model.textures.insert("atlas".into(), CpuTexture::from_rgba(1, 1, vec![60, 100, 50, 255])?)?;
         backend.player_mut(1)?.model = Arc::new(model);
         let replacement = backend.render_rgba(1)?;
         assert_ne!(replacement.rgba().unwrap(), refreshed.rgba().unwrap());
@@ -5512,6 +5901,28 @@ mod tests {
             &presented.pixels,
             &backend.players.get(&1).unwrap().surface.capture().unwrap().pixels,
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn cpu_raster_reuses_exact_meshes_across_ticks_and_rebuilds_changed_pixels() -> Result<()> {
+        let mut backend = backend()?;
+        let viewport = backend.viewport;
+        let first = backend.render_rgba(1)?;
+        assert_eq!(first.rgba()?, backend.player(1)?.render_strict(viewport)?.rgba()?);
+        assert_eq!(first.alpha_bounds()?, Some([0, 0, 1, 1]));
+
+        backend.advance(1, EmoteTick { task_elapsed: 1, lip_elapsed: None, increment: 1 })?;
+        assert_eq!(backend.player(1)?.frame, 1.0);
+        let reused = backend.render_rgba(1)?;
+        assert!(Arc::ptr_eq(&first.pixels, &reused.pixels));
+        assert_eq!(reused.rgba()?, backend.player(1)?.render_strict(viewport)?.rgba()?);
+
+        backend.player_mut(1)?.root_affine[4] = 1.0;
+        let moved = backend.render_rgba(1)?;
+        assert!(!Arc::ptr_eq(&first.pixels, &moved.pixels));
+        assert_eq!(moved.rgba()?, backend.player(1)?.render_strict(viewport)?.rgba()?);
+        assert_eq!(moved.alpha_bounds()?, Some([1, 0, 2, 1]));
         Ok(())
     }
 

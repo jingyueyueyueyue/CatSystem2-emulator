@@ -1265,10 +1265,7 @@ pub(super) fn discover_start_entry(resources: &ResourceIndex) -> Option<String> 
         "system/config/startup.xml",
         "system/startup.xml",
     ] {
-        let Ok(bytes) = resources.read(name) else {
-            continue;
-        };
-        let Ok(config) = ConfigXml::parse_runtime(&bytes) else {
+        let Some(config) = resources.discover_startup_file(name) else {
             continue;
         };
         let Some(start) = config.text(&[b"document", b"SCRIPT", b"start"]) else {
@@ -1296,8 +1293,7 @@ pub(super) fn discover_screen_size(resources: &ResourceIndex) -> Result<[u32; 2]
     for name in [
         "config/startup.xml", "startup.xml", "system/config/startup.xml", "system/startup.xml",
     ] {
-        let Ok(bytes) = resources.read(name) else { continue };
-        let Ok(config) = ConfigXml::parse_runtime(&bytes) else { continue };
+        let Some(config) = resources.discover_startup_file(name) else { continue };
         let width = config.integer(&[b"document", b"SCREEN", b"width"], 800);
         let height = config.integer(&[b"document", b"SCREEN", b"height"], 600);
         let width = config.integer(&[b"document", b"SCREEN", b"v_width"], width);
@@ -1318,10 +1314,7 @@ pub(super) fn discover_heap_size(resources: &ResourceIndex) -> usize {
         "system/config/startup.xml",
         "system/startup.xml",
     ] {
-        let Ok(bytes) = resources.read(name) else {
-            continue;
-        };
-        let Ok(config) = ConfigXml::parse_runtime(&bytes) else {
+        let Some(config) = resources.discover_startup_file(name) else {
             continue;
         };
         let value = config.integer(&[b"document", b"ETC", b"heap"], 0);
@@ -1339,8 +1332,7 @@ pub(super) fn discover_shared_slots(resources: &ResourceIndex) -> Option<usize> 
         "system/config/startup.xml",
         "system/startup.xml",
     ] {
-        let Ok(bytes) = resources.read(name) else { continue };
-        let Ok(config) = ConfigXml::parse_runtime(&bytes) else { continue };
+        let Some(config) = resources.discover_startup_file(name) else { continue };
         let value = config.integer(&[b"document", b"GAME", b"flag", b"max"], -1);
         if value >= 0 {
             return usize::try_from(value).ok();
@@ -1356,10 +1348,7 @@ pub(super) fn discover_auto_select(resources: &ResourceIndex) -> u32 {
         "system/config/startup.xml",
         "system/startup.xml",
     ] {
-        let Ok(bytes) = resources.read(name) else {
-            continue;
-        };
-        let Ok(config) = ConfigXml::parse_runtime(&bytes) else {
+        let Some(config) = resources.discover_startup_file(name) else {
             continue;
         };
         let value = config.integer(&[b"document", b"GAME", b"autoselect"], i32::MIN);
@@ -1376,10 +1365,7 @@ pub(super) fn discover_sound_groups(resources: &ResourceIndex) -> (Vec<SoundGrou
         "soundconf.xml".to_owned(),
     ];
     for startup in ["config/startup.xml", "startup.xml"] {
-        let Ok(bytes) = resources.read(startup) else {
-            continue;
-        };
-        let Ok(config) = ConfigXml::parse_runtime(&bytes) else {
+        let Some(config) = resources.discover_startup_file(startup) else {
             continue;
         };
         let Some(name) = config.text(&[b"document", b"SOUNDCONFIG"]) else {
@@ -1412,10 +1398,7 @@ pub(super) fn discover_sound_groups(resources: &ResourceIndex) -> (Vec<SoundGrou
     }
 
     for startup in ["config/startup.xml", "startup.xml"] {
-        let Ok(bytes) = resources.read(startup) else {
-            continue;
-        };
-        let Ok(config) = ConfigXml::parse_runtime(&bytes) else {
+        let Some(config) = resources.discover_startup_file(startup) else {
             continue;
         };
         let groups = parse_sound_groups(&config, false);
@@ -1432,10 +1415,7 @@ pub(super) fn discover_sound_config(resources: &ResourceIndex) -> DesktopSoundCo
         "soundconf.xml".to_owned(),
     ];
     for startup in ["config/startup.xml", "startup.xml"] {
-        let Ok(bytes) = resources.read(startup) else {
-            continue;
-        };
-        let Ok(config) = ConfigXml::parse_runtime(&bytes) else {
+        let Some(config) = resources.discover_startup_file(startup) else {
             continue;
         };
         if let Some(name) = config.text(&[b"document", b"SOUNDCONFIG"]) {
@@ -1875,7 +1855,7 @@ pub(super) fn expand_kcs_format_observed(
                 }
                 text
             }
-            b'c' => vec![vm.read(address, 1)?[0]],
+            b'c' => vec![vm.read_u8(address)?],
             b'f' => {
                 let value = f32::from_bits(vm.read_u32(address)?);
                 let text = match precision {
@@ -1961,10 +1941,7 @@ pub(super) fn write_kcs_terminated(
     value: &[u8],
     terminators: usize,
 ) -> cs2_script::Result<()> {
-    let mut output = Vec::with_capacity(value.len() + terminators);
-    output.extend_from_slice(value);
-    output.resize(output.len() + terminators, 0);
-    vm.write(target, &output)
+    vm.write_padded(target, value, terminators)
 }
 
 pub(super) fn native_state_error(message: &'static str) -> cs2_script::ScriptError {
@@ -2089,8 +2066,9 @@ pub(super) fn decode_motion_snapshot_name(record: &[u8]) -> cs2_script::Result<V
 
 pub(super) fn load_motion_program(
     resources: &ResourceIndex,
+    programs: &mut native_tasks::ScriptPrograms,
     name: &[u8],
-) -> cs2_script::Result<Option<KcsProgram>> {
+) -> cs2_script::Result<Option<std::sync::Arc<KcsProgram>>> {
     let name = ScriptTextEncoding::Cp932.decode(trim_nul(name));
     if name.is_empty() {
         return Ok(None);
@@ -2098,13 +2076,11 @@ pub(super) fn load_motion_program(
     let resolved = resources.category_names(b"mot", &name)
         .map_err(|_| native_state_error("motion restore category resolution failed"))?
         .into_iter().next().ok_or_else(|| native_state_error("motion restore category resolved no name"))?;
-    let Some(bytes) = resources.read_mode(&resolved, cs2_runtime::resource_router::ResourceMode::LooseFirst)
+    let Some(candidate) = resources.resolve_mode_candidate(&resolved, cs2_runtime::resource_router::ResourceMode::LooseFirst)
         .map_err(|_| native_state_error("motion restore resource routing/read failed"))? else {
         return Ok(None);
     };
-    KcsProgram::parse(&bytes)
-        .map(Some)
-        .map_err(|_| native_state_error("motion resource is not a valid KCS program"))
+    programs.load(resources, candidate, "motion restore resource routing/read failed").map(Some)
 }
 
 pub(super) fn create_motion_runner(
@@ -2858,7 +2834,7 @@ pub(super) fn read_native_expression(
 ) -> cs2_script::Result<Vec<u8>> {
     let mut expression = Vec::new();
     for _ in 0..260 {
-        let byte = vm.read(*cursor, 1)?[0];
+        let byte = vm.read_u8(*cursor)?;
         if byte == 0 || separators.contains(&byte) {
             return Ok(expression);
         }

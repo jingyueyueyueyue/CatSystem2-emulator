@@ -1,6 +1,6 @@
 //! FES motion ownership over the existing KCS motion VM. Command cursors keep
 //! successful expression evaluations and resource work across host failures.
-use std::collections::{BTreeMap, BTreeSet};
+use std::{cell::RefCell, collections::{BTreeMap, BTreeSet, VecDeque}, sync::Arc};
 
 use anyhow::{Context, Result, bail};
 use cs2_renderer::{Canvas, Color, ImageDrawOptions, Point, RgbaFrame};
@@ -55,7 +55,7 @@ struct Node {
 #[serde(crate = "cs2_runtime::graph_serde")]
 struct Update {
     now: u32,
-    order: Vec<Id>,
+    order: Arc<Vec<Id>>,
     cursor: usize,
     #[serde(with = "checkpoint::writeback")]
     writeback: Option<[u32; 36]>,
@@ -80,6 +80,10 @@ struct CommandProgress {
 #[serde(crate = "cs2_runtime::graph_serde")]
 struct Owner {
     nodes: BTreeMap<Id, Node>,
+    #[serde(skip)]
+    forest_order: Option<Arc<Vec<Id>>>,
+    #[serde(skip)]
+    names: RefCell<Option<MotionNames>>,
     declarations: BTreeSet<usize>,
     commands: BTreeMap<usize, CommandProgress>,
     sound_blends: BTreeMap<(usize, Id), i32>,
@@ -87,17 +91,76 @@ struct Owner {
     initial_parents: BTreeMap<(usize, usize), Option<Id>>,
     resources: BTreeMap<Vec<u8>, Vec<String>>,
     #[serde(with = "checkpoint::programs")]
-    programs: BTreeMap<String, KcsProgram>,
+    programs: BTreeMap<String, CachedMotionProgram>,
     update: Option<Update>,
     completed: Option<u32>,
     waits: BTreeMap<u64, Option<Vec<Id>>>,
     next_serial: u64,
 }
 
+struct CachedMotionProgram {
+    program: Arc<KcsProgram>,
+    layout: ExternalLayout,
+    version: Option<cs2_runtime::emote::EmoteArchiveVersion>,
+}
+
+struct MotionNames {
+    encoding: ScriptTextEncoding,
+    ids: BTreeMap<String, Vec<MotionName>>,
+}
+
+struct MotionName {
+    id: Id,
+    preferred: Option<String>,
+}
+
+impl Owner {
+    fn invalidate_nodes(&mut self) {
+        self.forest_order = None;
+        *self.names.get_mut() = None;
+    }
+
+    fn find_media_node(
+        &self, name: &str, runtime: &FesRuntime, encoding: ScriptTextEncoding,
+        accepts_kind: impl Fn(Kind) -> bool,
+    ) -> Option<&Id> {
+        let mut names = self.names.borrow_mut();
+        if names.as_ref().is_none_or(|names| names.encoding != encoding) {
+            let mut ids = BTreeMap::<_, Vec<_>>::new();
+            for id in self.nodes.keys() {
+                let Ok(name) = decode(&id.0, encoding) else { continue; };
+                let banked = format!("{name}[{}]", id.1);
+                if id.1 == 0 {
+                    ids.entry(name).or_default().push(MotionName {
+                        id: id.clone(), preferred: Some(banked.clone()),
+                    });
+                }
+                ids.entry(banked).or_default().push(MotionName { id: id.clone(), preferred: None });
+            }
+            *names = Some(MotionNames { encoding, ids });
+        }
+        let exists = |key: &str| runtime.media.contains_key(key) || runtime.planes.contains_key(key);
+        names.as_ref()?.ids.get(name)?.iter().find_map(|candidate| {
+            let (id, node) = self.nodes.get_key_value(&candidate.id)?;
+            let binding_matches = candidate.preferred.as_deref().map_or_else(|| exists(name), |preferred| !exists(preferred));
+            (accepts_kind(node.kind) && binding_matches).then_some(id)
+        })
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(crate = "cs2_runtime::graph_serde")]
 pub(super) struct FesMotionStore {
     owners: BTreeMap<u32, Owner>,
+    #[serde(skip)]
+    projections: RefCell<VecDeque<MotionProjection>>,
+}
+
+struct MotionProjection {
+    source: RgbaFrame,
+    words: [u32; 36],
+    options: ImageDrawOptions,
+    frame: RgbaFrame,
 }
 
 impl FesMotionStore {
@@ -146,8 +209,11 @@ fn synchronize_control_parents(host: &LoggingHost<'_>, owner_id: u32, owner: &mu
         .fes_controls
         .object_parent_links(owner_id)
     {
-        if let Some(node) = owner.nodes.get_mut(&(target.name, target.bank)) {
+        if let Some(node) = owner.nodes.get_mut(&(target.name, target.bank))
+            && node.parent != target.parent
+        {
             node.parent = target.parent;
+            owner.forest_order = None;
         }
     }
 }
@@ -246,6 +312,7 @@ pub(super) fn observe(
                 controller,
             },
         );
+        owner.invalidate_nodes();
     }
     owner.declarations.insert(definition.offset);
     Ok(())
@@ -313,6 +380,7 @@ pub(super) fn initialize_field(
                 parent
             };
             owner.nodes.get_mut(&id).unwrap().parent = parent;
+            owner.forest_order = None;
             return Ok(true);
         }
         if !matches!(
@@ -807,7 +875,7 @@ fn run_command(
                 }
                 pending.stopping = Some(Update {
                     now: 0,
-                    order,
+                    order: Arc::new(order),
                     cursor: 0,
                     writeback: None,
                 });
@@ -1179,7 +1247,7 @@ pub(super) fn advance_owner(
     }
     let mut update = match owner.update.take() {
         Some(update) => update,
-        None => match forest(&owner) {
+        None => match forest(&mut owner) {
             Ok(order) => Update {
                 now: view.now,
                 order,
@@ -1259,7 +1327,7 @@ fn advance_update(
             return Ok(false);
         }
     }
-    for key in &update.order {
+    for key in update.order.iter() {
         let Some(node) = owner.nodes.get_mut(key) else {
             continue;
         };
@@ -1274,47 +1342,54 @@ fn active_node(node: &Node) -> bool {
     node.controller.tasks.values().any(|task| task.running != 0)
 }
 
-fn forest(owner: &Owner) -> Result<Vec<Id>> {
-    let mut roots: Vec<_> = owner
-        .nodes
-        .iter()
-        .filter(|(_, node)| node.parent.is_none())
-        .map(|(id, node)| (node.serial, id.clone()))
-        .collect();
-    roots.sort_by_key(|(serial, _)| *serial);
-    let mut result = Vec::new();
+fn forest(owner: &mut Owner) -> Result<Arc<Vec<Id>>> {
+    if let Some(order) = &owner.forest_order {
+        return Ok(Arc::clone(order));
+    }
+    let order = Arc::new(collect_forest(owner)?);
+    owner.forest_order = Some(Arc::clone(&order));
+    Ok(order)
+}
+
+fn collect_forest(owner: &Owner) -> Result<Vec<Id>> {
+    let children = children_by_parent(owner);
+    let mut result = Vec::with_capacity(owner.nodes.len());
     let mut seen = BTreeSet::new();
-    for (_, root) in roots {
-        visit(owner, &root, &mut seen, &mut result, 0)?;
+    for &(_, root) in children.get(&None).into_iter().flatten() {
+        visit(&children, root, &mut seen, &mut result, 0)?;
     }
     Ok(result)
 }
 
 fn subtree(owner: &Owner, root: &Id) -> Result<Vec<Id>> {
     let mut result = Vec::new();
-    visit(owner, root, &mut BTreeSet::new(), &mut result, 0)?;
+    visit(&children_by_parent(owner), root, &mut BTreeSet::new(), &mut result, 0)?;
     Ok(result)
 }
 
-fn visit(
-    owner: &Owner,
-    id: &Id,
-    seen: &mut BTreeSet<Id>,
+type Children<'a> = BTreeMap<Option<&'a Id>, Vec<(u64, &'a Id)>>;
+
+fn children_by_parent(owner: &Owner) -> Children<'_> {
+    let mut children = Children::new();
+    for (id, node) in &owner.nodes {
+        children.entry(node.parent.as_ref()).or_default().push((node.serial, id));
+    }
+    for siblings in children.values_mut() { siblings.sort_by_key(|(serial, _)| *serial); }
+    children
+}
+
+fn visit<'a>(
+    children: &Children<'a>,
+    id: &'a Id,
+    seen: &mut BTreeSet<&'a Id>,
     result: &mut Vec<Id>,
     depth: usize,
 ) -> Result<()> {
-    if depth > 256 || !seen.insert(id.clone()) {
+    if depth > 256 || !seen.insert(id) {
         bail!("FES motion parent tree contains a cycle or exceeds 256 levels");
     }
-    let mut children: Vec<_> = owner
-        .nodes
-        .iter()
-        .filter(|(_, node)| node.parent.as_ref() == Some(id))
-        .map(|(id, node)| (node.serial, id.clone()))
-        .collect();
-    children.sort_by_key(|(serial, _)| *serial);
-    for (_, child) in children {
-        visit(owner, &child, seen, result, depth + 1)?;
+    for &(_, child) in children.get(&Some(id)).into_iter().flatten() {
+        visit(children, child, seen, result, depth + 1)?;
     }
     result.push(id.clone());
     Ok(())
@@ -1635,7 +1710,7 @@ fn writeback(
 }
 
 fn create_fes_motion_runner(
-    program: KcsProgram,
+    program: Arc<KcsProgram>,
     layout: ExternalLayout,
     name: &[u8],
     parameters: [u32; 256],
@@ -1676,7 +1751,8 @@ fn load_program(
     host: &LoggingHost<'_>,
     owner: &mut Owner,
     raw_name: &[u8],
-) -> Result<Option<(KcsProgram, ExternalLayout)>> {
+) -> Result<Option<(Arc<KcsProgram>, ExternalLayout)>> {
+    use cs2_runtime::emote::EmoteArchiveVersion;
     if !owner.resources.contains_key(raw_name) {
         owner.resources.insert(
             raw_name.to_vec(),
@@ -1685,17 +1761,31 @@ fn load_program(
         );
     }
     for name in &owner.resources[raw_name] {
-        let key = name.to_lowercase();
-        if let Some(program) = owner.programs.get(&key) {
-            return Ok(Some((program.clone(), fes_motion_external_layout(program))));
+        let key = if name.bytes().all(|byte| byte.is_ascii() && !byte.is_ascii_uppercase()) {
+            std::borrow::Cow::Borrowed(name.as_str())
+        } else {
+            std::borrow::Cow::Owned(name.to_lowercase())
+        };
+        let cached = owner.programs.get(key.as_ref());
+        // Checkpoint caches carry the exact loaded bytecode, with no path stamp.
+        if let Some(cached) = cached.filter(|cached| cached.version.is_none()) {
+            return Ok(Some((Arc::clone(&cached.program), cached.layout)));
         }
         if let Some(resource) = host.resources.resolve(name)? {
+            let version = EmoteArchiveVersion::observe(resource);
+            if let Some(cached) = cached.filter(|cached| cached.version == version) {
+                return Ok(Some((Arc::clone(&cached.program), cached.layout)));
+            }
             if resource.size > MAX_BYTES {
                 bail!("FES motion resource exceeds 64 MiB");
             }
-            let program = KcsProgram::parse(&host.resources.read_candidate(resource)?)?;
+            let program = Arc::new(KcsProgram::parse(&host.resources.read_candidate(resource)?)?);
             let external = fes_motion_external_layout(&program);
-            owner.programs.insert(key, program.clone());
+            if version.is_some() && EmoteArchiveVersion::observe(resource) == version {
+                owner.programs.insert(key.into_owned(), CachedMotionProgram {
+                    program: Arc::clone(&program), layout: external, version,
+                });
+            }
             return Ok(Some((program, external)));
         }
     }
@@ -1731,35 +1821,11 @@ fn runtime_key(id: &Id, runtime: &FesRuntime, encoding: ScriptTextEncoding) -> R
 }
 
 fn decode(bytes: &[u8], encoding: ScriptTextEncoding) -> Result<String> {
-    let codec = match encoding {
-        ScriptTextEncoding::Cp932 => encoding_rs::SHIFT_JIS,
-        ScriptTextEncoding::Gbk => encoding_rs::GBK,
-        ScriptTextEncoding::Utf8 => encoding_rs::UTF_8,
-    };
-    let (text, invalid) = codec.decode_without_bom_handling(bytes);
-    if invalid {
-        bail!("FES motion name is invalid in the selected script encoding");
-    }
-    Ok(text.into_owned())
+    super::fes_common::decode_name(bytes, encoding, "FES motion name is invalid in the selected script encoding")
 }
 
 fn split(bytes: &[u8], encoding: ScriptTextEncoding) -> Result<(&[u8], Option<&[u8]>)> {
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'[' {
-            if !bytes.ends_with(b"]") {
-                bail!("FES motion target bank is not closed");
-            }
-            return Ok((&bytes[..index], Some(&bytes[index + 1..bytes.len() - 1])));
-        }
-        let lead = match encoding {
-            ScriptTextEncoding::Cp932 => matches!(bytes[index], 0x81..=0x9f | 0xe0..=0xfc),
-            ScriptTextEncoding::Gbk => matches!(bytes[index], 0x81..=0xfe),
-            ScriptTextEncoding::Utf8 => false,
-        };
-        index += if lead { 2 } else { 1 };
-    }
-    Ok((bytes, None))
+    super::fes_common::split_target(bytes, Some(encoding), "FES motion target bank is not closed")
 }
 
 pub(super) fn release_owner(host: &mut LoggingHost<'_>, owner: u32) {
@@ -1785,8 +1851,11 @@ pub(super) fn plan_release_subtree(
         return Ok(Vec::new());
     };
     for target in parents {
-        if let Some(node) = owner.nodes.get_mut(&(target.name, target.bank)) {
+        if let Some(node) = owner.nodes.get_mut(&(target.name, target.bank))
+            && node.parent != target.parent
+        {
             node.parent = target.parent;
+            owner.forest_order = None;
         }
     }
     let key = (name.to_vec(), bank);
@@ -1834,10 +1903,11 @@ fn remove_motion_nodes(owner: &mut Owner, deleted: &BTreeSet<Id>) {
         }
         let removed_before = update.order.iter().take(update.cursor)
             .filter(|id| deleted.contains(*id)).count();
-        update.order.retain(|id| !deleted.contains(id));
+        Arc::make_mut(&mut update.order).retain(|id| !deleted.contains(id));
         update.cursor -= removed_before;
     }
     owner.nodes.retain(|id, _| !deleted.contains(id));
+    owner.invalidate_nodes();
     owner.initial_parents.retain(|_, parent| {
         !parent.as_ref().is_some_and(|id| deleted.contains(id))
     });
@@ -1907,6 +1977,7 @@ pub(super) fn attach_draw_motion(
         kind: Kind::Base, plane_canvas: false, parent: Some(parent), serial,
         delay: 0, controller,
     });
+    owner.invalidate_nodes();
     owner.next_serial = next_serial;
     Ok(())
 }
@@ -1932,6 +2003,7 @@ pub(super) fn detach_draw_motion(host: &mut LoggingHost<'_>, owner_id: u32, name
     };
     let key = (name.to_vec(), 0);
     owner.nodes.remove(&key);
+    owner.invalidate_nodes();
     // A wait keeps the old identity; a later DRAW with the same temporary name
     // must not keep that completed wait alive.
     for keys in owner.waits.values_mut().flatten() {
@@ -1951,13 +2023,7 @@ pub(super) fn plane_render_properties(
         .owners
         .get(&view.id)
         .context("FES plane has no common property owner")?;
-    let id = owner
-        .nodes
-        .keys()
-        .find(|id| {
-            owner.nodes[*id].kind == Kind::Plane
-                && runtime_key(id, runtime, host.execution.text_encoding).ok().as_deref() == Some(name)
-        })
+    let id = owner.find_media_node(name, runtime, host.execution.text_encoding, |kind| kind == Kind::Plane)
         .context("FES plane has no declaration binding")?;
     let plane = &runtime.planes[name];
     let mut words = capture(host, view.id, owner, id, runtime, host.execution.text_encoding)?;
@@ -2105,18 +2171,45 @@ pub(super) fn prepare_projection(
     } else {
         255
     };
+    let words = layer.motion.as_ref().context("motion projection lost its retained words")?;
+    let mut projected = ImageDrawOptions::new(Point::new(0, 0));
+    projected.opacity = list_opacity;
+    let mut projections = host.data_services.fes_motion.projections.borrow_mut();
+    if let Some(index) = projections.iter().position(|cached| {
+        cached.frame.dimensions() == (list.size[0], list.size[1]) && cached.words == *words
+            && super::list_native::same_render_frame(&cached.source, image)
+            && super::list_native::options_equal(&cached.options, &options)
+    }) && let Some(cached) = projections.remove(index) {
+        let frame = cached.frame.clone();
+        projections.push_back(cached);
+        return Ok((frame, projected));
+    }
+    drop(projections);
     let mut canvas = Canvas::new(list.size[0], list.size[1])?;
     super::plane_native::draw_fes_motion_frame(
         &mut canvas,
         image,
         &options,
-        layer.motion.as_ref(),
+        Some(words),
         None,
         None,
     )?;
     let frame = canvas.try_into_frame()?;
-    let mut projected = ImageDrawOptions::new(Point::new(0, 0));
-    projected.opacity = list_opacity;
+    const MAX_PROJECTIONS: usize = 4;
+    const MAX_PROJECTION_BYTES: usize = 16 * 1024 * 1024;
+    let bytes = frame.pixels().len().saturating_add(image.pixels().len());
+    if bytes <= MAX_PROJECTION_BYTES {
+        let mut projections = host.data_services.fes_motion.projections.borrow_mut();
+        while projections.len() >= MAX_PROJECTIONS
+            || projections.iter().map(|cached| cached.frame.pixels().len() + cached.source.pixels().len())
+                .sum::<usize>() + bytes > MAX_PROJECTION_BYTES
+        {
+            projections.pop_front();
+        }
+        projections.push_back(MotionProjection {
+            source: image.clone(), words: *words, options, frame: frame.clone(),
+        });
+    }
     Ok((frame, projected))
 }
 
@@ -2162,10 +2255,7 @@ fn inherited_image_position(
     let Some(owner) = host.data_services.fes_motion.owners.get(&owner_id) else {
         return Ok([0.; 2]);
     };
-    let Some(id) = owner
-        .nodes
-        .keys()
-        .find(|id| runtime_key(id, runtime, host.execution.text_encoding).ok().as_deref() == Some(name))
+    let Some(id) = owner.find_media_node(name, runtime, host.execution.text_encoding, |_| true)
     else {
         return Ok([0.; 2]);
     };
@@ -2323,7 +2413,7 @@ mod tests {
             assert_eq!(layout, ExternalLayout::Campanella);
             let (cached_program, cached_layout) =
                 load_program(host, &mut owner, b"motArc")?.context("cached motArc program missing")?;
-            assert_eq!(cached_program, program);
+            assert!(Arc::ptr_eq(&cached_program, &program));
             assert_eq!(cached_layout, layout);
             let mut parameters = [0; 256];
             parameters[..6].copy_from_slice(
@@ -2432,7 +2522,7 @@ mod tests {
                     for _ in 0..2 {
                         let (program, actual) =
                             load_program(host, &mut owner, b"motFade")?.context("motFade missing")?;
-                        assert_eq!(program, expected);
+                        assert_eq!(program.as_ref(), &expected);
                         assert_eq!(actual, layout);
                     }
                     Ok(())
@@ -2501,7 +2591,7 @@ mod tests {
                 assert_eq!(task.group, 1);
                 assert_eq!(task.parameters[..4], mcpend_parameters([150, 0, 0, 2]));
                 assert!(owner.nodes[&(b"plane".to_vec(), 0)].controller.tasks.is_empty());
-                assert!(owner.programs.values().any(|program| fes_motion_external_layout(program) == expected_layout));
+                assert!(owner.programs.values().any(|program| program.layout == expected_layout));
                 Ok(())
             })?;
         }

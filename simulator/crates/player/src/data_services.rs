@@ -53,11 +53,17 @@ pub(super) struct PreparedDataTables {
 
 #[derive(Default)]
 pub(super) struct DataServices {
+    pub(super) resource_cache_policy: Option<super::resource_memory::ResourceCachePolicy>,
     pub(super) graph_compatibility: std::cell::RefCell<Option<super::native_tasks::CachedGraphCompatibility>>,
+    pub(super) compatibility_digests: super::compatibility_digest::CompatibilityDigests,
     text_decode_warnings: BTreeSet<String>,
     pub(super) fast_forward_enabled: bool,
     pub(super) fast_forward: bool,
     pub(super) sound_async: super::sound_async::SoundAsyncStore,
+    pub(super) movie_controls: BTreeMap<u32, super::movie_native::PendingMovieControl>,
+    pub(super) save_writes: super::save_native::SaveWrites,
+    pub(super) backlog_imports: BTreeMap<u32, super::backlog_native::BacklogImport>,
+    pub(super) fes_save_cache: super::fes_driver::FesSaveCache,
     pub(super) loose_scene_encoding: Option<super::cst_context_native::LooseSceneEncoding>,
     pub(super) cst_text_origins: super::cst_context_native::CstTextOrigins,
     pub(super) story_trace: bool,
@@ -82,6 +88,8 @@ pub(super) struct DataServices {
     pub(super) pending_host_input: std::collections::VecDeque<cs2_runtime::InputEvent>,
     pub(super) host_pause: super::sound_control::HostPauseState,
     pub(super) fes_controls: super::fes_controls::FesControlStore,
+    pub(super) fes_hg_metadata: super::fes_controls::HgMetadataCache,
+    pub(super) fes_log_remake: super::fes_text::RemakeCache,
     pub(super) fes_text: super::fes_text::FesTextStore,
     pub(super) fes_sound: super::fes_sound::FesSoundStore,
     pub(super) fes_particles: super::fes_particle::FesParticleStore,

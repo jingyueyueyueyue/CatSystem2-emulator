@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,7 @@ pub(crate) fn error(message: impl std::fmt::Display) -> RuntimeError {
 pub(crate) struct Cancellation {
     flag: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
+    queue_space: Arc<(Mutex<()>, Condvar)>,
 }
 
 impl Cancellation {
@@ -26,11 +27,13 @@ impl Cancellation {
         Self {
             flag: Arc::new(AtomicBool::new(false)),
             child: Arc::new(Mutex::new(None)),
+            queue_space: Arc::default(),
         }
     }
 
     pub(crate) fn cancel(&self) {
         self.flag.store(true, Ordering::Release);
+        self.notify_queue_space();
         if let Ok(mut slot) = self.child.lock()
             && let Some(child) = slot.as_mut()
         {
@@ -40,6 +43,12 @@ impl Cancellation {
 
     pub(crate) fn cancelled(&self) -> bool {
         self.flag.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn notify_queue_space(&self) {
+        let (lock, changed) = &*self.queue_space;
+        let _guard = lock.lock().unwrap_or_else(|error| error.into_inner());
+        changed.notify_all();
     }
 }
 
@@ -180,6 +189,7 @@ impl DecoderProcess {
         let cancellation = Cancellation {
             flag: Arc::new(AtomicBool::new(false)),
             child: Arc::new(Mutex::new(Some(child))),
+            queue_space: Arc::default(),
         };
         let (time_sender, timestamps) = mpsc::channel();
         let log = Arc::new(Mutex::new(VecDeque::new()));
@@ -311,6 +321,8 @@ pub(crate) fn send_bounded<T>(
     mut value: T,
     cancellation: &Cancellation,
 ) -> bool {
+    let (lock, changed) = &*cancellation.queue_space;
+    let mut queue_guard = lock.lock().unwrap_or_else(|error| error.into_inner());
     loop {
         if cancellation.cancelled() {
             return false;
@@ -320,7 +332,7 @@ pub(crate) fn send_bounded<T>(
             Err(mpsc::TrySendError::Disconnected(_)) => return false,
             Err(mpsc::TrySendError::Full(pending)) => {
                 value = pending;
-                thread::sleep(Duration::from_millis(2));
+                queue_guard = changed.wait(queue_guard).unwrap_or_else(|error| error.into_inner());
             }
         }
     }

@@ -12,6 +12,15 @@ use std::time::{Duration, Instant};
 use super::perf_detail::{GpuDecision, ReadbackKind, ReadbackTimer, list_gpu_decision};
 use super::list_native::readback::{CompletedReadback, DirtyReadback, RenderRevision};
 
+#[path = "gpu_raster_atlas.rs"]
+mod atlas;
+#[path = "gpu_raster_readback.rs"]
+mod readback;
+#[path = "gpu_compute_scene.rs"]
+mod compute_scene;
+use atlas::{AtlasTexture, RasterUploads, atlas_array, atlas_dimensions, atlas_version};
+use readback::{ReadbackBuffers, report_readback_failure};
+
 #[cfg(all(test, windows))]
 #[path = "gpu_regression_benchmark.rs"]
 mod regression_benchmark;
@@ -215,6 +224,8 @@ thread_local! {
         recovery: Arc::new(std::sync::Mutex::new(RecoveryState::default())),
         emote: emote_raster::EmoteContext::default(),
         session: Arc::new(RasterSessionState::default()),
+        #[cfg(target_os = "android")]
+        cache_budget: Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)),
     }));
 }
 
@@ -253,6 +264,8 @@ pub(super) struct RasterContext {
     recovery: Arc<std::sync::Mutex<RecoveryState>>,
     emote: emote_raster::EmoteContext,
     session: Arc<RasterSessionState>,
+    #[cfg(target_os = "android")]
+    cache_budget: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 // Preserve the existing narrow access scopes while allowing the render worker
@@ -320,6 +333,17 @@ pub(super) fn install_context(context: RasterContext) {
     RASTER_CONTEXT.set(RasterSelection::new(context));
 }
 
+#[cfg(target_os = "android")]
+pub(super) fn set_host_cache_budget(context: &RasterContext, bytes: usize, severe: bool) {
+    context.cache_budget.store(bytes, Ordering::Release);
+    let _session = enter_context(context);
+    RASTER.with_borrow_mut(|slot| {
+        if let Some(raster) = slot {
+            raster.apply_android_cache_budget(bytes, severe);
+        }
+    });
+}
+
 /// Device caches are shared, while every player owns its transient pose state.
 pub(super) fn fork_session_context() -> RasterContext {
     let mut context = capture_context();
@@ -372,6 +396,7 @@ pub(super) fn emote_missing_raster_reason() -> &'static str {
 }
 
 pub(super) fn enable() -> bool {
+    if available() { return true; }
     DEVICE_RETRY_AT.set(None);
     #[cfg(target_os = "android")]
     memory::clear_recovery();
@@ -392,8 +417,37 @@ pub(super) fn enable() -> bool {
         }
     };
     let ready = raster.is_some();
+    #[cfg(target_os = "android")]
+    drop(RASTER.with_borrow_mut(|slot| {
+        let budget = capture_context().cache_budget.load(Ordering::Acquire);
+        let mut raster = raster;
+        if budget != usize::MAX && let Some(raster) = &mut raster {
+            raster.apply_android_cache_budget(budget, false);
+        }
+        std::mem::replace(slot, raster)
+    }));
+    #[cfg(not(target_os = "android"))]
     drop(RASTER.replace(raster));
     ready
+}
+
+pub(super) fn open_with_device<T>(open: impl FnOnce() -> T) -> T {
+    if available() { return open(); }
+    let context = capture_context();
+    match std::thread::Builder::new().name("cs2-gpu-open".into()).spawn(move || {
+        let _scope = enter_context(&context);
+        enable();
+    }) {
+        Ok(worker) => {
+            let result = open();
+            if worker.join().is_err() { report("backend=cpu reason=device initialization worker stopped"); }
+            result
+        }
+        Err(_) => {
+            enable();
+            open()
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -460,6 +514,7 @@ pub(super) fn discard_scene_plane_output() {
     RASTER.with_borrow_mut(|slot| {
         if let Some(raster) = slot.as_mut() {
             raster.previous_planes = None;
+            raster.previous_continuation = None;
         }
     });
 }
@@ -488,11 +543,12 @@ impl Drop for DeferredSceneReadback {
 
 pub(super) use emote_raster::{
     begin_emote_batch, try_begin_emote_batch, blend_emote, draw_emote, expand_emote_surface, mix_emote_surfaces,
-    blend_scene_emote_pair,
+    blend_scene_emote_group,
     draw_emote_surface, prepare_emote_poses, prepare_emote_surfaces, prewarm_emote, stage_emote_model,
     tint_emote_surface, PoseScheduler, ScenePose, ScenePoseContext, pose_jobs_available,
     protect_emote_models,
 };
+pub(super) use native_raster::MAX_SCENE_EMOTE_POSES;
 #[cfg(windows)]
 pub(super) use emote_raster::loading_emote_atlas_ready;
 #[cfg(test)]
@@ -546,17 +602,33 @@ fn emote_batch_configured() -> bool {
 }
 
 #[cfg(target_os = "android")]
-fn android_property<T>(name: &std::ffi::CStr, parse: impl FnOnce(&[u8]) -> T) -> Option<T> {
+pub(super) fn android_property<T>(name: &'static std::ffi::CStr, parse: impl FnOnce(&[u8]) -> T) -> Option<T> {
     use std::ffi::c_char;
     unsafe extern "C" {
         fn __system_property_get(name: *const c_char, value: *mut c_char) -> i32;
     }
-    // Bionic's PROP_VALUE_MAX includes room for the terminal NUL.
-    let mut value = [0_u8; 92];
-    let length = unsafe {
-        __system_property_get(name.as_ptr(), value.as_mut_ptr().cast())
-    };
-    value.get(..usize::try_from(length).ok()?).map(parse)
+    struct CachedProperty {
+        expires: Instant,
+        value: [u8; 92],
+        length: usize,
+    }
+    thread_local! {
+        static PROPERTIES: std::cell::RefCell<HashMap<&'static std::ffi::CStr, CachedProperty>> =
+            std::cell::RefCell::new(HashMap::new());
+    }
+    let now = Instant::now();
+    let (value, length) = PROPERTIES.with_borrow_mut(|properties| {
+        let property = properties.entry(name).or_insert(CachedProperty {
+            expires: now, value: [0; 92], length: 0,
+        });
+        if now >= property.expires {
+            let length = unsafe { __system_property_get(name.as_ptr(), property.value.as_mut_ptr().cast()) };
+            property.length = usize::try_from(length).unwrap_or(0).min(property.value.len());
+            property.expires = now + Duration::from_secs(1);
+        }
+        (property.value, property.length)
+    });
+    Some(parse(&value[..length]))
 }
 
 pub(super) fn latest_gpu_timing() -> Option<(u64, u64)> {
@@ -760,6 +832,16 @@ impl Draw<'_> {
         !matches!(self, Self::EffectQuad { .. } | Self::FrameResample { .. })
     }
 
+    /// The variable tail starts after the output rectangle and the
+    /// operation's scalar arguments. These offsets also define the WGSL reads.
+    fn compute_payload_start(&self) -> Option<usize> {
+        match self {
+            Self::PlaneTriangles { .. } | Self::ImageSampled { .. } => Some((4 + 12) * 4),
+            Self::EffectSpans { .. } => Some((4 + 8) * 4),
+            _ => None,
+        }
+    }
+
     fn label(&self) -> &'static str {
         match self {
             Self::PlaneSpan { .. } => "plane_span",
@@ -904,6 +986,13 @@ pub(super) fn flush_native_scene_commands() {
     });
 }
 
+pub(super) fn owns_live_scene_frame(canvas: &Canvas) -> bool {
+    let Some(frame) = device_frame(canvas) else { return false; };
+    !frame.failed.load(Ordering::Relaxed) && RASTER.with_borrow(|slot| {
+        slot.as_ref().is_some_and(|raster| Arc::ptr_eq(&raster.failed, &frame.failed))
+    })
+}
+
 #[cfg(target_os = "android")]
 pub(super) fn can_submit_scene_at_present(canvas: &Canvas) -> bool {
     device_frame(canvas).is_some_and(|frame| frame.native.is_some()
@@ -946,7 +1035,9 @@ pub(super) fn draw_job(target: &mut Canvas, job: RasterJob<'_>) -> bool {
         };
         let label = operation.label();
         let code = operation.code();
-        match raster.draw_jobs(target, &[rect], &[job], RasterOutput::Canvas, false) {
+        let retain = device_continuation && matches!(operation,
+            Draw::PlaneSpan { .. } | Draw::ImageSpan { .. } | Draw::Copy { .. });
+        match raster.draw_jobs(target, &[rect], &[job], RasterOutput::Canvas, retain) {
             Ok(true) => {
                 if let Some((reason, _)) = list { list_gpu_decision(reason, area); }
                 if !raster.reported[code] {
@@ -1068,7 +1159,7 @@ pub(super) fn draw_image_with_tint(canvas: &mut Canvas, frame: &RgbaFrame,
 
 /// Draw a complete ordered image-list pass using a shared device target.
 pub(super) fn draw_list_group(
-    canvas: &mut Canvas, draws: &[RasterJob<'_>], cleared: bool,
+    canvas: &mut Canvas, draws: &[RasterJob<'_>], cleared: bool, clean_areas: &[Rect],
 ) -> (bool, Option<RenderRevision>) {
     let mode = list_raster_mode();
     if mode == ListRasterMode::Cpu { return (false, None); }
@@ -1099,9 +1190,9 @@ pub(super) fn draw_list_group(
             }
         };
         // The list store immediately commits CPU pixels and copies dirty areas to VRAM.
-        let output = RasterOutput::CpuPixels {
-            cleared: cleared && mode == ListRasterMode::Batched, dirty: None,
-        };
+        let cleared = mode == ListRasterMode::Batched
+            && (cleared || regions.iter().all(|&region| list_region_is_clear(region, clean_areas)));
+        let output = RasterOutput::CpuPixels { cleared, dirty: None };
         match raster.draw_jobs(canvas, regions, draws, output, false) {
             Ok(true) => {
                 record_list_gpu_draws(raster, draws, regions.len());
@@ -1114,6 +1205,49 @@ pub(super) fn draw_list_group(
             }
         }
     })
+}
+
+/// Every packed pixel must be inside the caller's cleared tiles. Check the
+/// union in horizontal strips so overlapping tiles cannot hide a seed gap.
+fn list_region_is_clear(region: RasterRect, clean_areas: &[Rect]) -> bool {
+    let [left, top] = region.origin.map(i64::from);
+    let [width, height] = region.size.map(i64::from);
+    let right = left + width;
+    let bottom = top + height;
+    let mut y = top;
+    while y < bottom {
+        let mut next_y = bottom;
+        let mut covered = left;
+        while covered < right {
+            let mut extension = covered;
+            for area in clean_areas {
+                let area_top = i64::from(area.y);
+                let area_bottom = area_top + i64::from(area.height);
+                let area_left = i64::from(area.x);
+                let area_right = area_left + i64::from(area.width);
+                if area_top <= y && y < area_bottom && area_left <= covered && covered < area_right {
+                    extension = extension.max(area_right);
+                    next_y = next_y.min(area_bottom);
+                }
+            }
+            if extension == covered { return false; }
+            covered = extension;
+        }
+        y = next_y;
+    }
+    true
+}
+
+#[test]
+fn list_seed_requires_complete_dirty_coverage() {
+    let region = RasterRect { origin: [2, 1], size: [5, 5] };
+    let first = Rect::new(0, 0, 4, 4);
+    let right = Rect::new(3, 0, 8, 7);
+    let lower = Rect::new(0, 3, 3, 3);
+    assert!(list_region_is_clear(region, &[right, lower, first]));
+    assert!(!list_region_is_clear(region, &[right, first, first]));
+    assert!(!list_region_is_clear(region, &[first, Rect::new(5, 0, 6, 7), lower]));
+    assert!(!list_region_is_clear(region, &[]));
 }
 
 pub(super) fn draw_list_group_local(
@@ -1263,6 +1397,7 @@ struct Raster {
     #[cfg(target_os = "android")]
     memory: memory::MemoryMaintenance,
     device: wgpu::Device,
+    limits: wgpu::Limits,
     queue: wgpu::Queue,
     pipeline: wgpu::ComputePipeline,
     native: native_raster::NativeRaster,
@@ -1276,13 +1411,17 @@ struct Raster {
     empty_page_table: wgpu::Buffer,
     sources: VecDeque<CachedTexture>,
     atlas: Option<AtlasTexture>,
+    uploads: RasterUploads,
     source_bytes: usize,
+    source_cache_budget: usize,
     packed_readback_retry_at: Option<Instant>,
     readback_buffers: Arc<ReadbackBuffers>,
+    packed_bridge_buffers: Arc<PackedBridgeBuffers>,
     full_target: Option<([u32; 2], usize)>,
     target: Arc<wgpu::Buffer>,
     spares: Vec<Arc<wgpu::Buffer>>,
     args_buffer: wgpu::Buffer,
+    args_payload: wgpu::Buffer,
     bindings: HashMap<RasterBindingKey, wgpu::BindGroup>,
     readback: wgpu::Buffer,
     timing: Option<GpuTiming>,
@@ -1294,6 +1433,7 @@ struct Raster {
     emote_initialization_failed: bool,
     scratch: Vec<u8>,
     previous_planes: Option<CompletedPlanes>,
+    previous_continuation: Option<CompletedContinuation>,
     device_generation: u64,
     failed: Arc<AtomicBool>,
     backend: wgpu::Backend,
@@ -1342,21 +1482,17 @@ struct RasterBindingKey {
     size: u64,
 }
 
-struct AtlasTexture {
-    id: u64,
-    revision: u64,
-    dimensions: [u32; 2],
-    viewport: RgbaFrame,
-    texture: wgpu::Texture,
-    view: wgpu::TextureView,
-    page_table: wgpu::Buffer,
-    pages: BTreeMap<u32, u32>,
-}
-
 struct GpuTiming {
     queries: wgpu::QuerySet,
     resolve: wgpu::Buffer,
     latest: Option<(u64, u64)>,
+}
+
+struct CompletedContinuation {
+    input_revision: u64,
+    parameters: Vec<u8>,
+    sources: Vec<Option<cs2_renderer::FramePixelIdentity>>,
+    output: Canvas,
 }
 
 struct CompletedPlanes {
@@ -1365,6 +1501,7 @@ struct CompletedPlanes {
     parameters: Vec<u8>,
     inputs: Vec<(Option<RgbaFrame>, Option<(u64, u64)>)>,
     before: Vec<u8>,
+    before_revision: u64,
     native_before: Option<Canvas>,
     after: CompletedOutput,
     seed: Option<wgpu::Buffer>,
@@ -1390,6 +1527,31 @@ struct DeviceFrame {
     queue: wgpu::Queue,
     failed: Arc<AtomicBool>,
     readback_buffers: Arc<ReadbackBuffers>,
+    packed_bridge_buffers: Arc<PackedBridgeBuffers>,
+}
+
+#[derive(Debug, Default)]
+struct PackedBridgeBuffers(std::sync::Mutex<Vec<Arc<wgpu::Buffer>>>);
+
+impl PackedBridgeBuffers {
+    fn acquire(&self, device: &wgpu::Device, size: u64) -> Arc<wgpu::Buffer> {
+        const MAX_BYTES: u64 = 32 * 1024 * 1024;
+        let mut buffers = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(slot) = buffers.iter().find(|slot| slot.size() == size && Arc::strong_count(slot) == 1) {
+            return slot.clone();
+        }
+        buffers.retain(|slot| slot.size() == size || Arc::strong_count(slot) > 1);
+        let slot = Arc::new(buffer(device, size, TARGET));
+        if buffers.len() < 3 && size + buffers.iter().map(|slot| slot.size()).sum::<u64>() <= MAX_BYTES {
+            buffers.push(slot.clone());
+        }
+        slot
+    }
+
+    #[cfg(target_os = "android")]
+    fn trim(&self) {
+        self.0.lock().unwrap_or_else(|error| error.into_inner()).clear();
+    }
 }
 
 /// A cached packed representation becomes visible only after its producer
@@ -1553,7 +1715,7 @@ impl DeviceFrame {
             crate::perf_detail::gpu_command(crate::perf_detail::GpuCommand::LazyPack, 1);
             let native = self.native.as_ref().context("device frame has no pixel representation")?;
             let size = self.size.into_iter().map(u64::from).product::<u64>() * 4;
-            let packed = Arc::new(buffer(&self.device, size, TARGET));
+            let packed = self.packed_bridge_buffers.acquire(&self.device, size);
             let mut encoder = crate::gpu_raster::profiled_command_encoder(&self.device, &Default::default());
             native.encode_packed(&self.device, &mut encoder, &packed);
             // Queue order protects subsequent copies and compute consumers;
@@ -1573,9 +1735,11 @@ impl CanvasReadback for DeviceFrame {
 
     fn read_rgba_at(&self, output: &mut [u8], location: &'static std::panic::Location) -> bool {
         static LOCATIONS: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
-        let context = scene_context();
-        if let Ok(mut locations) = LOCATIONS.lock() && locations.insert(format!("{location} {context}")) {
-            report(&format!("device_barrier bytes={} caller={location} {context}", self.size[0] * self.size[1] * 4));
+        if crate::perf_detail::enabled() {
+            let context = scene_context();
+            if let Ok(mut locations) = LOCATIONS.lock() && locations.insert(format!("{location} {context}")) {
+                report(&format!("device_barrier bytes={} caller={location} {context}", self.size[0] * self.size[1] * 4));
+            }
         }
         if self.failed.load(Ordering::Relaxed) { return false; }
         let size = self.size.into_iter().map(u64::from).product::<u64>() * 4;
@@ -1585,66 +1749,6 @@ impl CanvasReadback for DeviceFrame {
     }
 
     fn as_any(&self) -> &dyn std::any::Any { self }
-}
-
-#[derive(Debug, Default)]
-struct ReadbackBuffers(std::sync::Mutex<Vec<wgpu::Buffer>>);
-
-impl ReadbackBuffers {
-    fn read(
-        &self, device: &wgpu::Device, queue: &wgpu::Queue, source: &wgpu::Buffer,
-        failed: &AtomicBool, kind: ReadbackKind, output: &mut [u8],
-    ) -> bool {
-        let size = output.len() as u64;
-        let readback = self.acquire(device, size);
-        let measurement = ReadbackTimer::start(kind, size);
-        let mut encoder = crate::gpu_raster::profiled_command_encoder(&device, &Default::default());
-        encoder.copy_buffer_to_buffer(source, 0, &readback, 0, size);
-        let submitted = submit_gpu_commands(queue, Some(encoder.finish()));
-        let copied = self.finish(device, readback, submitted, failed, kind, output);
-        if copied && let Some(measurement) = measurement { measurement.complete(); }
-        copied
-    }
-
-    fn acquire(&self, device: &wgpu::Device, size: u64) -> wgpu::Buffer {
-        let mut spares = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        let spare = spares.iter().enumerate().filter(|(_, entry)| entry.size() >= size)
-            .min_by_key(|(_, entry)| entry.size()).map(|(index, _)| index);
-        let spare = spare.map(|index| spares.swap_remove(index));
-        drop(spares);
-        spare.unwrap_or_else(|| buffer(device, size, DOWNLOAD))
-    }
-
-    fn finish(
-        &self, device: &wgpu::Device, readback: wgpu::Buffer, submitted: wgpu::SubmissionIndex,
-        failed: &AtomicBool, kind: ReadbackKind, output: &mut [u8],
-    ) -> bool {
-        let slice = readback.slice(..output.len() as u64);
-        let (send, receive) = mpsc::sync_channel(1);
-        slice.map_async(wgpu::MapMode::Read, move |value| { let _ = send.send(value); });
-        let ready = device.poll(wgpu::PollType::Wait {
-            submission_index: Some(submitted), timeout: Some(Duration::from_millis(250)),
-        });
-        if ready.is_err() || !matches!(receive.try_recv(), Ok(Ok(()))) || failed.load(Ordering::Relaxed) {
-            readback.unmap();
-            let label = match kind { ReadbackKind::Device => "canvas", ReadbackKind::Packed => "packed", ReadbackKind::Emote => "emote" };
-            report_readback_failure(label, &ready);
-            return false;
-        }
-        output.copy_from_slice(&slice.get_mapped_range());
-        readback.unmap();
-        let mut spares = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        if spares.len() < 3 && readback.size() + spares.iter().map(wgpu::Buffer::size).sum::<u64>() <= 16 * 1024 * 1024 {
-            spares.push(readback);
-        }
-        true
-    }
-}
-
-fn report_readback_failure(kind: &str, poll: &Result<wgpu::PollStatus, wgpu::PollError>) {
-    let reason = if matches!(poll, Err(wgpu::PollError::Timeout)) { "readback_timeout" } else { "readback_failed" };
-    crate::perf_detail::emote_fallback(reason);
-    report(&format!("gpu_readback kind={kind} reason={reason}"));
 }
 
 fn buffer(device: &wgpu::Device, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
@@ -1662,12 +1766,12 @@ const DOWNLOAD: wgpu::BufferUsages = wgpu::BufferUsages::MAP_READ.union(wgpu::Bu
 const SOURCE_CACHE_BYTES: usize = 48 * 1024 * 1024;
 const SOURCE_CACHE_ENTRIES: usize = 48;
 const GROUP_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_RASTER_RECORD_BYTES: u64 = 4096;
 // Keep the stride aligned to storage binding offsets and in sync with WGSL.
-const ARGS_BYTES: u64 = 4096;
+const ARGS_BYTES: u64 = 256;
+const PAYLOAD_OFFSET: usize = ARGS_BYTES as usize - 8;
+const ATLAS_FLAG_OFFSET: usize = ARGS_BYTES as usize - 4;
 const TIMING_BYTES: u64 = 16;
-const ATLAS_TILE: u32 = 256;
-const ATLAS_MAX_PAGES: u32 = 256;
-
 impl Raster {
     fn new() -> Result<Self> {
         #[cfg(windows)]
@@ -1725,7 +1829,9 @@ impl Raster {
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("CS2 raster shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("gpu_raster.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(concat!(
+                include_str!("gpu_raster_blend.wgsl"), include_str!("gpu_raster.wgsl"),
+            ).into()),
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("CS2 raster"),
@@ -1757,6 +1863,7 @@ impl Raster {
         let empty_page_table = buffer(&device, 4, UPLOAD);
         let target = Arc::new(buffer(&device, 4, TARGET));
         let args_buffer = buffer(&device, ARGS_BYTES, UPLOAD);
+        let args_payload = buffer(&device, 4, UPLOAD);
         let readback = buffer(&device, 4 + TIMING_BYTES, DOWNLOAD);
         let timing = required_features.contains(wgpu::Features::TIMESTAMP_QUERY).then(|| GpuTiming {
             queries: device.create_query_set(&wgpu::QuerySetDescriptor {
@@ -1768,13 +1875,15 @@ impl Raster {
         });
         report(&format!("backend={} adapter={}", info.backend, info.name));
         Ok(Self {
-            device, queue, pipeline, native, native_frame: None, layout, device_blend, device_blend_layout, device_blend_params,
+            limits: device.limits(), device, queue, pipeline, native, native_frame: None, layout, device_blend, device_blend_layout, device_blend_params,
             empty_source: source, empty_atlas, empty_page_table,
-            sources: VecDeque::new(), source_bytes: 0, packed_readback_retry_at: None,
-            readback_buffers: Arc::default(),
-            target, args_buffer, bindings: HashMap::new(), readback, timing, atlas: None, full_target: None,
+            sources: VecDeque::new(), source_bytes: 0, source_cache_budget: SOURCE_CACHE_BYTES,
+            packed_readback_retry_at: None,
+            readback_buffers: Arc::default(), packed_bridge_buffers: Arc::default(),
+            target, args_buffer, args_payload, bindings: HashMap::new(), readback, timing, atlas: None,
+            uploads: RasterUploads::default(), full_target: None,
             emote: None, scene_triangles: None, effekseer: None, model_mesh: None, reported_emote_result: None, emote_initialization_failed: false,
-            scratch: Vec::new(), previous_planes: None, device_generation, failed, backend: info.backend, reported: [false; 12],
+            scratch: Vec::new(), previous_planes: None, previous_continuation: None, device_generation, failed, backend: info.backend, reported: [false; 12],
             spares: Vec::new(), reported_atlas_fallback: false,
             #[cfg(all(test, windows))]
             test_direct_output: false,
@@ -1848,19 +1957,25 @@ impl Raster {
     }
 
     fn remember_texture(&mut self, frame: &RgbaFrame, texture: wgpu::Texture, view: wgpu::TextureView) {
-        // Replaced/evicted textures must not stay alive through old bindings.
-        self.bindings.clear();
         let bytes = frame.pixels().len();
-        if bytes > SOURCE_CACHE_BYTES { return; }
+        if bytes > self.source_cache_budget { return; }
         let asset = frame.asset_source().map(|key| (key.clone(), frame.asset_revision()));
-        self.sources.retain(|entry| {
-            let keep = !entry.identity.matches(frame) && !asset.as_ref().zip(entry.asset.as_ref())
-                .is_some_and(|((key, _), (old, _))| key == old);
-            if !keep { self.source_bytes -= entry.bytes; }
-            keep
-        });
-        while self.source_bytes + bytes > SOURCE_CACHE_BYTES || self.sources.len() >= SOURCE_CACHE_ENTRIES {
-            self.source_bytes -= self.sources.pop_front().unwrap().bytes;
+        let mut index = 0;
+        while index < self.sources.len() {
+            let entry = &self.sources[index];
+            if entry.identity.matches(frame) || asset.as_ref().zip(entry.asset.as_ref())
+                .is_some_and(|((key, _), (old, _))| key == old) {
+                let Some(entry) = self.sources.remove(index) else { break; };
+                self.source_bytes -= entry.bytes;
+                self.bindings.retain(|key, _| key.source != entry.view && key.mask != entry.view);
+            } else {
+                index += 1;
+            }
+        }
+        while self.source_bytes + bytes > self.source_cache_budget || self.sources.len() >= SOURCE_CACHE_ENTRIES {
+            let Some(entry) = self.sources.pop_front() else { break; };
+            self.source_bytes -= entry.bytes;
+            self.bindings.retain(|key, _| key.source != entry.view && key.mask != entry.view);
         }
         self.source_bytes += bytes;
         self.sources.push_back(CachedTexture { identity: frame.pixel_identity(), asset,
@@ -1872,7 +1987,7 @@ impl Raster {
         let bytes = frame.pixels().len();
         let row_bytes = size[0] * 4;
         if self.full_target.take() != Some((size, frame.pixels().as_ptr() as usize))
-            || bytes > SOURCE_CACHE_BYTES || !self.accepts_texture(frame)
+            || bytes > self.source_cache_budget || !self.accepts_texture(frame)
             || !row_bytes.is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
         {
             return;
@@ -1890,84 +2005,7 @@ impl Raster {
     }
 
     fn accepts_texture(&self, frame: &RgbaFrame) -> bool {
-        !frame.is_empty() && frame.width().max(frame.height()) <= self.device.limits().max_texture_dimension_2d
-    }
-
-    fn atlas_limit(&self) -> u32 {
-        self.device.limits().max_texture_array_layers.min(ATLAS_MAX_PAGES)
-    }
-
-    fn accepts_atlas(&self, frame: &RgbaFrame, overflow: Option<&dyn SceneAtlas>) -> bool {
-        if frame.is_empty() { return false; }
-        let dimensions = atlas_dimensions(frame, overflow);
-        let grid = dimensions.map(|size| size.div_ceil(ATLAS_TILE));
-        let count = u64::from(grid[0]) * u64::from(grid[1]);
-        count * 4 <= u64::from(self.device.limits().max_storage_buffer_binding_size)
-            && (count <= u64::from(self.atlas_limit()) || {
-                let (id, revision) = atlas_version(overflow);
-                self.atlas.as_ref().is_some_and(|atlas| atlas.id == id && atlas.revision == revision
-                    && atlas.dimensions == dimensions && atlas.viewport.dimensions() == frame.dimensions())
-                    || atlas_pages(frame, overflow, grid[0], None).len() <= self.atlas_limit() as usize
-            })
-    }
-
-    fn atlas_texture(&mut self, viewport: &RgbaFrame, overflow: Option<&dyn SceneAtlas>) -> (wgpu::TextureView, wgpu::Buffer) {
-        let (id, revision) = atlas_version(overflow);
-        let dimensions = atlas_dimensions(viewport, overflow);
-        let grid = dimensions.map(|size| size.div_ceil(ATLAS_TILE));
-        let limit = self.atlas_limit();
-        let mut dirty = BTreeSet::new();
-        let previous = self.atlas.as_ref().filter(|atlas| atlas.id == id && atlas.revision <= revision && atlas.dimensions == dimensions
-            && atlas.viewport.dimensions() == viewport.dimensions());
-        let unchanged = previous.is_some_and(|atlas| same_source(Some(&atlas.viewport), Some(viewport)));
-        if let Some(previous) = previous.filter(|atlas| atlas.revision == revision && unchanged) {
-            return (previous.view.clone(), previous.page_table.clone());
-        }
-        if let Some(previous) = previous {
-            if !unchanged {
-                visit_changed_viewport(&previous.viewport, viewport, &mut |origin, size, _, _| {
-                    mark_pages(&mut dirty, grid[0], origin, size);
-                });
-            }
-            if previous.revision != revision {
-                dirty.extend(atlas_pages(viewport, overflow, grid[0], Some(previous.revision)));
-            }
-        }
-        let reuse = previous.is_some_and(|atlas| {
-            let additions = dirty.iter().filter(|index| !atlas.pages.contains_key(index)).count();
-            atlas.pages.len() + additions <= atlas.texture.depth_or_array_layers() as usize
-        });
-        if !reuse {
-            self.bindings.clear();
-            dirty = atlas_pages(viewport, overflow, grid[0], None);
-            let capacity = (dirty.len() as u32).next_power_of_two().min(limit);
-            let texture = atlas_array(&self.device, capacity);
-            let view = texture.create_view(&wgpu::TextureViewDescriptor {
-                dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default()
-            });
-            let page_table = buffer(&self.device, u64::from(grid[0]) * u64::from(grid[1]) * 4, UPLOAD);
-            self.atlas = Some(AtlasTexture { id, revision, dimensions, viewport: viewport.clone(),
-                texture, view, page_table, pages: BTreeMap::new() });
-        }
-        let atlas = self.atlas.as_mut().unwrap();
-        atlas.viewport = viewport.clone();
-        atlas.revision = revision;
-        let mut pixels = vec![0u8; (ATLAS_TILE * ATLAS_TILE * 4) as usize];
-        for page in dirty {
-            let next_slot = atlas.pages.len() as u32;
-            let slot = *atlas.pages.entry(page).or_insert_with(|| {
-                self.queue.write_buffer(&atlas.page_table, u64::from(page) * 4, &(next_slot + 1).to_le_bytes());
-                next_slot
-            });
-            let origin = [(page % grid[0]) * ATLAS_TILE, (page / grid[0]) * ATLAS_TILE];
-            read_atlas_page(viewport, overflow, origin, &mut pixels);
-            self.queue.write_texture(wgpu::TexelCopyTextureInfo {
-                origin: wgpu::Origin3d { x: 0, y: 0, z: slot }, ..atlas.texture.as_image_copy()
-            }, &pixels, wgpu::TexelCopyBufferLayout {
-                offset: 0, bytes_per_row: Some(ATLAS_TILE * 4), rows_per_image: Some(ATLAS_TILE),
-            }, wgpu::Extent3d { width: ATLAS_TILE, height: ATLAS_TILE, depth_or_array_layers: 1 });
-        }
-        (atlas.view.clone(), atlas.page_table.clone())
+        !frame.is_empty() && frame.width().max(frame.height()) <= self.limits.max_texture_dimension_2d
     }
 
     fn draw_jobs(
@@ -2038,17 +2076,20 @@ impl Raster {
         } else {
             None
         };
-        let limits = self.device.limits();
+        let limits = &self.limits;
         let storage_limit = u64::from(limits.max_storage_buffer_binding_size);
         if draws.is_empty() || target_size == 0 || target_size > storage_limit {
             return Ok(false);
         }
         let arg_size = draws.len() as u64 * ARGS_BYTES;
-        if arg_size > limits.max_buffer_size || arg_size > storage_limit { return Ok(false); }
+        if arg_size > limits.max_buffer_size || arg_size > storage_limit
+            || ARGS_BYTES % u64::from(limits.min_storage_buffer_offset_alignment) != 0
+        { return Ok(false); }
         if !source_budget_allows(draws.iter().filter(|draw| draw.atlas.is_none()).filter_map(|draw| draw.source),
             GROUP_SOURCE_BYTES) { return Ok(false); }
         let mut parameters = vec![0; arg_size as usize];
-        let mut atlas_binding = None;
+        let mut record = [0; MAX_RASTER_RECORD_BYTES as usize - 4];
+        let mut atlas_input = None;
         let mut atlas_versions = Vec::with_capacity(draws.len());
         for (job, &RasterJob { rect, source, atlas, operation }) in draws.iter().enumerate() {
             let [left, top] = rect.origin;
@@ -2064,9 +2105,10 @@ impl Raster {
             let source_size = match (source, atlas) {
                 (Some(frame), Some(atlas)) if self.accepts_atlas(frame, atlas) => {
                     let (id, revision) = atlas_version(atlas);
-                    let binding = (id, frame.pixels().as_ptr());
-                    if atlas_binding.is_some_and(|bound| bound != binding) { return Ok(false); }
-                    atlas_binding = Some(binding);
+                    if atlas_input.is_some_and(|(prior, prior_atlas): (&RgbaFrame, Option<&dyn SceneAtlas>)|
+                        atlas_version(prior_atlas) != (id, revision) || prior.pixels().as_ptr() != frame.pixels().as_ptr())
+                    { return Ok(false); }
+                    atlas_input = Some((frame, atlas));
                     atlas_versions.push(Some((id, revision)));
                     atlas_dimensions(frame, atlas)
                 }
@@ -2077,13 +2119,25 @@ impl Raster {
                 }
             };
             let start = job * ARGS_BYTES as usize;
-            let mut args = RasterArgs::new(&mut parameters[start..start + ARGS_BYTES as usize - 4]);
+            let mut args = RasterArgs::new(&mut record);
             args.extend([region.origin[0], region.origin[1], region.size[0], (offset / 4) as u32,
                 operation.code() as u32, left, top, w, h, source_size[0], source_size[1]]);
             operation.append_args(&mut args);
             if args.overflow { return Ok(false); }
+            let used = args.words * 4;
+            let header = operation.compute_payload_start().unwrap_or(used);
+            parameters[start..start + header].copy_from_slice(&record[..header]);
+            if header < used {
+                let payload_bytes = parameters.len() as u64 - arg_size;
+                if payload_bytes + (used - header) as u64 > storage_limit.min(limits.max_buffer_size) {
+                    return Ok(false);
+                }
+                parameters[start + PAYLOAD_OFFSET..start + ATLAS_FLAG_OFFSET]
+                    .copy_from_slice(&((payload_bytes / 4) as u32).to_le_bytes());
+                parameters.extend_from_slice(&record[header..used]);
+            }
             if atlas.is_some() {
-                parameters[start + ARGS_BYTES as usize - 4] = 1;
+                parameters[start + ATLAS_FLAG_OFFSET] = 1;
             }
         }
         let stride = canvas.width() as usize * 4;
@@ -2105,6 +2159,26 @@ impl Raster {
             && regions.len() == 1 && target_size <= 16 * 1024 * 1024;
         if !in_place {
             self.ensure_target_size(target_size);
+        }
+        let before_revision = canvas.content_revision();
+        if retain_result && !cleared && let Some(previous) = &self.previous_planes
+            && !previous.native && previous.area == target_rect && previous.parameters == parameters
+            && previous.before_revision == before_revision
+            && previous.inputs.len() == draws.len()
+            && previous.inputs.iter().zip(draws.iter().zip(&atlas_versions)).all(|((old, version), (new, next_version))| {
+                version == next_version && equal_pixels(old.as_ref(), new.source)
+            })
+        {
+            match &previous.after {
+                CompletedOutput::Cpu(pixels) => replace_rows(canvas, first, stride, row_size, pixels)?,
+                CompletedOutput::Device(output) if direct => {
+                    #[cfg(windows)]
+                    if !DeferredSceneReadback::active() { output.try_pixels()?; }
+                    *canvas = output.clone();
+                }
+                CompletedOutput::Device(output) => replace_rows(canvas, first, stride, row_size, output.try_pixels()?)?,
+            }
+            return Ok(true);
         }
         let input = if previous_device.is_none() && !cleared {
             let pixels = canvas.try_pixels()?;
@@ -2145,6 +2219,7 @@ impl Raster {
             return Ok(true);
         }
         let mut encoder = crate::gpu_raster::profiled_command_encoder(&self.device, &Default::default());
+        self.uploads.set_viewport(bounds.size);
         let seed = if let Some(previous) = previous_device {
             if previous_native.is_none() && !in_place {
                 let packed = previous.packed_buffer()?;
@@ -2162,7 +2237,7 @@ impl Raster {
             if !reuse {
                 before.clear();
                 before.extend_from_slice(input);
-                self.queue.write_buffer(&seed, 0, input);
+                self.uploads.write_buffer(&self.device, &mut encoder, &seed, input);
             }
             encoder.copy_buffer_to_buffer(&seed, 0, &self.target, 0, target_size);
             Some((before, Some(seed)))
@@ -2171,14 +2246,31 @@ impl Raster {
             crate::perf_detail::gpu_command(crate::perf_detail::GpuCommand::ListSeedBytesAvoided, target_size);
             None
         } else {
-            self.queue.write_buffer(&self.target, 0, input);
+            self.uploads.write_buffer(&self.device, &mut encoder, &self.target, input);
             None
         };
         if self.args_buffer.size() < arg_size {
             self.bindings.clear();
             self.args_buffer = buffer(&self.device, arg_size, UPLOAD);
         }
-        self.queue.write_buffer(&self.args_buffer, 0, &parameters);
+        let payload = &parameters[arg_size as usize..];
+        if self.args_payload.size() < payload.len() as u64 {
+            self.bindings.clear();
+            self.args_payload = buffer(&self.device, payload.len() as u64, UPLOAD);
+        }
+        let parameter_bytes = parameters.len() as u64;
+        if parameter_bytes <= self.limits.max_buffer_size {
+            let (upload, offset) = self.uploads.allocate(&self.device, parameter_bytes);
+            upload.slice(offset..offset + parameter_bytes).get_mapped_range_mut().copy_from_slice(&parameters);
+            encoder.copy_buffer_to_buffer(upload, offset, &self.args_buffer, 0, arg_size);
+            if !payload.is_empty() {
+                encoder.copy_buffer_to_buffer(upload, offset + arg_size, &self.args_payload, 0, payload.len() as u64);
+            }
+            crate::perf_detail::gpu_command(crate::perf_detail::GpuCommand::BeltBytes, parameter_bytes);
+        } else {
+            self.uploads.write_buffer(&self.device, &mut encoder, &self.args_buffer, &parameters[..arg_size as usize]);
+            self.uploads.write_buffer(&self.device, &mut encoder, &self.args_payload, payload);
+        }
         self.native_frame = None;
         if let Some(native) = &previous_native {
             if let Some(packed) = &previous_packed {
@@ -2190,6 +2282,7 @@ impl Raster {
             }
         }
         let packed_list = matches!(output, RasterOutput::CpuPixels { .. });
+        let atlas_source = atlas_input.map(|(viewport, overflow)| self.atlas_texture(&mut encoder, viewport, overflow));
         let combine_list_passes = packed_list && list_raster_mode() == ListRasterMode::Batched;
         let mut first_job = if self.native_frame.is_some() { draws.len() } else { 0 };
         let mut pass_end = 0;
@@ -2198,15 +2291,14 @@ impl Raster {
             let RasterJob { source, atlas, operation, .. } = draws[first_job];
             // Oversized uploads intentionally bypass the source cache; a
             // binding must not turn them into a second retained texture cache.
-            let cache_binding = source.is_none_or(|frame| frame.pixels().len() <= SOURCE_CACHE_BYTES)
+            let cache_binding = source.is_none_or(|frame| frame.pixels().len() <= self.source_cache_budget)
                 && match operation {
-                    Draw::Wipe { mask, .. } => mask.pixels().len() <= SOURCE_CACHE_BYTES,
+                    Draw::Wipe { mask, .. } => mask.pixels().len() <= self.source_cache_budget,
                     _ => true,
                 };
-            let (source_texture, atlas_texture, page_table) = match (source, atlas) {
-                (Some(viewport), Some(overflow)) => {
-                    let (texture, table) = self.atlas_texture(viewport, overflow);
-                    (self.empty_source.clone(), texture, table)
+            let (source_texture, atlas_texture, page_table) = match (atlas, &atlas_source) {
+                (Some(_), Some((texture, table))) => {
+                    (self.empty_source.clone(), texture.clone(), table.clone())
                 }
                 _ => (self.source_texture(source), self.empty_atlas.clone(), self.empty_page_table.clone()),
             };
@@ -2268,6 +2360,7 @@ impl Raster {
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&key.atlas) },
                     wgpu::BindGroupEntry { binding: 4, resource: key.page_table.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&key.mask) },
+                    wgpu::BindGroupEntry { binding: 6, resource: self.args_payload.as_entire_binding() },
                 ],
                 });
                 if cache_binding { self.bindings.insert(key, binding.clone()); }
@@ -2297,6 +2390,7 @@ impl Raster {
             first_job = end_job;
         }
         drop(pass);
+        self.uploads.finish();
         if direct {
             #[cfg(windows)]
             let materialize = !DeferredSceneReadback::active();
@@ -2310,33 +2404,42 @@ impl Raster {
                 let consumer = encoder.finish();
                 if follows_native {
                     if !self.native.commands.submit_after_pending(consumer) {
+                        self.uploads.discard_unsubmitted();
+                        self.discard_atlas();
                         bail!("submit native raster and packed continuation");
                     }
                 } else {
                     submit_gpu_commands(&self.queue, Some(consumer));
                 }
+                self.uploads.recall();
                 canvas.set_deferred_device_pixels(frame);
             } else {
                 #[cfg(windows)]
                 {
                     // Verify fallback pixels in the same submission as the draw.
                     // The previous canvas remains usable if that readback fails.
-                    canvas.set_device_pixels_with(frame, |pixels| {
+                    let result = canvas.set_device_pixels_with(frame, |pixels| {
                         let measurement = ReadbackTimer::start(ReadbackKind::Device, target_size);
                         let readback = self.readback_buffers.acquire(&self.device, target_size);
                         encoder.copy_buffer_to_buffer(&self.target, 0, &readback, 0, target_size);
                         let submitted = submit_gpu_commands(&self.queue, Some(encoder.finish()));
+                        self.uploads.recall();
                         let copied = self.readback_buffers.finish(
                             &self.device, readback, submitted, &self.failed, ReadbackKind::Device, pixels,
                         );
                         if copied && let Some(measurement) = measurement { measurement.complete(); }
                         copied
-                    })?;
+                    });
+                    if result.is_err() {
+                        self.uploads.discard_unsubmitted();
+                        self.discard_atlas();
+                    }
+                    result?;
                 }
             }
             if let Some((before, seed)) = seed {
                 self.previous_planes = Some(CompletedPlanes {
-                    native: false, area: target_rect, before, native_before: None, seed, parameters,
+                    native: false, area: target_rect, before, before_revision, native_before: None, seed, parameters,
                     after: CompletedOutput::Device(canvas.clone()),
                     inputs: draws.iter().zip(atlas_versions).map(|(job, version)| (job.source.cloned(), version)).collect(),
                 });
@@ -2353,6 +2456,7 @@ impl Raster {
         };
         let measurement = ReadbackTimer::start(ReadbackKind::Packed, map_size);
         let submission = submit_gpu_commands(&self.queue, Some(encoder.finish()));
+        self.uploads.recall();
         let slice = self.readback.slice(..map_size);
         let (sender, receiver) = mpsc::sync_channel(1);
         slice.map_async(wgpu::MapMode::Read, move |result| { let _ = sender.send(result); });
@@ -2398,7 +2502,7 @@ impl Raster {
             }
             if let Some((before, seed)) = seed {
                 self.previous_planes = Some(CompletedPlanes {
-                    native: false, area: target_rect, parameters, before, native_before: None, seed,
+                    native: false, area: target_rect, parameters, before, before_revision, native_before: None, seed,
                     after: CompletedOutput::Cpu(output[..target_size as usize].to_vec()),
                     inputs: draws.iter().zip(atlas_versions).map(|(job, version)| (job.source.cloned(), version)).collect(),
                 });
@@ -2440,7 +2544,7 @@ impl Raster {
             if let Some(native) = &frame.native { Some(native.clone()) }
             else {
                 let source_size = [source.width(), source.height()];
-                let limits = self.device.limits();
+                let limits = &self.limits;
                 if source_size.iter().any(|&axis| axis > limits.max_texture_dimension_2d)
                     || u64::from(source_size[0]) * u64::from(source_size[1]) * 4
                         > u64::from(limits.max_storage_buffer_binding_size) { return Ok(false); }
@@ -2462,32 +2566,49 @@ impl Raster {
             || !native_raster_requested() && draws.iter().all(|draw| draw.operation.compute_supported())
         { return Ok(false); }
         let size = [canvas.width(), canvas.height()];
-        if !self.native.supports(&self.device, size, draws, native_source) { return Ok(false); }
+        let limits = &self.limits;
+        let Some(plan) = native_raster::plan_with_source(size, draws,
+            limits.max_texture_dimension_2d,
+            u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size),
+            u64::from(limits.min_storage_buffer_offset_alignment),
+            native_source.map(native_raster::NativeFrame::size)) else { return Ok(false); };
+        let parameters = &plan.parameters;
         let replaces_canvas = native_raster::starts_with_full_copy(size, draws);
         let bytes = u64::from(size[0]) * u64::from(size[1]) * 4;
-        if bytes > u64::from(self.device.limits().max_storage_buffer_binding_size) { return Ok(false); }
-        // Only a CPU-seeded prefix is reusable. Device continuations retain
-        // the earlier immutable prefix without reading or replacing its seed.
-        // Wipe masks are independent inputs and stay outside this plane cache.
-        let prefix_parameters = if retain_result && canvas.device_pixels().is_none() && bytes <= 16 * 1024 * 1024
+        if bytes > u64::from(self.limits.max_storage_buffer_binding_size) { return Ok(false); }
+        // Wipe masks are independent inputs and stay outside the plane cache.
+        let retain_prefix = retain_result && canvas.device_pixels().is_none() && bytes <= 16 * 1024 * 1024
             && native_source.is_none() && draws.iter().all(|draw| !matches!(draw.operation, Draw::Wipe { .. }))
-            && source_budget_allows(draws.iter().filter_map(|draw| draw.source), GROUP_SOURCE_BYTES)
-        {
-            let limits = self.device.limits();
-            native_raster::plan(size, draws, limits.max_texture_dimension_2d,
-                u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size))
-        } else { None };
+            && source_budget_allows(draws.iter().filter_map(|draw| draw.source), GROUP_SOURCE_BYTES);
         // Move the CPU allocation into a shared immutable snapshot. Dynamic
         // prefixes must not copy an entire seed merely to retain their key.
-        let native_before = prefix_parameters.as_ref().map(|_| canvas.share_snapshot());
+        let native_before = retain_prefix.then(|| canvas.share_snapshot());
         let previous = device_frame(canvas);
         if previous.is_some_and(|frame| !Arc::ptr_eq(&frame.failed, &self.failed)) { return Ok(false); }
         let native = previous.and_then(|frame| frame.native.clone());
+        let continuation = previous.map(|frame| frame.revision).filter(|_| retain_result
+            && bytes <= 16 * 1024 * 1024 && native_source.is_none() && draws.iter().all(|draw| {
+                matches!(draw.operation, Draw::PlaneSpan { .. } | Draw::ImageSpan { .. } | Draw::Copy { .. })
+            }));
+        if let Some(input_revision) = continuation
+            && let Some(cached) = &self.previous_continuation
+            && cached.input_revision == input_revision && &cached.parameters == parameters
+            && cached.sources.len() == draws.len()
+            && cached.sources.iter().zip(draws).all(|(identity, job)| match (identity, job.source) {
+                (Some(identity), Some(source)) => identity.matches(source),
+                (None, None) => true,
+                _ => false,
+            })
+        {
+            self.native_frame = device_frame(&cached.output).and_then(|frame| frame.native.clone());
+            *canvas = cached.output.clone();
+            return Ok(true);
+        }
         let input = if previous.is_none() && (retain_result || !replaces_canvas) { Some(canvas.try_pixels()?) } else { None };
-        if let Some((parameters, before)) = prefix_parameters.as_ref().zip(native_before.as_ref())
+        if let Some(before) = native_before.as_ref()
             && let Some(previous) = &self.previous_planes
             && previous.native && previous.area == (RasterRect { origin: [0; 2], size })
-            && previous.parameters == *parameters
+            && &previous.parameters == parameters
             && let Some(cached_before) = &previous.native_before
             && cached_before.try_eq(before)?
             && previous.inputs.len() == draws.len()
@@ -2498,7 +2619,7 @@ impl Raster {
             *canvas = output.clone();
             return Ok(true);
         }
-        let prefix = prefix_parameters.zip(native_before);
+        let cached_parameters = (native_before.is_some() || continuation.is_some()).then(|| parameters.clone());
         self.ensure_target_size(bytes);
         let packed = if !replaces_canvas && native.is_none() { previous.map(DeviceFrame::packed_buffer).transpose()? } else { None };
         let commands = self.native.commands.clone();
@@ -2507,19 +2628,27 @@ impl Raster {
                 if let Some(packed) = &packed { encoder.copy_buffer_to_buffer(packed, 0, &self.target, 0, bytes); }
                 else if let Some(input) = input { commands.upload(encoder, &self.target, input); }
             }
-            self.native.try_encode_with_source(&self.device, &self.queue, encoder,
-                size, &self.target, native.as_ref(), draws, native_source)
+            self.native.try_encode_with_source(&self.device, &self.limits, encoder,
+                size, &self.target, native.as_ref(), draws, native_source, plan)
         }) else { return Ok(false); };
         self.full_target = None;
         self.native_frame = Some(frame);
         canvas.set_deferred_device_pixels(self.publish_device_frame(size, false));
-        if let Some((parameters, before)) = prefix {
-            self.previous_planes = Some(CompletedPlanes {
+        if let Some(parameters) = cached_parameters {
+            if let Some(input_revision) = continuation {
+                self.previous_continuation = Some(CompletedContinuation {
+                    input_revision, parameters,
+                    sources: draws.iter().map(|job| job.source.map(RgbaFrame::pixel_identity)).collect(),
+                    output: canvas.clone(),
+                });
+            } else if let Some(before) = native_before {
+                self.previous_planes = Some(CompletedPlanes {
                 native: true, area: RasterRect { origin: [0; 2], size }, parameters,
-                before: Vec::new(), native_before: Some(before),
+                before: Vec::new(), before_revision: before.content_revision(), native_before: Some(before),
                 seed: None, after: CompletedOutput::Device(canvas.clone()),
-                inputs: draws.iter().map(|job| (job.source.cloned(), None)).collect(),
-            });
+                    inputs: draws.iter().map(|job| (job.source.cloned(), None)).collect(),
+                });
+            }
         }
         Ok(true)
     }
@@ -2538,6 +2667,7 @@ impl Raster {
             adapter: self.adapter.clone(),
             failed: self.failed.clone(),
             readback_buffers: self.readback_buffers.clone(),
+            packed_bridge_buffers: self.packed_bridge_buffers.clone(),
         })
     }
 
@@ -2553,76 +2683,6 @@ impl Raster {
         }
         if self.readback.size() < size + TIMING_BYTES {
             self.readback = buffer(&self.device, size + TIMING_BYTES, DOWNLOAD);
-        }
-    }
-}
-
-fn atlas_dimensions(frame: &RgbaFrame, overflow: Option<&dyn SceneAtlas>) -> [u32; 2] {
-    let [width, height] = overflow.map_or([0; 2], SceneAtlas::dimensions);
-    [width.max(frame.width()), height.max(frame.height())]
-}
-
-fn atlas_version(overflow: Option<&dyn SceneAtlas>) -> (u64, u64) {
-    overflow.map_or((0, 0), SceneAtlas::version)
-}
-
-fn atlas_array(device: &wgpu::Device, pages: u32) -> wgpu::Texture {
-    device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("CS2 canvas pages"),
-        size: wgpu::Extent3d { width: ATLAS_TILE, height: ATLAS_TILE, depth_or_array_layers: pages },
-        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Uint,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    })
-}
-
-fn mark_pages(pages: &mut BTreeSet<u32>, columns: u32, [x, y]: [u32; 2], [w, h]: [u32; 2]) {
-    if w == 0 || h == 0 { return; }
-    for row in y / ATLAS_TILE..=(y + h - 1) / ATLAS_TILE {
-        for col in x / ATLAS_TILE..=(x + w - 1) / ATLAS_TILE {
-            pages.insert(row * columns + col);
-        }
-    }
-}
-
-fn atlas_pages(
-    frame: &RgbaFrame, overflow: Option<&dyn SceneAtlas>, columns: u32, after: Option<u64>,
-) -> BTreeSet<u32> {
-    let mut pages = BTreeSet::new();
-    if after.is_none() {
-        mark_pages(&mut pages, columns, [0; 2], [frame.width(), frame.height()]);
-    }
-    if let Some(overflow) = overflow {
-        overflow.visit_tiles(after, &mut |[x, y], [w, h]| {
-            let viewport_width = frame.width().saturating_sub(x).min(w);
-            let viewport_height = frame.height().saturating_sub(y).min(h);
-            mark_pages(&mut pages, columns, [x + viewport_width, y], [w - viewport_width, h]);
-            mark_pages(&mut pages, columns, [x, y + viewport_height], [viewport_width, h - viewport_height]);
-        });
-    }
-    pages
-}
-
-fn read_atlas_page(frame: &RgbaFrame, overflow: Option<&dyn SceneAtlas>, [x, y]: [u32; 2], pixels: &mut [u8]) {
-    pixels.fill(0);
-    let stride = frame.width() as usize * 4;
-    for (dy, row) in pixels.chunks_exact_mut((ATLAS_TILE * 4) as usize).enumerate() {
-        let y = y + dy as u32;
-        let visible = if y < frame.height() { frame.width().saturating_sub(x).min(ATLAS_TILE) } else { 0 };
-        if visible != 0 {
-            let at = y as usize * stride + x as usize * 4;
-            row[..(visible * 4) as usize].copy_from_slice(&frame.pixels()[at..at + (visible * 4) as usize]);
-        }
-        if let Some(overflow) = overflow {
-            let mut written = visible;
-            while written < ATLAS_TILE {
-                let (count, source) = overflow.row_span(x + written, y, ATLAS_TILE - written);
-                if let Some(source) = source {
-                    row[(written * 4) as usize..((written + count) * 4) as usize].copy_from_slice(source);
-                }
-                written += count;
-            }
         }
     }
 }
@@ -2749,6 +2809,34 @@ mod tests {
         assert!(source_budget_allows([&first, &shared, &second].into_iter(), 20));
         assert!(!source_budget_allows([&first, &shared, &second].into_iter(), 19));
         assert!(source_budget_allows([&first, &shared].into_iter(), 8));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a DX12 adapter"]
+    fn packed_atlas_updates_resident_subrectangles_without_touching_other_pixels() -> Result<()> {
+        let mut raster = Raster::new()?;
+        let size = [260, 132];
+        let full = RasterRect { origin: [0; 2], size };
+        let mut canvas = Canvas::new(size[0], size[1])?;
+        let mut pixels = [12, 39, 75, 173].repeat((size[0] * size[1]) as usize);
+        for pass in 0..2 {
+            if pass == 1 {
+                for x in [130, 258] {
+                    let offset = ((129 * size[0] + x) * 4) as usize;
+                    pixels[offset..offset + 4].copy_from_slice(&[95, 31, 217, 231]);
+                }
+            }
+            let source = RgbaFrame::from_rgba8(size[0], size[1], pixels.clone())?;
+            let draws = [RasterJob {
+                rect: full,
+                source: Some(&source),
+                atlas: Some(None),
+                operation: Draw::Copy { source_origin: [0; 2] },
+            }];
+            assert!(raster.draw_jobs(&mut canvas, &[full], &draws, RasterOutput::Canvas, false)?);
+            assert_eq!(canvas.try_pixels()?, pixels);
+        }
         Ok(())
     }
 
@@ -3091,7 +3179,7 @@ mod tests {
         let node = crate::SceneNode { id: 81, kind: 568, parent: 0, name: "movie-probe".into(),
             size: [26., 18.], position: [0.; 3], scale: [1.; 3], color: 0xbfffffff,
             overlay_color: 0, visible: true, initialized: true, fes_block_name: Vec::new(),
-            fes_object_prefix: Vec::new(), fes_bank: 0, fes_parameters: [0; 512] };
+            fes_object_prefix: Vec::new(), fes_bank: 0, fes_parameters: crate::SceneNode::empty_fes_parameters() };
         let properties = crate::movie_plane::PlaneProperties {
             clip: Some(Rect::new(5, 4, 18, 13)), ..Default::default()
         };

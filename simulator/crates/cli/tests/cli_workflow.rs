@@ -316,6 +316,25 @@ fn smoke_accepts_one_or_more_paths_and_reports_each_failure() {
 }
 
 #[test]
+fn smoke_counts_finished_frames_after_budget_yields() {
+    let game = TempDir::new();
+    let mut code = vec![0x00; 24];
+    code.push(0x3b);
+    write_kcs(&game.0.join("start.kcs"), &code);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_cs2-player"))
+        .arg("smoke")
+        .arg(&game.0)
+        .args(["--frames", "3", "--budget", "4", "--json"])
+        .output()
+        .expect("budget-sliced smoke should start");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["samples"][0]["status"], "ok");
+    assert_eq!(report["samples"][0]["frames"], 3);
+}
+
+#[test]
 fn diff_has_stable_success_and_failure_exit_codes() {
     let left = TempDir::new();
     let equal = TempDir::new();

@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use cs2_formats::HgFile;
-use cs2_renderer::{Canvas, Color, FrameMetadata, ImageDrawOptions, Point, RgbaFrame};
+use cs2_renderer::{Canvas, Color, FrameMetadata, FramePixelIdentity, ImageDrawOptions, Point, RgbaFrame};
 use cs2_runtime::javascript::{
     JavaScriptCall, JavaScriptHost, JavaScriptInput, JavaScriptStep, JavaScriptTask,
     JavaScriptValue as Value,
@@ -14,9 +14,10 @@ use cs2_runtime::{
 };
 use cs2_script::{NativeReturn, Vm};
 
+use super::sound_native::decode_name;
 use super::{
     DesktopMotionServices, LoggingHost, LogicEvent, MotionControllerState, MotionTaskState,
-    ScriptTextEncoding, advance_motion_controller, create_motion_runner, expand_kcs_format,
+    ScriptTextEncoding, advance_motion_controller, expand_kcs_format,
     read_u32, trim_nul,
 };
 
@@ -34,8 +35,71 @@ pub(super) struct JavaScriptStore {
     // Native1006 can be called by a root handler while its real JS engine is
     // temporarily borrowed by Adapter. Keep this mutable object field live.
     save_services: BTreeMap<u32, u32>,
-    surfaces: BTreeMap<u32, RgbaFrame>,
+    surfaces: BTreeMap<u32, PublishedPlane>,
+    image_cache: SceneImages,
     input_owners: BTreeMap<u32, u32>,
+}
+
+type PlaneLayer<'a> = (Point, &'a RgbaFrame);
+
+struct PublishedPlane {
+    size: [u32; 2],
+    layers: Vec<(Point, [u32; 2], FramePixelIdentity)>,
+    frame: RgbaFrame,
+}
+
+impl PublishedPlane {
+    fn matches(&self, size: [u32; 2], layers: &[PlaneLayer<'_>]) -> bool {
+        self.size == size && self.layers.len() == layers.len()
+            && self.layers.iter().zip(layers).all(|((previous_at, previous_size, pixels), (at, frame))| {
+                previous_at == at && *previous_size == [frame.width(), frame.height()]
+                    && pixels.matches(frame)
+            })
+    }
+
+    fn render(size: [u32; 2], layers: &[PlaneLayer<'_>]) -> cs2_renderer::Result<Self> {
+        let mut canvas = Canvas::new(size[0], size[1])?;
+        canvas.clear(Color::TRANSPARENT);
+        for (at, frame) in layers {
+            canvas.draw_frame(frame, &ImageDrawOptions::new(*at))?;
+        }
+        Ok(Self {
+            size,
+            layers: layers.iter().map(|(at, frame)| {
+                (*at, [frame.width(), frame.height()], frame.pixel_identity())
+            }).collect(),
+            frame: canvas.try_into_frame()?,
+        })
+    }
+}
+
+#[derive(Default)]
+struct SceneImages {
+    entries: VecDeque<(super::resource_preload::ResourceStamp, RgbaFrame)>,
+    bytes: usize,
+}
+
+impl SceneImages {
+    fn get(&mut self, stamp: &super::resource_preload::ResourceStamp) -> Option<RgbaFrame> {
+        let index = self.entries.iter().position(|(old, _)| old == stamp)?;
+        let entry = self.entries.remove(index)?;
+        let frame = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(frame)
+    }
+
+    fn remember(&mut self, stamp: super::resource_preload::ResourceStamp, frame: &RgbaFrame) {
+        const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
+        const MAX_ENTRIES: usize = 16;
+        let size = frame.pixels().len();
+        if size > MAX_CACHE_BYTES { return; }
+        while self.entries.len() >= MAX_ENTRIES || self.bytes + size > MAX_CACHE_BYTES {
+            let Some((_, removed)) = self.entries.pop_front() else { break; };
+            self.bytes -= removed.pixels().len();
+        }
+        self.entries.push_back((stamp, frame.clone()));
+        self.bytes += size;
+    }
 }
 
 #[derive(Default)]
@@ -193,7 +257,7 @@ impl JavaScriptStore {
             ImageDrawOptions::new(Point::new(node.position[0] as i32, node.position[1] as i32));
         options.scale_x = node.scale[0];
         options.scale_y = node.scale[1];
-        Some(JavaScriptPlaneDraw { surface: surface.clone(), options,
+        Some(JavaScriptPlaneDraw { surface: surface.frame.clone(), options,
             visible: node.visible && node.initialized })
     }
 
@@ -222,13 +286,36 @@ mod immutable_plane_tests {
     use super::*;
 
     #[test]
+    fn plane_publication_reuses_only_unchanged_ordered_draws() -> anyhow::Result<()> {
+        let size = [2, 1];
+        let red = RgbaFrame::from_rgba8(1, 1, vec![200, 0, 0, 255])?;
+        let blue = RgbaFrame::from_rgba8(1, 1, vec![0, 0, 200, 255])?;
+        let red_shared = red.clone();
+        let origin = Point::new(0, 0);
+        let right = Point::new(1, 0);
+        let draws = [(origin, &red), (origin, &blue)];
+        let published = PublishedPlane::render(size, &draws)?;
+        assert!(published.matches(size, &[(origin, &red_shared), (origin, &blue)]));
+        assert!(!published.matches(size, &[(origin, &blue), (origin, &red)]));
+        assert!(!published.matches(size, &[(right, &red), (origin, &blue)]));
+        assert!(!published.matches(size, &[(origin, &blue)]));
+        assert!(!published.matches([3, 1], &draws));
+        assert_eq!(published.frame.pixels(), [0, 0, 200, 255, 0, 0, 0, 0]);
+        let moved = PublishedPlane::render(size, &[(right, &red), (origin, &blue)])?;
+        assert_eq!(moved.frame.pixels(), [0, 0, 200, 255, 200, 0, 0, 255]);
+        Ok(())
+    }
+
+    #[test]
     fn captured_javascript_surface_survives_owner_replacement_and_thread_handoff() -> anyhow::Result<()> {
         let mut store = JavaScriptStore::default();
-        store.surfaces.insert(7, cs2_renderer::RgbaFrame::from_rgba8(1, 1, vec![71, 82, 93, 255])?);
+        let first = RgbaFrame::from_rgba8(1, 1, vec![71, 82, 93, 255])?;
+        store.surfaces.insert(7, PublishedPlane::render([1, 1], &[(Point::new(0, 0), &first)])?);
         let mut node = super::super::SceneNode::new(7, 2, 0, "js".into());
         node.visible = true; node.initialized = true;
         let draw = store.capture_plane(&node).unwrap();
-        store.surfaces.insert(7, cs2_renderer::RgbaFrame::from_rgba8(1, 1, vec![0, 0, 0, 255])?);
+        let replacement = RgbaFrame::from_rgba8(1, 1, vec![0, 0, 0, 255])?;
+        store.surfaces.insert(7, PublishedPlane::render([1, 1], &[(Point::new(0, 0), &replacement)])?);
         node.position[0] = 100.;
         drop(store);
         let pixels = std::thread::spawn(move || -> anyhow::Result<Vec<u8>> {
@@ -566,7 +653,7 @@ impl LoggingHost<'_> {
                             .get(&first.wrapping_add(offset))
                             .map(Vec::as_slice)
                             .unwrap_or_default();
-                        arguments.push(decode(self.execution.text_encoding, value)?.encode_utf16().collect());
+                        arguments.push(decode_name(self.execution.text_encoding, value)?.encode_utf16().collect());
                     }
                     record.callback = Some(Callback {
                         sender,
@@ -579,7 +666,7 @@ impl LoggingHost<'_> {
                 }
                 let callback = record.callback.as_ref().unwrap();
                 if !callback.complete {
-                    let callback_name = decode(self.execution.text_encoding, &callback.name)?;
+                    let callback_name = decode_name(self.execution.text_encoding, &callback.name)?;
                     let arguments = callback.arguments.clone();
                     let step = engine.call_function(
                         callback_name,
@@ -792,7 +879,7 @@ impl LoggingHost<'_> {
                         "cannot reload a JavaScript task during its active frame",
                     ));
                 }
-                let decoded = decode(self.execution.text_encoding, name)?;
+                let decoded = decode_name(self.execution.text_encoding, name)?;
                 let bytes = self
                     .resources
                     .read_category(b"javascript", &decoded)
@@ -804,7 +891,7 @@ impl LoggingHost<'_> {
                             native_state_error("JavaScript UTF-8 BOM source is malformed")
                         })?
                 } else {
-                    decode(self.execution.text_encoding, &bytes)?
+                    decode_name(self.execution.text_encoding, &bytes)?
                 };
                 let engine = JavaScriptTask::new(name.to_vec(), source, JS_BUDGET)
                     .map_err(|cause| script_error(cause.to_string()))?;
@@ -1101,6 +1188,20 @@ impl LoggingHost<'_> {
             super::fes_task_platform::compose_list(self, list_id, false)
                 .map_err(|cause| script_error(cause.to_string()))?;
         }
+        let mut plane_layers: BTreeMap<u32, Vec<PlaneLayer<'_>>> = BTreeMap::new();
+        for object in record.objects.values() {
+            let Object::Image { geometry, plane: Some(plane), layers, .. } = object else { continue; };
+            if geometry.display != 0 && !layers.is_empty() {
+                plane_layers.entry(*plane).or_default().extend(layers.iter().map(|layer| {
+                    let metadata = layer.metadata();
+                    let at = Point::new(
+                        (geometry.position[0] as i32).wrapping_add(metadata.offset[0]).wrapping_sub(metadata.base[0]),
+                        (geometry.position[1] as i32).wrapping_add(metadata.offset[1]).wrapping_sub(metadata.base[1]),
+                    );
+                    (at, layer)
+                }));
+            }
+        }
         for object in record.objects.values() {
             let Object::Plane {
                 geometry,
@@ -1110,53 +1211,17 @@ impl LoggingHost<'_> {
             else {
                 continue;
             };
-            let mut canvas =
-                Canvas::new(size[0], size[1]).map_err(|cause| script_error(cause.to_string()))?;
-            canvas.clear(Color::TRANSPARENT);
-            for image in record.objects.values() {
-                let Object::Image {
-                    geometry: image_geometry,
-                    plane: Some(plane),
-                    layers,
-                    ..
-                } = image
-                else {
-                    continue;
-                };
-                if plane != task || image_geometry.display == 0 {
-                    continue;
-                }
-                for layer in layers {
-                    let metadata = layer.metadata();
-                    let at = Point::new(
-                        (image_geometry.position[0] as i32)
-                            .wrapping_add(metadata.offset[0])
-                            .wrapping_sub(metadata.base[0]),
-                        (image_geometry.position[1] as i32)
-                            .wrapping_add(metadata.offset[1])
-                            .wrapping_sub(metadata.base[1]),
-                    );
-                    canvas
-                        .draw_frame(layer, &ImageDrawOptions::new(at))
-                        .map_err(|cause| script_error(cause.to_string()))?;
-                }
-            }
-            let snapshot = canvas.try_snapshot().map_err(|cause| script_error(cause.to_string()))?;
-            let surface = RgbaFrame::from_rgba8(
-                snapshot.width(),
-                snapshot.height(),
-                snapshot.rgba().to_vec(),
-            )
-            .map_err(|cause| script_error(cause.to_string()))?;
-            self.data_services
-                .tasks
-                .javascript
-                .surfaces
-                .insert(*task, surface);
             let node = self
                 .scene.scene_nodes
                 .get_mut(task)
                 .ok_or_else(|| native_state_error("JavaScript plane task was released"))?;
+            let layers = plane_layers.get(task).map_or(&[][..], Vec::as_slice);
+            let surfaces = &mut self.data_services.tasks.javascript.surfaces;
+            if !surfaces.get(task).is_some_and(|surface| surface.matches(*size, layers)) {
+                let surface = PublishedPlane::render(*size, layers)
+                    .map_err(|cause| script_error(cause.to_string()))?;
+                surfaces.insert(*task, surface);
+            }
             node.position = geometry.position;
             node.visible = geometry.display != 0;
         }
@@ -1334,7 +1399,7 @@ impl Adapter<'_, '_> {
                                 "JavaScript string-variable bounded conversion is not recovered above 4095 bytes",
                             ));
                         }
-                        let value = decode(self.host.execution.text_encoding, trim_nul(raw))?;
+                        let value = decode_name(self.host.execution.text_encoding, trim_nul(raw))?;
                         return Ok(Value::String(value.encode_utf16().collect()));
                     }
                     "cfSetStrVar" => {
@@ -1548,7 +1613,7 @@ impl Adapter<'_, '_> {
                 };
                 layers.clear();
                 *saved = source.clone();
-                *layers = load_image(self.host, &source, *scene_base)?;
+                *layers = self.host.with_encoded_image_batch(|host| load_image(host, &source, *scene_base))?;
                 return Ok(Value::Boolean(!layers.is_empty()));
             }
             "object.motMove" => {
@@ -1563,12 +1628,7 @@ impl Adapter<'_, '_> {
                     };
                     parameters[axis + 4] = (target - geometry.position[axis]).to_bits();
                 }
-                let bytes = self
-                    .host
-                    .resources
-                    .read_category(b"mot", "motMove")
-                    .map_err(|cause| script_error(format!("motMove resource: {cause}")))?;
-                let program = cs2_script::KcsProgram::parse(&bytes)?;
+                let program = mot_move_program(self.host)?;
                 if geometry.controller == 0 {
                     geometry.controller = self.host.allocate_handle();
                     let mut controller = MotionControllerState::default();
@@ -1585,14 +1645,12 @@ impl Adapter<'_, '_> {
                     .storage.motion_controllers
                     .get_mut(&geometry.controller)
                     .unwrap();
-                let runner = create_motion_runner(
-                    program,
-                    b"motMove.kcs",
-                    &parameters,
-                    &[],
-                    0,
-                    controller.properties,
-                    0,
+                let runner = super::motion_vm::MotionRunner::from_program(
+                    super::motion_vm::MotionProgram::from_program(program)?,
+                    super::motion_vm::MotionStart {
+                        name: b"motMove.kcs", parameters, external_value: 0,
+                        properties: controller.properties, base_time: 0, saved_data: &[], snapshot_flags: 0,
+                    },
                 )?;
                 let task_id = controller.next_task_id;
                 controller.next_task_id = task_id
@@ -1714,7 +1772,21 @@ impl Adapter<'_, '_> {
     }
 }
 
-fn load_image(host: &LoggingHost<'_>, source: &[u8], scene_base: bool) -> Result<Vec<RgbaFrame>> {
+fn mot_move_program(host: &mut LoggingHost<'_>) -> Result<std::sync::Arc<cs2_script::KcsProgram>> {
+    use cs2_runtime::resource_router::ResourceMode;
+    let resource_error = |cause| script_error(format!("motMove resource: {cause}"));
+    let names = host.resources.category_names(b"mot", "motMove").map_err(resource_error)?;
+    for name in &names {
+        if let Some(candidate) = host.resources.resolve_mode_candidate(name, ResourceMode::LooseFirst)
+            .map_err(resource_error)?
+        {
+            return Ok(host.data_services.tasks.script_programs.load(host.resources, candidate, "motMove resource read failed")?);
+        }
+    }
+    Err(resource_error(RuntimeError::ResourceNotFound(names.join(" | "))))
+}
+
+fn load_image(host: &mut LoggingHost<'_>, source: &[u8], scene_base: bool) -> Result<Vec<RgbaFrame>> {
     let source = trim_nul(source);
     let fields = source.split(|&byte| byte == b',').collect::<Vec<_>>();
     if fields.is_empty() || fields[0].is_empty() {
@@ -1754,7 +1826,7 @@ fn load_image(host: &LoggingHost<'_>, source: &[u8], scene_base: bool) -> Result
     let mut layers = Vec::new();
     let mut bytes_used = 0usize;
     for name in names {
-        let decoded = decode(host.execution.text_encoding, &name)?;
+        let decoded = decode_name(host.execution.text_encoding, &name)?;
         let names = host
             .resources
             .category_names(b"image", &decoded)
@@ -1762,46 +1834,51 @@ fn load_image(host: &LoggingHost<'_>, source: &[u8], scene_base: bool) -> Result
         let Some(resource) = names.iter().find_map(|name| host.resources.find(name)) else {
             return Ok(Vec::new());
         };
-        let bytes = host
-            .resources
-            .read_candidate(resource)
-            .map_err(|cause| script_error(cause.to_string()))?;
-        let file = HgFile::parse(&bytes).map_err(|cause| script_error(cause.to_string()))?;
-        let Some(frame) = file.frames.first() else {
-            return Ok(Vec::new());
+        let stamp = super::resource_preload::ResourceStamp::observe(resource);
+        let cached = stamp.as_ref().and_then(|stamp| host.data_services.tasks.javascript.image_cache.get(stamp));
+        let frame = if let Some(frame) = cached {
+            frame
+        } else {
+            let bytes = host.read_encoded_image_candidate(resource).map_err(|cause| script_error(cause.to_string()))?;
+            let Some(frame) = decode_scene_image(&bytes)? else { return Ok(Vec::new()); };
+            if let Some(stamp) = stamp.filter(|stamp| super::resource_preload::ResourceStamp::observe(resource).as_ref() == Some(stamp)) {
+                host.data_services.tasks.javascript.image_cache.remember(stamp, &frame);
+            }
+            frame
         };
-        let pixels = frame
-            .decode_pixels_rgba8(&bytes)
-            .map_err(|cause| script_error(cause.to_string()))?;
         bytes_used = bytes_used
-            .checked_add(pixels.len())
+            .checked_add(frame.pixels().len())
             .filter(|&n| n <= MAX_IMAGE_BYTES)
             .ok_or_else(|| native_state_error("CsImage pixels exceed 256 MiB"))?;
-        let (offset, base, canvas_size) = if scene_base {
-            (frame.offset, frame.base, frame.canvas_size)
+        if scene_base {
+            layers.push(frame);
         } else {
-            // 0053c860 normal mode saves offset-base as its geometric
-            // anchor, clears source offsets and uses physical dimensions.
-            (
-                [0; 2],
-                [
-                    frame.offset[0].wrapping_sub(frame.base[0]),
-                    frame.offset[1].wrapping_sub(frame.base[1]),
-                ],
-                [frame.width, frame.height],
-            )
-        };
-        let image = RgbaFrame::from_rgba8(frame.width, frame.height, pixels)
-            .map_err(|cause| script_error(cause.to_string()))?
-            .with_raw_metadata(FrameMetadata {
-                offset,
-                base,
-                canvas_size,
-                ..FrameMetadata::raster([frame.width, frame.height])
-            });
-        layers.push(image);
+            // 0053c860 stores offset-base as the geometric anchor and
+            // uses the physical dimensions in normal mode.
+            let mut metadata = frame.metadata();
+            metadata.base = std::array::from_fn(|axis| metadata.offset[axis].wrapping_sub(metadata.base[axis]));
+            metadata.offset = [0; 2];
+            metadata.canvas_size = [frame.width(), frame.height()];
+            layers.push(frame.with_raw_metadata(metadata));
+        }
     }
     Ok(layers)
+}
+
+fn decode_scene_image(bytes: &[u8]) -> Result<Option<RgbaFrame>> {
+    let file = HgFile::parse(bytes).map_err(|cause| script_error(cause.to_string()))?;
+    // CsImage reads the first physical frame, which may have a nonzero ID.
+    let Some(frame) = file.frames.first() else {
+        return Ok(None);
+    };
+    let pixels = frame.decode_pixels_rgba8(bytes).map_err(|cause| script_error(cause.to_string()))?;
+    let frame = RgbaFrame::from_rgba8(frame.width, frame.height, pixels)
+        .map_err(|cause| script_error(cause.to_string()))?
+        .with_raw_metadata(FrameMetadata {
+            offset: frame.offset, base: frame.base, canvas_size: frame.canvas_size,
+            ..FrameMetadata::raster([frame.width, frame.height])
+        });
+    Ok(Some(frame))
 }
 
 fn words(values: &[u32]) -> Vec<u8> {
@@ -1847,9 +1924,6 @@ fn encoded(encoding: ScriptTextEncoding, args: &[Value], index: usize) -> Result
         ));
     }
     Ok(bytes)
-}
-fn decode(encoding: ScriptTextEncoding, bytes: &[u8]) -> Result<String> {
-    Ok(super::sound_native::decode_name(encoding, bytes)?)
 }
 fn script_error(message: String) -> RuntimeError {
     RuntimeError::Host(format!("JavaScript: {message}"))

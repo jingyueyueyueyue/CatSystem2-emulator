@@ -14,8 +14,8 @@ pub(crate) struct ProgramState {
 }
 impl ProgramState {
     pub(crate) fn capture(program: &KcsProgram) -> Self {
-        Self { header: program.header.clone(), code: program.code.clone(),
-            data: program.data.clone(), stack: program.stack_size }
+        Self { header: program.header.clone(), code: program.code().to_vec(),
+            data: program.data().to_vec(), stack: program.stack_size }
     }
     pub(crate) fn restore(self) -> Result<KcsProgram> {
         if self.header.format_version != 2 || self.header.header_length != 52
@@ -69,7 +69,7 @@ impl RunnerState {
         };
         let mut vms = snapshot.restore()?;
         let vm = vms.remove(&0).context("motion checkpoint VM is absent")?;
-        let program = MotionProgram::from_program(vm.program().context("motion checkpoint program is absent")?.clone())?;
+        let program = MotionProgram::from_program(vm.shared_program().context("motion checkpoint program is absent")?.clone())?;
         let invocation = match self.invocation {
             None => None, Some((0, [0, 0, 0])) => Some(Invocation::Update),
             Some((1, words)) => Some(Invocation::Finish(words)),
@@ -92,7 +92,7 @@ impl MotionRunner {
         if self.vm.native_context_identity().is_some() || self.vm.external_bytes()?.len() != self.layout.size()
             || self.layout == ExternalLayout::Default && self.short_display != 0
             || self.vm.program() != Some(self.program.program())
-            || self.stack_end != self.program.program.data.len() + self.program.program.stack_size
+            || self.stack_end != self.program.program.data().len() + self.program.program.stack_size
             || self.storage_end < self.stack_end || self.storage_end > LIMIT || self.name.len() > 31
             || String::from_utf16(&self.name).is_err()
         { bail!("motion checkpoint runner metadata differs from its actual VM"); }

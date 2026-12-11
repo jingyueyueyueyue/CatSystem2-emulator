@@ -36,7 +36,6 @@ typedef struct {
     EGLSurface surface;
     EGLContext context;
     GLuint texture;
-    uint8_t *pixels;
     int width;
     int height;
     bool unavailable;
@@ -192,7 +191,6 @@ static bool disconnect(void) {
 bool cs2_egl_close(void) {
     if (!disconnect()) return false;
     if (presenter.window != NULL) ANativeWindow_release(presenter.window);
-    free(presenter.pixels);
     presenter = (Presenter){0};
     return true;
 }
@@ -200,8 +198,6 @@ bool cs2_egl_close(void) {
 enum Cs2EglResult cs2_egl_disable(void) {
     presenter.unavailable = true;
     if (!disconnect()) return CS2_EGL_RETRY;
-    free(presenter.pixels);
-    presenter.pixels = NULL;
     __android_log_write(ANDROID_LOG_WARN, PRESENT_TAG, "present=software");
     return CS2_EGL_SOFTWARE;
 }
@@ -343,16 +339,11 @@ enum Cs2EglResult cs2_egl_prepare(ANativeWindow *window, int width, int height) 
     presenter.window = window;
     presenter.width = width;
     presenter.height = height;
-    presenter.pixels = malloc((size_t)bytes);
-    if (presenter.pixels == NULL || !connect()) return cs2_egl_disable();
+    if (!connect()) return cs2_egl_disable();
     return CS2_EGL_READY;
 }
 
-uint8_t *cs2_egl_pixels(void) {
-    return presenter.pixels;
-}
-
-bool cs2_egl_draw(void) {
+bool cs2_egl_draw(const uint8_t *pixels) {
     static const GLfloat vertices[][4] = {
         {-1.0f,  1.0f, 0.0f, 0.0f},
         {-1.0f, -1.0f, 0.0f, 1.0f},
@@ -367,7 +358,7 @@ bool cs2_egl_draw(void) {
     if (width <= 0 || height <= 0) return false;
     glViewport(0, 0, width, height);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, presenter.width, presenter.height,
-                    GL_RGBA, GL_UNSIGNED_BYTE, presenter.pixels);
+                    GL_RGBA, GL_UNSIGNED_BYTE, pixels);
     glEnableVertexAttribArray(0);
     glEnableVertexAttribArray(1);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(vertices[0]), &vertices[0][0]);

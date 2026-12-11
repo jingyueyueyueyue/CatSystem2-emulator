@@ -1,10 +1,10 @@
 //! Type 26..=31 canvas transitions and ordinary 196/197/198/200/203.
 //! Sources are borrowed wrapper handles; work pixels and preparation state
 //! belong to the transition. No original executable or graphics API is used.
-use std::collections::{BTreeMap, VecDeque};
+use std::{borrow::Cow, collections::{BTreeMap, VecDeque}, sync::Arc};
 
 use anyhow::{Context, Result, bail};
-use cs2_renderer::{Canvas, FramePixelIdentity, ImageDrawOptions, Point, Rect, RgbaFrame};
+use cs2_renderer::{FramePixelIdentity, Point, Rect, RgbaFrame};
 use cs2_script::{NativeReturn, Vm};
 
 use super::{LoggingHost, native_state_error, read_u32};
@@ -32,7 +32,8 @@ struct Transition {
     speed: f32,
     active: bool,
     size: [u32; 2],
-    pixels: Vec<u8>,
+    pixels: Arc<Vec<u8>>,
+    spare_pixels: Vec<u8>,
     output: Point,
     local: [u32; 2],
     submitted: bool,
@@ -44,16 +45,45 @@ struct TransitionSample {
     inputs: [Option<FramePixelIdentity>; 3],
     region: [u32; 4],
     progress: u32,
+    source_top_down: [bool; 2],
 }
 
 impl TransitionSample {
-    fn matches(&self, inputs: [Option<&RgbaFrame>; 3], region: [u32; 4], progress: u32) -> bool {
-        self.region == region && self.progress == progress
+    fn matches(&self, inputs: [Option<&RgbaFrame>; 3], region: [u32; 4], progress: u32,
+        source_top_down: [bool; 2]) -> bool {
+        self.region == region && self.progress == progress && self.source_top_down == source_top_down
             && self.inputs.iter().zip(inputs).all(|(old, current)| match (old, current) {
                 (Some(old), Some(current)) => old.matches(current),
                 (None, None) => true,
                 _ => false,
             })
+    }
+}
+
+impl Transition {
+    /// Prepare an independent work surface, retaining only rows that the next
+    /// full-frame publication leaves unchanged. The prior frame stays valid
+    /// until the canvas accepts the completed sample.
+    fn replace_work_pixels(&mut self, [x, y, width, height]: [u32; 4]) -> Result<Arc<Vec<u8>>> {
+        let mut next = std::mem::take(&mut self.spare_pixels);
+        let count = self.pixels.len();
+        next.try_reserve_exact(count.saturating_sub(next.len()))?;
+        next.resize(count, 0);
+        let stride = self.size[0] as usize * 4;
+        let top = y as usize * stride;
+        let bottom = (y + height) as usize * stride;
+        next[..top].copy_from_slice(&self.pixels[..top]);
+        next[bottom..].copy_from_slice(&self.pixels[bottom..]);
+        let left = x as usize * 4;
+        let right = (x + width) as usize * 4;
+        if stride != 0 && (left != 0 || right != stride) {
+            for (next, current) in next[top..bottom].chunks_exact_mut(stride)
+                .zip(self.pixels[top..bottom].chunks_exact(stride)) {
+                next[..left].copy_from_slice(&current[..left]);
+                next[right..].copy_from_slice(&current[right..]);
+            }
+        }
+        Ok(std::mem::replace(&mut self.pixels, Arc::new(next)))
     }
 }
 
@@ -181,7 +211,7 @@ impl LoggingHost<'_> {
             pixels.resize(length, 0);
             let mut task = Transition {
                 kind, duration: transition_duration(kind, &words), words,
-                started: 0, speed: 1., active: false, size, pixels,
+                started: 0, speed: 1., active: false, size, pixels: Arc::new(pixels), spare_pixels: Vec::new(),
                 output: Point::default(), local: [0; 2], submitted: false, rendered: None, rendered_sample: None,
             };
             task.output = match kind {
@@ -255,14 +285,14 @@ impl LoggingHost<'_> {
             for row in 0..task.size[1] {
                 let source = native_image_offset(&first, task.words[2], task.words[3] + row, first_top_down);
                 let target = row as usize * row_bytes;
-                task.pixels[target..target + row_bytes].copy_from_slice(&first.pixels()[source..source + row_bytes]);
+                Arc::make_mut(&mut task.pixels)[target..target + row_bytes].copy_from_slice(&first.pixels()[source..source + row_bytes]);
             }
             if is_alpha(task.kind) && task.words[9] != 0 {
-                for pixel in task.pixels.chunks_exact_mut(4) { pixel[3] = 0; }
+                for pixel in Arc::make_mut(&mut task.pixels).chunks_exact_mut(4) { pixel[3] = 0; }
             }
             return Ok(());
         }
-        let mut first_pixels = first.pixels().to_vec();
+        let mut first_pixels = Cow::Borrowed(first.pixels());
         let second_handle = task.words[4];
         let second = self.scene.image_handles.get(&second_handle).context("transition second image missing")?.clone();
         let second_top_down = self.is_list_output_wrapper(second_handle);
@@ -273,7 +303,8 @@ impl LoggingHost<'_> {
         let shared = first_handle == second_handle
             || self.data_services.image_wrapper_pixels.get(&first_handle)
                 .is_some_and(|pixel| self.data_services.image_wrapper_pixels.get(&second_handle) == Some(pixel));
-        let mut second_pixels = if shared { Vec::new() } else { second.pixels().to_vec() };
+        let mut second_pixels = Cow::Borrowed(second.pixels());
+        let work_pixels = Arc::make_mut(&mut task.pixels);
         for row in 0..task.size[1] {
             for column in 0..task.size[0] {
                 let a = native_image_offset(&first, task.words[2] + column, task.words[3] + row, first_top_down);
@@ -281,18 +312,26 @@ impl LoggingHost<'_> {
                 let new_pixel: [u8; 4] = if shared { first_pixels[b..b + 4].try_into().unwrap() }
                     else { second_pixels[b..b + 4].try_into().unwrap() };
                 if first_pixels[a + 3] == 0 {
-                    first_pixels[a..a + 3].copy_from_slice(&new_pixel[..3]);
+                    if first_pixels[a..a + 3] != new_pixel[..3] {
+                        first_pixels.to_mut()[a..a + 3].copy_from_slice(&new_pixel[..3]);
+                    }
                 } else if task.kind == 27 && new_pixel[3] == 0 {
                     let rgb: [u8; 3] = first_pixels[a..a + 3].try_into().unwrap();
-                    if shared { first_pixels[b..b + 3].copy_from_slice(&rgb); }
-                    else { second_pixels[b..b + 3].copy_from_slice(&rgb); }
+                    if new_pixel[..3] != rgb {
+                        let pixels = if shared { &mut first_pixels } else { &mut second_pixels };
+                        pixels.to_mut()[b..b + 3].copy_from_slice(&rgb);
+                    }
                 }
                 let target = (row as usize * task.size[0] as usize + column as usize) * 4;
-                task.pixels[target..target + 4].copy_from_slice(&first_pixels[a..a + 4]);
+                work_pixels[target..target + 4].copy_from_slice(&first_pixels[a..a + 4]);
             }
         }
-        self.replace_image_wrapper_pixels(first_handle, rebuild(&first, first_pixels)?)?;
-        if !shared && task.kind == 27 { self.replace_image_wrapper_pixels(second_handle, rebuild(&second, second_pixels)?)?; }
+        if let Cow::Owned(pixels) = first_pixels {
+            self.replace_image_wrapper_pixels(first_handle, rebuild(&first, pixels)?)?;
+        }
+        if let Cow::Owned(pixels) = second_pixels {
+            self.replace_image_wrapper_pixels(second_handle, rebuild(&second, pixels)?)?;
+        }
         Ok(())
     }
 
@@ -340,24 +379,34 @@ impl LoggingHost<'_> {
         let progress = if matches!(task.kind, 30 | 31) { elapsed }
             else { elapsed.wrapping_shl(if matches!(task.kind, 27 | 29) { 8 } else { 9 }) / task.duration };
         let inputs = [Some(first), second, mask];
+        let source_top_down = [first_top_down, second_top_down];
         if let Some((at, frame)) = &task.rendered
-            && task.rendered_sample.as_ref().is_some_and(|sample| sample.matches(inputs, region, progress))
+            && task.rendered_sample.as_ref().is_some_and(|sample| sample.matches(inputs, region, progress, source_top_down))
         {
             self.submit_transition_frame(*at, frame)?;
             task.submitted = true;
             return Ok(());
         }
         task.rendered_sample = None;
-        let weights = matches!(task.kind, 30 | 31).then(|| {
-            let duration = (task.words[0] as i32).max(1);
-            let window = task.words[if task.kind == 30 { 14 } else { 12 }];
-            std::array::from_fn::<_, 256, _>(|blue| soft_mask_weight(duration, window, elapsed, blue as u8))
-        });
+        let weights = match task.kind {
+            30 | 31 => {
+                let duration = (task.words[0] as i32).max(1);
+                let window = task.words[if task.kind == 30 { 14 } else { 12 }];
+                Some(std::array::from_fn::<_, 256, _>(|blue| soft_mask_weight(duration, window, elapsed, blue as u8)))
+            }
+            26 | 28 => Some(std::array::from_fn(|blue| mask_weight(progress, blue as u8))),
+            _ => None,
+        };
+        let full_frame = matches!(task.kind, 26 | 27);
+        let previous_work = if full_frame && Arc::strong_count(&task.pixels) > 1 {
+            Some(task.replace_work_pixels(region)?)
+        } else { None };
+        let work_pixels = Arc::make_mut(&mut task.pixels);
         let row_bytes = region[2] as usize * 4;
         for row in 0..region[3] {
             let [x, y] = [region[0], region[1] + row];
             let target = (y as usize * task.size[0] as usize + x as usize) * 4;
-            let output = &mut task.pixels[target..target + row_bytes];
+            let output = &mut work_pixels[target..target + row_bytes];
             let a = native_image_offset(first, task.words[2] + x, task.words[3] + y, first_top_down);
             let first = &first.pixels()[a..a + row_bytes];
             let mask_row = mask.map(|mask| {
@@ -383,10 +432,7 @@ impl LoggingHost<'_> {
                         }
                     }
                 } else {
-                    let weight = progress.min(256);
-                    for ((output, &first), &second) in output.iter_mut().zip(first).zip(second) {
-                        *output = blend_channel(first, second, weight);
-                    }
+                    blend_crossfade_row(output, first, second, progress.min(256) as u16);
                 }
             } else {
                 for (column, (output, first)) in output.chunks_exact_mut(4).zip(first.chunks_exact(4)).enumerate() {
@@ -397,8 +443,8 @@ impl LoggingHost<'_> {
                 }
             }
         }
-        let (at, frame) = if matches!(task.kind, 26 | 27) {
-            (task.output, RgbaFrame::from_rgba8(task.size[0], task.size[1], task.pixels.clone())?)
+        let (at, frame) = if full_frame {
+            (task.output, RgbaFrame::from_shared_vec_rgba8(task.size[0], task.size[1], task.pixels.clone())?)
         } else {
             let mut pixels = Vec::with_capacity(region[2] as usize * region[3] as usize * 4);
             for row in 0..region[3] {
@@ -409,10 +455,13 @@ impl LoggingHost<'_> {
                 RgbaFrame::from_rgba8(region[2], region[3], pixels)?)
         };
         let sample = TransitionSample {
-            inputs: inputs.map(|frame| frame.map(RgbaFrame::pixel_identity)), region, progress,
+            inputs: inputs.map(|frame| frame.map(RgbaFrame::pixel_identity)), region, progress, source_top_down,
         };
         self.submit_transition_frame(at, &frame)?;
         task.rendered = Some((at, frame));
+        if let Some(pixels) = previous_work.and_then(Arc::into_inner) {
+            task.spare_pixels = pixels;
+        }
         task.rendered_sample = Some(sample);
         task.submitted = true;
         Ok(())
@@ -428,6 +477,7 @@ impl LoggingHost<'_> {
                 let top_down = self.is_list_output_wrapper(task.words[1]);
                 let width = (task.size[0] - task.local[0]).min(mask.width());
                 let height = (task.size[1] - task.local[1]).min(mask.height());
+                let work_pixels = Arc::make_mut(&mut task.pixels);
                 for row in 0..height {
                     for column in 0..width {
                         let x = task.local[0] + column;
@@ -439,7 +489,7 @@ impl LoggingHost<'_> {
                         } else { mask_weight(512, blue) };
                         let alpha = ((u32::from(first.pixels()[source + 3]) * weight) >> 8) as u8;
                         let target = (y as usize * task.size[0] as usize + x as usize) * 4 + 3;
-                        task.pixels[target] = if task.words[9] != 0 { alpha } else { !alpha };
+                        work_pixels[target] = if task.words[9] != 0 { alpha } else { !alpha };
                     }
                 }
             }
@@ -450,10 +500,14 @@ impl LoggingHost<'_> {
             validate_region(second, [task.words[5], task.words[6]], task.size)?;
             let top_down = self.is_list_output_wrapper(task.words[4]);
             let row_bytes = task.size[0] as usize * 4;
+            if Arc::strong_count(&task.pixels) > 1 {
+                task.replace_work_pixels([0, 0, task.size[0], task.size[1]])?;
+            }
+            let work_pixels = Arc::make_mut(&mut task.pixels);
             for row in 0..task.size[1] {
                 let source = native_image_offset(second, task.words[5], task.words[6] + row, top_down);
                 let target = row as usize * row_bytes;
-                task.pixels[target..target + row_bytes].copy_from_slice(&second.pixels()[source..source + row_bytes]);
+                work_pixels[target..target + row_bytes].copy_from_slice(&second.pixels()[source..source + row_bytes]);
             }
         }
         task.active = false;
@@ -461,7 +515,7 @@ impl LoggingHost<'_> {
         let at = if !natural && matches!(task.kind, 28..=31) {
             Point::new(task.output.x.wrapping_add(task.local[0] as i32), task.output.y.wrapping_add(task.local[1] as i32))
         } else { task.output };
-        let frame = RgbaFrame::from_rgba8(task.size[0], task.size[1], task.pixels.clone())?;
+        let frame = RgbaFrame::from_shared_vec_rgba8(task.size[0], task.size[1], task.pixels.clone())?;
         task.rendered_sample = None;
         self.submit_transition_frame(at, &frame)?;
         task.rendered = Some((at, frame));
@@ -488,13 +542,6 @@ impl LoggingHost<'_> {
     }
 }
 
-pub(super) fn render(store: &TransitionStore, canvas: &mut Canvas) -> Result<()> {
-    for task in store.tasks.values().filter(|task| task.submitted) {
-        if let Some((at, frame)) = &task.rendered { canvas.copy_frame(frame, &ImageDrawOptions::new(*at))?; }
-    }
-    Ok(())
-}
-
 pub(super) fn release(store: &mut TransitionStore, id: u32) {
     store.tasks.remove(&id);
     store.queued.remove(&id);
@@ -506,6 +553,64 @@ fn mask_weight(progress: u32, blue: u8) -> u32 {
 
 fn blend_channel(first: u8, second: u8, weight: u32) -> u8 {
     ((u32::from(first) * (256 - weight) + u32::from(second) * weight) >> 8) as u8
+}
+
+fn blend_crossfade_row(output: &mut [u8], first: &[u8], second: &[u8], weight: u16) {
+    if weight == 0 {
+        output.copy_from_slice(first);
+        return;
+    }
+    if weight == 256 {
+        output.copy_from_slice(second);
+        return;
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    let offset = {
+        let length = output.len() / 16 * 16;
+        for ((output, first), second) in output[..length].chunks_exact_mut(16)
+            .zip(first[..length].chunks_exact(16)).zip(second[..length].chunks_exact(16))
+        {
+            // Both targets have these instructions in their baseline ISA.
+            // The two products sum to at most 255 * 256, so u16 lanes are exact.
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                use std::arch::x86_64::*;
+
+                let a = _mm_loadu_si128(first.as_ptr().cast());
+                let b = _mm_loadu_si128(second.as_ptr().cast());
+                let zero = _mm_setzero_si128();
+                let left = _mm_set1_epi16((256 - weight) as i16);
+                let right = _mm_set1_epi16(weight as i16);
+                let blend = |a, b| _mm_srli_epi16::<8>(_mm_add_epi16(
+                    _mm_mullo_epi16(a, left), _mm_mullo_epi16(b, right),
+                ));
+                let low = blend(_mm_unpacklo_epi8(a, zero), _mm_unpacklo_epi8(b, zero));
+                let high = blend(_mm_unpackhi_epi8(a, zero), _mm_unpackhi_epi8(b, zero));
+                _mm_storeu_si128(output.as_mut_ptr().cast(), _mm_packus_epi16(low, high));
+            }
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                use std::arch::aarch64::*;
+
+                let a = vld1q_u8(first.as_ptr());
+                let b = vld1q_u8(second.as_ptr());
+                let blend = |a, b| vshrn_n_u16::<8>(vaddq_u16(
+                    vmulq_n_u16(vmovl_u8(a), 256 - weight), vmulq_n_u16(vmovl_u8(b), weight),
+                ));
+                let low = blend(vget_low_u8(a), vget_low_u8(b));
+                let high = blend(vget_high_u8(a), vget_high_u8(b));
+                vst1q_u8(output.as_mut_ptr(), vcombine_u8(low, high));
+            }
+        }
+        length
+    };
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let offset = 0;
+    for ((output, &first), &second) in output[offset..].iter_mut()
+        .zip(&first[offset..]).zip(&second[offset..])
+    {
+        *output = blend_channel(first, second, u32::from(weight));
+    }
 }
 
 fn is_alpha(kind: u32) -> bool { matches!(kind, 28 | 31) }
@@ -688,7 +793,7 @@ mod tests {
             let mut task = Transition {
                 kind: 26, words: vec![100, 1, 0, 0, 2, 0, 0, 3, 4, 8, 0, 0, 1, 1],
                 duration: 100, started: 0, speed: 1., active: true,
-                size: [3, 2], pixels: first, output: Point::new(4, 8),
+                size: [3, 2], pixels: Arc::new(first), spare_pixels: Vec::new(), output: Point::new(4, 8),
                 local: [1, 1], submitted: false, rendered: None, rendered_sample: None,
             };
 
@@ -724,5 +829,19 @@ mod tests {
             assert!(!task.active);
             Ok(())
         })
+    }
+
+    #[test]
+    fn crossfade_vectors_and_tail_match_scalar_weights() {
+        let first: [u8; 52] = std::array::from_fn(|index| (index * 39) as u8);
+        let second: [u8; 52] = std::array::from_fn(|index| 255 - (index * 7) as u8);
+        let mut output = [0; 52];
+        for weight in 0..=256 {
+            blend_crossfade_row(&mut output, &first, &second, weight);
+            let expected: [u8; 52] = std::array::from_fn(|index| {
+                blend_channel(first[index], second[index], u32::from(weight))
+            });
+            assert_eq!(output, expected);
+        }
     }
 }

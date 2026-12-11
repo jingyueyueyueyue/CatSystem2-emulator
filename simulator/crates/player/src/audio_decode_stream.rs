@@ -1,6 +1,6 @@
 //! Frame indexing and bounded reads for long, single-stream Vorbis sources.
 use super::{MAX_PCM, PCM_READ_FRAMES, error};
-use cs2_formats::{AudioMetadata, OggVorbis};
+use cs2_formats::AudioMetadata;
 use cs2_runtime::RuntimeResult;
 use lewton::audio::{PreviousWindowRight, get_decoded_sample_count, read_audio_packet_generic};
 use lewton::header::{IdentHeader, SetupHeader};
@@ -19,16 +19,15 @@ struct IndexedPacket {
 
 pub(super) struct IndexedVorbis {
     pub(super) metadata: AudioMetadata,
-    pub(super) encoded: Arc<[u8]>,
+    pub(super) encoded: Arc<Vec<u8>>,
     packets: Vec<IndexedPacket>,
 }
 
 impl IndexedVorbis {
-    pub(super) fn new(encoded: Arc<[u8]>, index_budget: usize) -> RuntimeResult<Option<Self>> {
-        let metadata = OggVorbis::metadata_at_entry_boundary(&encoded)
-            .map_err(|cause| error(format!("probe Ogg/Vorbis: {cause}")))?;
-        let mut stream = PacketReader::new(Cursor::new(encoded.as_ref()));
+    pub(super) fn new(encoded: Arc<Vec<u8>>, index_budget: usize) -> RuntimeResult<Option<Self>> {
+        let mut stream = PacketReader::new(Cursor::new(encoded.as_slice()));
         let ((ident, _, setup), _) = read_headers(&mut stream).map_err(packet_error)?;
+        let metadata = super::vorbis::metadata(&ident)?;
         let channels = usize::from(metadata.channels);
         let frame_limit = usize::MAX / size_of::<i16>() / channels;
         let mut packets: Vec<IndexedPacket> = Vec::new();
@@ -178,7 +177,7 @@ impl IndexedVorbis {
     }
 
     pub(super) fn reader(&self) -> RuntimeResult<VorbisReader<'_>> {
-        let mut stream = PacketReader::new(Cursor::new(self.encoded.as_ref()));
+        let mut stream = PacketReader::new(Cursor::new(self.encoded.as_slice()));
         let ((ident, _, setup), _) = read_headers(&mut stream).map_err(packet_error)?;
         Ok(VorbisReader {
             source: self,

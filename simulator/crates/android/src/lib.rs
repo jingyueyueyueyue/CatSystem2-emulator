@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}};
+use std::sync::{Arc, Mutex, Weak, atomic::{AtomicU64, Ordering}};
 use std::time::Instant;
 use cs2_player_core::{HeadlessPlayer, HostFrameTiming, HostPerfDetails, HostPresentationFrame};
 use cs2_runtime::{InputEvent, InputKey};
@@ -26,6 +26,7 @@ pub extern "C" fn cs2_android_wire_signature() -> u64 { ffi_contract::WIRE }
 #[derive(Default)]
 struct Sessions {
     players: BTreeMap<u64, HeadlessPlayer>,
+    mailboxes: BTreeMap<u64, SessionMailbox>,
     published_frames: BTreeMap<u64, Arc<PresentationFrame>>,
     story_traces: BTreeMap<u64, StoryTrace>,
     error: CString,
@@ -171,8 +172,6 @@ impl FrameOutput {
     }
 }
 
-static FRAME_OUTPUT: Mutex<BTreeMap<u64, FrameOutput>> = Mutex::new(BTreeMap::new());
-
 fn presentation_fifo_enabled() -> bool {
     #[cfg(target_os = "android")]
     {
@@ -196,15 +195,8 @@ fn requested_presentation_policy(fast_forward: bool) -> PresentationPolicy {
     }
 }
 
-fn discard_older_presentation(id: u64) {
-    if !presentation_fifo_enabled() { return; }
-    let older = FRAME_OUTPUT.lock().ok().and_then(|mut output| output.get_mut(&id)?.older.take());
-    drop(older);
-}
-
 const STORY_HEARTBEAT_FRAMES: u64 = 30;
 const STORY_SCENE_LIMIT: usize = 256;
-static LAST_STORY_SESSION: Mutex<u64> = Mutex::new(0);
 
 #[derive(Default)]
 struct StoryTrace {
@@ -219,10 +211,8 @@ struct StoryTrace {
 }
 
 impl StoryTrace {
-    fn new() -> Option<Self> {
-        let mut last = LAST_STORY_SESSION.lock().ok()?;
-        *last = last.checked_add(1)?;
-        Some(Self { session: *last, ..Self::default() })
+    fn new(session: u64) -> Self {
+        Self { session, ..Self::default() }
     }
 
     fn observe(&mut self, snapshot: (u64, &'static str, &str, i32, i32)) -> Option<&CStr> {
@@ -275,15 +265,69 @@ struct ConsumedInput {
 }
 
 #[derive(Default)]
-struct InputQueues {
-    pending: BTreeMap<u64, VecDeque<PendingInput>>,
-    consumed: BTreeMap<u64, VecDeque<ConsumedInput>>,
-    photon_pending: BTreeMap<u64, VecDeque<(u64, u64)>>,
+struct Mailbox {
+    pending: VecDeque<PendingInput>,
+    drained: VecDeque<PendingInput>,
+    consumed: VecDeque<ConsumedInput>,
+    photon_pending: VecDeque<(u64, u64)>,
+    output: FrameOutput,
 }
 
-static INPUT_QUEUES: Mutex<InputQueues> = Mutex::new(InputQueues {
-    pending: BTreeMap::new(), consumed: BTreeMap::new(), photon_pending: BTreeMap::new(),
-});
+type SharedMailbox = Mutex<Option<Mailbox>>;
+
+// The registry only resolves opaque ABI handles for the UI and Surface
+// threads. The engine session owns queues and controls their lifetime.
+static LIVE_MAILBOXES: Mutex<BTreeMap<u64, Weak<SharedMailbox>>> = Mutex::new(BTreeMap::new());
+
+struct SessionMailbox {
+    id: u64,
+    shared: Arc<SharedMailbox>,
+}
+
+impl SessionMailbox {
+    fn register(id: u64) -> Result<Self, String> {
+        let shared = Arc::new(Mutex::new(Some(Mailbox::default())));
+        LIVE_MAILBOXES.lock().map_err(|_| "Android session registry is poisoned")?
+            .insert(id, Arc::downgrade(&shared));
+        Ok(Self { id, shared })
+    }
+
+    fn with<T>(&self, operation: impl FnOnce(&mut Mailbox) -> T) -> Result<T, String> {
+        let mut state = self.shared.lock().map_err(|_| "Android session mailbox is poisoned")?;
+        state.as_mut().map(operation).ok_or_else(|| "Android session is closed".into())
+    }
+
+    fn discard_older_presentation(&self) {
+        if presentation_fifo_enabled() {
+            drop(self.with(|mailbox| mailbox.output.older.take()));
+        }
+    }
+
+    fn resolve_inputs_without_present(&self, reason: &str) {
+        if let Ok(inputs) = self.with(|mailbox| std::mem::take(&mut mailbox.photon_pending)) {
+            report_unresolved_inputs(self.id, inputs, reason);
+        }
+    }
+}
+
+impl Drop for SessionMailbox {
+    fn drop(&mut self) {
+        if let Ok(mut registry) = LIVE_MAILBOXES.lock() {
+            registry.remove(&self.id);
+        }
+        // A producer may already have upgraded the weak handle. Taking the
+        // state makes that producer observe closure under the mailbox lock.
+        let state = self.shared.lock().ok().and_then(|mut state| state.take());
+        if let Some(state) = state {
+            report_unresolved_inputs(self.id, state.photon_pending, "close");
+            report_unresolved_inputs(self.id, state.output.inputs, "close");
+        }
+    }
+}
+
+fn lookup_mailbox(id: u64) -> Option<Arc<SharedMailbox>> {
+    LIVE_MAILBOXES.lock().ok()?.get(&id)?.upgrade()
+}
 
 #[cfg(target_os = "android")]
 fn input_report(message: &str) {
@@ -298,15 +342,6 @@ fn input_report(message: &str) {
 
 #[cfg(not(target_os = "android"))]
 fn input_report(_message: &str) {}
-
-fn resolve_inputs_without_present(id: u64, reason: &str) {
-    let Ok(mut queues) = INPUT_QUEUES.lock() else { return };
-    if let Some(inputs) = queues.photon_pending.remove(&id) {
-        for (input_id, input) in inputs {
-            input_report(&format!("input_photon_unresolved session={id} input_id={input_id} input_mono_us={input} reason={reason}"));
-        }
-    }
-}
 
 thread_local! {
     static SESSIONS: RefCell<Sessions> = RefCell::new(Sessions::default());
@@ -402,7 +437,6 @@ unsafe fn open_game(game: *const c_char, saves: *const c_char, story: i32, langu
     call(0, |sessions| {
         let game = unsafe { path(game)? };
         let saves = unsafe { path(saves)? };
-        HeadlessPlayer::enable_host_gpu_raster();
         let mut player = HeadlessPlayer::open_with_android_memory(&game, &saves, language, available_memory)
             .map_err(|error| format!("Open game: {error:#}"))?;
         player.disable_script_evidence_capture();
@@ -413,6 +447,7 @@ unsafe fn open_game(game: *const c_char, saves: *const c_char, story: i32, langu
         player.set_host_input_update_rate(60);
         player.set_host_iteration_work_budget(Some(std::time::Duration::from_millis(4)));
         player.enable_host_async_images();
+        player.enable_host_async_saves();
         player.enable_host_emote_pose_jobs();
         player.configure_host_scene_render_jobs().map_err(|error| format!("Render worker: {error:#}"))?;
         player.enable_host_system_open_queue();
@@ -431,11 +466,10 @@ unsafe fn open_game(game: *const c_char, saves: *const c_char, story: i32, langu
         {
             input_report(&format!("{note} session={id}"));
         }
+        sessions.mailboxes.insert(id, SessionMailbox::register(id)?);
         sessions.players.insert(id, player);
         if story != 0 {
-            if let Some(trace) = StoryTrace::new() {
-                sessions.story_traces.insert(id, trace);
-            }
+            sessions.story_traces.insert(id, StoryTrace::new(id));
         }
         Ok(id)
     })
@@ -484,27 +518,24 @@ pub unsafe extern "C" fn cs2_android_open_profiled_v5(
 pub extern "C" fn cs2_android_close(id: u64) -> i32 {
     call(-1, |sessions| {
         let mut player = sessions.players.remove(&id).ok_or("Android session is absent")?;
+        sessions.mailboxes.remove(&id);
         player.cancel_host_tweet_requests();
         let saved = player.persist_host_configuration();
         sessions.frame_retries.remove(&id);
         sessions.published_frames.remove(&id);
-        let discarded = FRAME_OUTPUT.lock().ok().and_then(|mut output| output.remove(&id));
-        if let Some(output) = discarded {
-            report_unresolved_inputs(id, output.inputs, "close");
-        }
         sessions.story_traces.remove(&id);
         sessions.message_revisions.remove(&id);
         sessions.scene_revisions.remove(&id);
-        if let Ok(mut queues) = INPUT_QUEUES.lock() {
-            queues.pending.remove(&id);
-            queues.consumed.remove(&id);
-            if let Some(inputs) = queues.photon_pending.remove(&id) {
-                for (input_id, input) in inputs {
-                    input_report(&format!("input_photon_unresolved session={id} input_id={input_id} input_mono_us={input} reason=close"));
-                }
-            }
-        }
         saved.map(|()| 0).map_err(|error| format!("Save game settings: {error:#}"))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cs2_android_trim_memory(id: u64, severe: i32) -> i32 {
+    call(-1, |sessions| {
+        let player = sessions.players.get_mut(&id).ok_or("Android session is absent")?;
+        player.trim_resource_caches(severe != 0);
+        Ok(0)
     })
 }
 
@@ -787,8 +818,10 @@ pub extern "C" fn cs2_android_enqueue_input(
     id: u64, kind: u32, a: i32, b: i32, input_mono_us: u64, event_to_ui_ms: i64, input_id: u64,
 ) -> i32 {
     if !matches!(kind, 0..=2) { return -1; }
-    let Ok(mut queues) = INPUT_QUEUES.lock() else { return -1 };
-    let pending = queues.pending.entry(id).or_default();
+    let Some(shared) = lookup_mailbox(id) else { return -1 };
+    let Ok(mut state) = shared.lock() else { return -1 };
+    let Some(mailbox) = state.as_mut() else { return -1 };
+    let pending = &mut mailbox.pending;
     if kind == 0 && let Some(last) = pending.back_mut() && last.kind == 0 {
         last.a = a;
         last.b = b;
@@ -804,32 +837,43 @@ pub extern "C" fn cs2_android_enqueue_input(
     0
 }
 
-fn drain_pending_input(id: u64, player: &mut HeadlessPlayer) -> Result<(), String> {
-    let pending = INPUT_QUEUES.lock().map_err(|_| "Android input mailbox is poisoned")?
-        .pending.remove(&id);
-    let Some(events) = pending else { return Ok(()) };
-    for event in events {
-        apply_input(player, event.kind, event.a, event.b)?;
-        if event.kind == 1 && event.a == 0 && event.input_mono_us != 0 {
-            let mut queues = INPUT_QUEUES.lock().map_err(|_| "Android input mailbox is poisoned")?;
-            let consumed = queues.consumed.entry(id).or_default();
-            if consumed.len() == 64 { consumed.pop_front(); }
-            consumed.push_back(ConsumedInput {
-                input_id: event.input_id,
-                input_mono_us: event.input_mono_us,
-                event_to_ui_ms: event.event_to_ui_ms,
-                ui_to_worker_us: event.enqueued.elapsed().as_micros().min(u64::MAX as u128) as u64,
-            });
-            let pending = queues.photon_pending.entry(id).or_default();
-            if pending.len() == 64
-                && let Some((input_id, input)) = pending.pop_front()
-            {
-                input_report(&format!("input_photon_unresolved session={id} input_id={input_id} input_mono_us={input} reason=queue_overflow"));
-            }
-            pending.push_back((event.input_id, event.input_mono_us));
+fn drain_pending_input(mailbox: &SessionMailbox, player: &mut HeadlessPlayer) -> Result<(), String> {
+    let mut events = mailbox.with(|state| {
+        if state.pending.is_empty() {
+            return VecDeque::new();
         }
-    }
-    Ok(())
+        std::mem::swap(&mut state.pending, &mut state.drained);
+        std::mem::take(&mut state.drained)
+    })?;
+    if events.is_empty() { return Ok(()); }
+    let result = (|| {
+        while let Some(event) = events.pop_front() {
+            apply_input(player, event.kind, event.a, event.b)?;
+            if event.kind == 1 && event.a == 0 && event.input_mono_us != 0 {
+                let overflow = mailbox.with(|state| {
+                    if state.consumed.len() == 64 { state.consumed.pop_front(); }
+                    state.consumed.push_back(ConsumedInput {
+                        input_id: event.input_id,
+                        input_mono_us: event.input_mono_us,
+                        event_to_ui_ms: event.event_to_ui_ms,
+                        ui_to_worker_us: event.enqueued.elapsed().as_micros().min(u64::MAX as u128) as u64,
+                    });
+                    let overflow = if state.photon_pending.len() == 64 {
+                        state.photon_pending.pop_front()
+                    } else {
+                        None
+                    };
+                    state.photon_pending.push_back((event.input_id, event.input_mono_us));
+                    overflow
+                })?;
+                report_unresolved_inputs(mailbox.id, overflow, "queue_overflow");
+            }
+        }
+        Ok(())
+    })();
+    events.clear();
+    mailbox.with(|state| state.drained = events)?;
+    result
 }
 
 #[unsafe(no_mangle)]
@@ -837,8 +881,11 @@ pub unsafe extern "C" fn cs2_android_take_consumed_input(
     id: u64, input_id: *mut u64, input_mono_us: *mut u64, event_to_ui_ms: *mut i64, ui_to_worker_us: *mut u64,
 ) -> i32 {
     if input_id.is_null() || input_mono_us.is_null() || event_to_ui_ms.is_null() || ui_to_worker_us.is_null() { return -1 }
-    let Ok(mut queues) = INPUT_QUEUES.lock() else { return -1 };
-    let Some(event) = queues.consumed.get_mut(&id).and_then(VecDeque::pop_front) else { return 0 };
+    let event = SESSIONS.with_borrow(|sessions| {
+        sessions.mailboxes.get(&id).and_then(|mailbox| mailbox.with(|state| state.consumed.pop_front()).ok())
+    });
+    let Some(event) = event else { return -1 };
+    let Some(event) = event else { return 0 };
     unsafe {
         *input_id = event.input_id;
         *input_mono_us = event.input_mono_us;
@@ -864,7 +911,8 @@ pub unsafe extern "C" fn cs2_android_step_profiled_v4(
     });
     call(-1, |sessions| {
         let player = sessions.players.get_mut(&id).ok_or("Android session is absent")?;
-        drain_pending_input(id, player)?;
+        let mailbox = sessions.mailboxes.get(&id).ok_or("Android session mailbox is absent")?;
+        drain_pending_input(mailbox, player)?;
         let step = if let Some(timing) = unsafe { timing.as_mut() } {
             let mut advance = || HostFrameTiming::capture(|| player.advance_host_frame_with_retries(budget as usize));
             let (result, sample) = if let Some(output) = detail_rows {
@@ -911,10 +959,10 @@ pub unsafe extern "C" fn cs2_android_step_profiled_v4(
             FRAME_CHANGED
         };
         if result == FRAME_UNCHANGED {
-            discard_older_presentation(id);
-            resolve_inputs_without_present(id, "unchanged");
+            mailbox.discard_older_presentation();
+            mailbox.resolve_inputs_without_present("unchanged");
         } else if result == 2 {
-            resolve_inputs_without_present(id, "quit");
+            mailbox.resolve_inputs_without_present("quit");
         }
         #[cfg(feature = "diagnostics")]
         if completed {
@@ -1219,18 +1267,22 @@ fn apply_input(player: &mut HeadlessPlayer, kind: u32, a: i32, b: i32) -> Result
 
 #[unsafe(no_mangle)]
 pub extern "C" fn cs2_android_input(id: u64, kind: u32, a: i32, b: i32) -> i32 {
-    if kind == 5 && a == 0 { discard_older_presentation(id); }
-    if kind == 5 && a == 0 && let Ok(mut queues) = INPUT_QUEUES.lock() {
-        queues.pending.remove(&id);
-        queues.consumed.remove(&id);
-        if let Some(inputs) = queues.photon_pending.remove(&id) {
-            for (input_id, input) in inputs {
-                input_report(&format!("input_photon_unresolved session={id} input_id={input_id} input_mono_us={input} reason=pause"));
-            }
-        }
-    }
     call(-1, |sessions| {
         let player = sessions.players.get_mut(&id).ok_or("Android session is absent")?;
+        if kind == 5 {
+            if a == 0 {
+                let mailbox = sessions.mailboxes.get(&id).ok_or("Android session mailbox is absent")?;
+                mailbox.discard_older_presentation();
+                let inputs = mailbox.with(|state| {
+                    state.pending.clear();
+                    state.consumed.clear();
+                    std::mem::take(&mut state.photon_pending)
+                })?;
+                report_unresolved_inputs(id, inputs, "pause");
+            } else {
+                player.restore_resource_cache_budgets();
+            }
+        }
         apply_input(player, kind, a, b)?;
         Ok(0)
     })
@@ -1283,6 +1335,20 @@ pub unsafe extern "C" fn cs2_android_copy_frame(
     })
 }
 
+/// Borrows the frame owned by this thread's current presentation. The pointer
+/// is valid only until the caller ends that presentation on the same thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs2_android_borrow_frame_rgba(pixels: *mut *const u8) -> i32 {
+    with_presentation(-1, |frame, _| {
+        if pixels.is_null() {
+            return Err("Android frame pointer output is absent".into());
+        }
+        let Ok(rgba) = frame.frame.try_rgba() else { return Ok(-2); };
+        unsafe { pixels.write(rgba.as_ptr()); }
+        Ok(0)
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn cs2_android_publish_frame(id: u64, revision: u64) -> i32 {
     call(-1, |sessions| {
@@ -1297,16 +1363,14 @@ pub extern "C" fn cs2_android_publish_frame(id: u64, revision: u64) -> i32 {
         let published = Arc::new(PresentationFrame {
             id, revision, device_revision, frame,
         });
-        sessions.published_frames.insert(id, Arc::clone(&published));
-        let inputs = INPUT_QUEUES.lock().map_err(|_| "Android input mailbox is poisoned")?
-            .photon_pending.remove(&id).unwrap_or_default();
-        let (old, overflow) = {
-            let mut output = FRAME_OUTPUT.lock().map_err(|_| "Android frame mailbox is poisoned")?;
-            let output = output.entry(id).or_default();
-            let overflow = append_presentation_inputs(&mut output.inputs, inputs);
-            let old = output.publish(published, policy);
+        let mailbox = sessions.mailboxes.get(&id).ok_or("Android session mailbox is absent")?;
+        let (old, overflow) = mailbox.with(|state| {
+            let inputs = std::mem::take(&mut state.photon_pending);
+            let overflow = append_presentation_inputs(&mut state.output.inputs, inputs);
+            let old = state.output.publish(Arc::clone(&published), policy);
             (old, overflow)
-        };
+        })?;
+        sessions.published_frames.insert(id, published);
         drop(old);
         report_unresolved_inputs(id, overflow, "queue_overflow");
         Ok(0)
@@ -1345,10 +1409,11 @@ pub unsafe extern "C" fn cs2_android_begin_presentation(
         if revision.is_null() || width.is_null() || height.is_null() {
             return Err("Android presentation output pointer is absent".into());
         }
+        let Some(shared) = lookup_mailbox(id) else { return Ok(-2); };
         let next = {
-            let mut output = FRAME_OUTPUT.lock().map_err(|_| "Android frame mailbox is poisoned")?;
-            output.get_mut(&id).and_then(|output| {
-                Some((output.acquire()?, std::mem::take(&mut output.inputs)))
+            let mut state = shared.lock().map_err(|_| "Android session mailbox is poisoned")?;
+            state.as_mut().and_then(|state| {
+                Some((state.output.acquire()?, std::mem::take(&mut state.output.inputs)))
             })
         };
         let Some((frame, inputs)) = next else { return Ok(-2); };
@@ -1369,8 +1434,9 @@ pub extern "C" fn cs2_android_end_presentation(result: i32) -> i32 {
         let (frame, mut inputs) = PRESENTATION_FRAME.with_borrow_mut(Option::take)
             .ok_or("Android presentation has no frame")?;
         if result == -2 {
-            let discarded = FRAME_OUTPUT.lock().ok().and_then(|mut output| {
-                let output = output.get_mut(&frame.id)?;
+            let discarded = lookup_mailbox(frame.id).and_then(|shared| {
+                let mut state = shared.lock().ok()?;
+                let output = &mut state.as_mut()?.output;
                 let older = output.older.take();
                 let discarded = append_presentation_inputs(&mut inputs, std::mem::take(&mut output.inputs));
                 output.inputs = std::mem::take(&mut inputs);
@@ -1417,10 +1483,9 @@ pub extern "C" fn cs2_android_present_vulkan(window: *mut std::ffi::c_void) -> i
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub extern "C" fn cs2_android_detach_vulkan() {
+pub extern "C" fn cs2_android_detach_vulkan(id: u64) {
     if presentation_fifo_enabled() {
-        let older = FRAME_OUTPUT.lock().ok().map(|mut output| output.values_mut()
-            .filter_map(|output| output.older.take()).collect::<Vec<_>>());
+        let older = lookup_mailbox(id).and_then(|shared| shared.lock().ok()?.as_mut()?.output.older.take());
         drop(older);
     }
     HeadlessPlayer::detach_android_surface();
@@ -1474,6 +1539,23 @@ mod frame_tests {
     }
 
     #[test]
+    fn egl_pixels_borrow_the_active_frame_until_presentation_ends() -> Result<(), Box<dyn std::error::Error>> {
+        let mut player = player("egl-borrow")?;
+        let frame = Arc::new(PresentationFrame {
+            id: 1, revision: 1, device_revision: None, frame: player.host_presentation_frame(),
+        });
+        let expected = frame.frame.try_rgba()?.as_ptr();
+        let mut borrowed = std::ptr::null();
+        assert_eq!(unsafe { cs2_android_borrow_frame_rgba(&mut borrowed) }, -1);
+        PRESENTATION_FRAME.with_borrow_mut(|slot| *slot = Some((frame, VecDeque::new())));
+        assert_eq!(unsafe { cs2_android_borrow_frame_rgba(&mut borrowed) }, 0);
+        assert_eq!(borrowed, expected);
+        assert_eq!(cs2_android_end_presentation(-1), -1);
+        assert_eq!(unsafe { cs2_android_borrow_frame_rgba(&mut borrowed) }, -1);
+        Ok(())
+    }
+
+    #[test]
     fn presentation_fifo_keeps_one_unacquired_frame_and_latest_replay() -> Result<(), Box<dyn std::error::Error>> {
         let mut player = player("fifo")?;
         let mut output = FrameOutput::default();
@@ -1524,6 +1606,28 @@ mod frame_tests {
         assert_eq!(discarded, (0..16).map(|id| (id, id + 1)).collect::<Vec<_>>());
         assert_eq!(retry, (16..80).map(|id| (id, id + 1)).collect::<VecDeque<_>>());
     }
+
+    #[test]
+    fn mailbox_isolates_sessions_and_rejects_producers_after_close() -> Result<(), String> {
+        let first = SessionMailbox::register(u64::MAX - 1)?;
+        let second = SessionMailbox::register(u64::MAX)?;
+        assert_eq!(cs2_android_enqueue_input(first.id, 0, 10, 20, 0, 0, 0), 0);
+        assert_eq!(cs2_android_enqueue_input(first.id, 0, 30, 40, 0, 0, 0), 0);
+        assert_eq!(cs2_android_enqueue_input(first.id, 1, 0, 0, 0, 0, 0), 0);
+        let pending = first.with(|state| {
+            state.pending.iter().map(|event| (event.kind, event.a, event.b)).collect::<Vec<_>>()
+        })?;
+        assert_eq!(pending, [(0, 30, 40), (1, 0, 0)]);
+        assert!(second.with(|state| state.pending.is_empty())?);
+
+        let id = first.id;
+        let producer = lookup_mailbox(id).ok_or("test mailbox disappeared")?;
+        drop(first);
+        assert!(producer.lock().map_err(|_| "test mailbox is poisoned")?.is_none());
+        assert_eq!(cs2_android_enqueue_input(id, 1, 0, 0, 0, 0, 0), -1);
+        assert_eq!(cs2_android_enqueue_input(second.id, 1, 0, 0, 0, 0, 0), 0);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1532,7 +1636,7 @@ mod story_trace_tests {
 
     #[test]
     fn sequences_transitions_and_repeats_only_on_heartbeat() {
-        let mut trace = StoryTrace::new().unwrap();
+        let mut trace = StoryTrace::new(1);
         let session = trace.session;
         let expected = format!("v1 session={session} seq=1 frame=5 state=page scene=Scene_1.cst-2 group=-1 record=9");
         assert_eq!(trace.observe((5, "page", "Scene_1.cst-2", -1, 9)).unwrap().to_str().unwrap(), expected);
@@ -1559,8 +1663,8 @@ mod story_trace_tests {
 
     #[test]
     fn resets_sequence_per_session_and_redacts_invalid_fields() {
-        let mut first = StoryTrace::new().unwrap();
-        let mut second = StoryTrace::new().unwrap();
+        let mut first = StoryTrace::new(1);
+        let mut second = StoryTrace::new(2);
         assert!(first.session > 0 && second.session > first.session);
         let too_long = "a".repeat(STORY_SCENE_LIMIT + 1);
         for (index, scene) in ["", "line of dialogue", "dir/scene", "dir\\scene", "a\nforged", "\0", "\u{00e9}", &too_long].into_iter().enumerate() {

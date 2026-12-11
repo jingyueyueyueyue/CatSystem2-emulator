@@ -113,12 +113,15 @@ pub(super) mod writeback {
 }
 pub(super) mod programs {
     use super::*;
-    pub(crate) fn serialize<S: Serializer>(value: &BTreeMap<String, KcsProgram>, s: S) -> std::result::Result<S::Ok, S::Error> {
-        value.iter().map(|(k, p)| (k.clone(), ProgramState::capture(p))).collect::<BTreeMap<_, _>>().serialize(s)
+    pub(crate) fn serialize<S: Serializer>(value: &BTreeMap<String, CachedMotionProgram>, s: S) -> std::result::Result<S::Ok, S::Error> {
+        value.iter().map(|(k, p)| (k, ProgramState::capture(&p.program))).collect::<BTreeMap<_, _>>().serialize(s)
     }
-    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<BTreeMap<String, KcsProgram>, D::Error> {
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<BTreeMap<String, CachedMotionProgram>, D::Error> {
         BTreeMap::<String, ProgramState>::deserialize(d)?.into_iter()
-            .map(|(k, p)| p.restore().map(|p| (k, p))).collect::<Result<_>>()
+            .map(|(k, p)| p.restore().map(|program| {
+                let layout = fes_motion_external_layout(&program);
+                (k, CachedMotionProgram { program: Arc::new(program), layout, version: None })
+            })).collect::<Result<_>>()
             .map_err(cs2_runtime::graph_serde::de::Error::custom)
     }
 }
@@ -221,7 +224,7 @@ impl FesMotionStore {
                     }
                 }
             }
-            if forest(owner)?.len() != owner.nodes.len() { bail!("FES motion checkpoint has a disconnected parent cycle"); }
+            if collect_forest(owner)?.len() != owner.nodes.len() { bail!("FES motion checkpoint has a disconnected parent cycle"); }
             let validate_update = |u: &Update| -> Result<()> {
                 if u.order.len() > MAX_NODES || u.cursor > u.order.len()
                     || u.order.iter().collect::<BTreeSet<_>>().len() != u.order.len()

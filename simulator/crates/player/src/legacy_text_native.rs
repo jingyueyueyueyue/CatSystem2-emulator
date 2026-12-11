@@ -131,7 +131,8 @@ pub(super) struct LegacyTextObject {
     font_request: MessageConfiguration,
     ruby_font_request: MessageConfiguration,
     surface: Canvas,
-    submitted: Canvas,
+    submitted: RgbaFrame,
+    submitted_revision: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -481,7 +482,7 @@ impl LegacyTextObject {
                 "legacy StringPlane character capacity exceeds storage limit",
             ));
         }
-        let surface = Canvas::new(width, height)
+        let mut surface = Canvas::new(width, height)
             .map_err(|_| invalid("legacy StringPlane pixel surface allocation failed"))?;
         let current_size = configuration.value(0x18);
         let current_color = configuration.value(0x40);
@@ -540,7 +541,8 @@ impl LegacyTextObject {
             glyph_rectangles: BTreeMap::new(),
             font_request,
             ruby_font_request,
-            submitted: surface.clone(),
+            submitted: surface.share_snapshot().into_frame(),
+            submitted_revision: surface.content_revision(),
             surface,
         })
     }
@@ -559,7 +561,15 @@ impl LegacyTextObject {
         self.indent_active = false;
         self.surface.clear(Color::rgba(0, 0, 0, 0));
         if self.configuration.submit() {
-            self.submitted = self.surface.clone();
+            self.publish_surface();
+        }
+    }
+
+    fn publish_surface(&mut self) {
+        let revision = self.surface.content_revision();
+        if self.submitted_revision != revision {
+            self.submitted = self.surface.share_snapshot().into_frame();
+            self.submitted_revision = revision;
         }
     }
 
@@ -572,10 +582,6 @@ impl LegacyTextObject {
     pub(super) fn surface(&self) -> &Canvas {
         &self.surface
     }
-    pub(super) fn submitted(&self) -> &Canvas {
-        &self.submitted
-    }
-
     fn push_record(&mut self, code: u16, character: Option<char>, ruby: bool) -> Result<bool> {
         if self.records.len().saturating_add(1) >= self.configuration.value(0x3c) as usize {
             return Ok(false);
@@ -1212,7 +1218,7 @@ impl LegacyTextObject {
             self.playback_active = false;
         }
         if self.configuration.submit() {
-            self.submitted = self.surface.clone();
+            self.publish_surface();
         }
         Ok(())
     }
@@ -1229,17 +1235,10 @@ impl LegacyTextObject {
     pub(super) fn projection_snapshot(
         &self, node: &SceneNode,
     ) -> Result<super::message_backend::MessagePlaneSnapshot> {
-        let frame = RgbaFrame::from_rgba8(
-            self.submitted.width(),
-            self.submitted.height(),
-            self.submitted.pixels().to_vec(),
-        )
-        .map_err(|_| invalid("legacy StringPlane frame creation failed"))?;
         Ok(super::message_backend::MessagePlaneSnapshot {
-            frame, node: node.clone(), offset: self.configuration.position(),
+            frame: self.submitted.clone(), node: node.clone(), offset: self.configuration.position(),
             registered_size: self.configuration.size(),
             tint: super::message_backend::message_plane_tint(node),
-            requires_cpu_target: true,
         })
     }
 }
@@ -1286,6 +1285,39 @@ fn legacy_string_plane_recovers_malformed_units_at_character_boundaries() {
     assert_eq!(decode_cp932_unit(b"\x82/", 1), (0x2f, '/', 1));
     assert_eq!(decode_cp932_unit(b"\xff", 0), (0xff, '\u{f8f3}', 1));
 }
+
+#[test]
+fn legacy_string_plane_shares_unchanged_pixels_and_preserves_previous_publication() -> Result<()> {
+    let mut configuration = LegacyTextConfiguration {
+        bytes: vec![0; 0x60],
+        no_start: Vec::new(),
+        no_end: Vec::new(),
+        command_record: vec![0; 0x60],
+    };
+    configuration.set_value(8, 2);
+    configuration.set_value(12, 2);
+    let defaults = MessageDefaults {
+        font_name: Vec::new(),
+        bold: false,
+        shadow: 0,
+        outline: 0,
+        glyph_parameter: None,
+        gradual: false,
+    };
+    let mut object = LegacyTextObject::new(1, configuration, &defaults, &[])?;
+    let first = object.submitted.clone();
+    object.publish_surface();
+    assert!(first.pixel_identity().matches(&object.submitted));
+
+    object.surface.set_pixel(1, 1, Color::rgba(17, 34, 51, 255))
+        .map_err(|_| invalid("test StringPlane pixel write failed"))?;
+    object.publish_surface();
+    assert!(!first.pixel_identity().matches(&object.submitted));
+    assert_eq!(&first.pixels()[12..16], &[0, 0, 0, 0]);
+    assert_eq!(&object.submitted.pixels()[12..16], &[17, 34, 51, 255]);
+    Ok(())
+}
+
 fn legacy_cp932_width(bytes: &[u8], cursor: usize) -> usize {
     if matches!(bytes[cursor], 0x81..=0x9f | 0xe0..=0xef)
         && bytes

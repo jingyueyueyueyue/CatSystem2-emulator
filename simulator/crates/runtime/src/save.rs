@@ -18,6 +18,9 @@ const PACKED_MAGIC: &[u8; 9] = b"CS2SAVEZ\x02";
 const PACKED_HEADER: usize = 29;
 #[path = "private_save_cleanup.rs"]
 mod private_save_cleanup;
+#[cfg(unix)]
+#[path = "private_save_sync.rs"]
+mod private_save_sync;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum SaveKind {
@@ -298,6 +301,8 @@ fn replace_private_file(
     private_save_cleanup::before_write(path);
     // Unchanged progress/settings do not need a new allocation or fsync.
     if modified.is_none() && identical_file(path,bytes) { return Ok(()); }
+    #[cfg(unix)]
+    let directory_write = path.parent().and_then(|parent| private_save_sync::DirectoryWrite::begin(parent).ok());
     let temporary = temporary_path(path);
     write_temporary(&temporary, bytes, modified).map_err(|source| RuntimeError::Io {
         path: temporary.clone(),
@@ -309,7 +314,11 @@ fn replace_private_file(
     }
     #[cfg(unix)]
     if let Some(parent)=path.parent() {
-        std::fs::File::open(parent).and_then(|directory| directory.sync_all())
+        let synced = match directory_write {
+            Some(write) => write.finish(parent),
+            None => std::fs::File::open(parent).and_then(|directory| directory.sync_all()),
+        };
+        synced
             .map_err(|source| RuntimeError::Io {path:parent.to_path_buf(),source})?;
     }
     Ok(())

@@ -317,10 +317,9 @@ impl Raster {
             if hardware.draws.is_empty() { return Ok(()); }
             if self.draw_hardware_scene(canvas, &hardware, source, mode, flip_v)? { return Ok(()); }
         }
-        self.native.commands.flush();
         let Some(prepared) = prepare(size, triangles, clip, half_centers, source.is_some())? else { return Ok(()) };
         let target_bytes = u64::from(size[0]) * u64::from(size[1]) * 4;
-        let limits = self.device.limits();
+        let limits = &self.limits;
         let storage_limit = u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
         if [target_bytes, prepared.triangles.len() as u64, prepared.tiles.len() as u64,
             prepared.indices.len() as u64].iter().any(|bytes| *bytes > storage_limit)
@@ -328,20 +327,9 @@ impl Raster {
             || source.is_some_and(|frame| frame.is_empty() || !self.accepts_texture(frame)) {
             bail!("scene_dispatch_or_texture_limits");
         }
-        if let Some(previous) = device_frame(canvas) && !Arc::ptr_eq(&previous.failed, &self.failed) {
-            bail!("foreign_device_generation");
-        }
         self.prepare_scene_triangles("demand")?;
         let source_view = self.source_texture(source);
-        self.full_target = None;
-        let previous = device_frame(canvas).map(super::DeviceFrame::packed_buffer).transpose()?;
-        self.ensure_target_size(target_bytes);
-        let mut encoder = crate::gpu_raster::profiled_command_encoder(&self.device, &Default::default());
-        if let Some(previous) = previous {
-            encoder.copy_buffer_to_buffer(&previous, 0, &self.target, 0, target_bytes);
-        } else {
-            self.queue.write_buffer(&self.target, 0, canvas.try_pixels()?);
-        }
+        let mut encoder = self.begin_compute_scene(canvas, target_bytes)?;
         let scene = self.scene_triangles.as_mut().and_then(|result| result.as_mut().ok())
             .context("scene raster missing after initialization")?;
         for (buffer_slot, bytes) in [(&mut scene.triangles, &prepared.triangles),
@@ -375,9 +363,7 @@ impl Raster {
             pass.set_bind_group(0, &bindings, &[]);
             pass.dispatch_workgroups(prepared.region.size[0].div_ceil(8), prepared.region.size[1].div_ceil(8), 1);
         }
-        super::submit_gpu_commands(&self.queue, Some(encoder.finish()));
-        self.native_frame = None;
-        canvas.set_deferred_device_pixels(self.publish_device_frame(size, true));
+        self.commit_compute_scene(canvas, size, encoder);
         static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !REPORTED.swap(true, Ordering::Relaxed) {
             report(&format!("draw=scene_triangles backend={} {} triangles={} tile_indices={}",

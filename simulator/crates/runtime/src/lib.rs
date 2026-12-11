@@ -1,4 +1,3 @@
-mod audio;
 pub mod backlog;
 mod fes;
 pub mod fes_motion;
@@ -35,7 +34,6 @@ mod resource;
 pub mod resource_router;
 mod save;
 mod scheduler;
-mod sha256;
 pub mod native_profile;
 pub mod engine_profile;
 pub mod engine_identity_quirks;
@@ -46,7 +44,6 @@ mod task;
 pub use task::snapshot::OrdinaryTaskSnapshot;
 mod task_tree;
 
-pub use audio::OggAudioHost;
 pub use fes::{
     FesDispatch, FesObjectBankState, FesObjectDefinitionState, FesObjectKind, FesObjectProperty,
     FesObjectState, FesRuntimeAdapter, FesRuntimeStatus, FesSubcommandInvocation,
@@ -63,8 +60,8 @@ pub use native_memory::{NativeMemoryCopyMode, native_copy_between_vms, native_co
 pub use native_sequence::{GalleryEntry, NativeSequence};
 pub use resource::{
     ArchiveIndex, ArchiveLayout, ArchiveResourceEntry, ArchiveStatus, BoundedReader,
-    ConfigCandidate, ConfigKind, DirectoryFile, MediaResourceReader, ResourceCache, ResourceCandidate, ResourceIndex,
-    ResourceLease, ResourceLeaseId, ResourceLocation, ResourceReader, ScanDiagnostic,
+    ConfigCandidate, ConfigKind, DirectoryFile, MediaResourceReader, ResourceCandidate, ResourceIndex,
+    ResourceLocation, ResourceReader, ScanDiagnostic,
     ScanDiagnosticLevel,
 };
 pub use save::{
@@ -157,8 +154,18 @@ impl GameRoot {
     }
 
     pub fn scan_with_language(&self, language: resource_router::GameLanguage) -> RuntimeResult<GameScan> {
+        self.scan_impl(language, true)
+    }
+
+    /// Scan for playback. Secondary binaries retain the legacy save signature
+    /// and resource metadata. Their SHA-256 values belong to content audits.
+    pub fn scan_for_playback(&self, language: resource_router::GameLanguage) -> RuntimeResult<GameScan> {
+        self.scan_impl(language, false)
+    }
+
+    fn scan_impl(&self, language: resource_router::GameLanguage, include_audit_hashes: bool) -> RuntimeResult<GameScan> {
         let resources = ResourceIndex::scan_with_language(&self.path, language)?;
-        let engine = EngineFingerprint::detect(&self.path, &resources)?;
+        let engine = EngineFingerprint::detect(&self.path, &resources, include_audit_hashes)?;
         let config_candidates = resources.config_candidates();
         let diagnostics = resources.diagnostics().to_vec();
 
@@ -281,6 +288,24 @@ mod tests {
     }
 
     #[test]
+    fn playback_preserves_save_and_primary_identity_without_secondary_audit_hashes() {
+        let temp = TempDirectory::new();
+        fs::write(temp.path.join("cs2.exe"), b"runtime").unwrap();
+        fs::write(temp.path.join("hook.dll"), b"companion").unwrap();
+        let root = GameRoot::open(&temp.path).unwrap();
+        let audit = root.scan().unwrap().engine;
+        let playback = root.scan_for_playback(resource_router::GameLanguage::Automatic).unwrap().engine;
+        assert_eq!(playback.primary_executable, audit.primary_executable);
+        assert_eq!(playback.signature, audit.signature);
+        assert_eq!(playback.legacy_save_signature, audit.legacy_save_signature);
+        let hook_digest = |engine: &EngineFingerprint| engine.engine_binaries.iter()
+            .find(|binary| binary.relative_path == Path::new("hook.dll"))
+            .map(|binary| binary.sha256.clone()).unwrap();
+        assert!(hook_digest(&playback).is_empty());
+        assert_eq!(hook_digest(&audit), cs2_script::sha256(b"companion"));
+    }
+
+    #[test]
     fn malformed_kif_is_reported_without_aborting_scan() {
         let temp = TempDirectory::new();
         let mut file = File::create(temp.path.join("broken.int")).expect("fixture file");
@@ -342,17 +367,16 @@ mod tests {
 
     #[test]
     fn runtime_state_maps_to_cs2_script_vm() {
-        let program = cs2_script::KcsProgram::from_code(&[0x00], vec![1, 2, 3, 4], 16).unwrap();
+        let code = [0x25, 3, 0xfd, 0xff, 0xff, 0xff, 0x25, 3, 0, 0x10, 0, 0, 0x3b];
+        let program = cs2_script::KcsProgram::from_code(&code, vec![1, 2, 3, 4], 16).unwrap();
         let mut vm = cs2_script::Vm::from_program(program).unwrap();
-        vm.instruction_pointer = 17;
-        vm.stack.push(cs2_script::Value::I32(-3));
-        vm.stack.push(cs2_script::Value::Address(0x1000));
+        vm.run(&mut cs2_script::NullHost, 3).unwrap();
         vm.write(0, &[9, 8, 7, 6]).unwrap();
 
         let state = ScriptState::from_vm(&vm);
-        assert_eq!(state.instruction_pointer, 17);
+        assert_eq!(state.instruction_pointer, 12);
         assert_eq!(state.stack_bits, vec![(-3_i32) as u32, 0x1000]);
-        assert_eq!(state.stack_pointer, 4);
+        assert_eq!(state.stack_pointer, 12);
         assert_eq!(state.frame_base, 4);
         assert_eq!(state.frame_top, 4);
         assert!(state.frames.is_empty());

@@ -139,11 +139,13 @@ pub(super) fn prepare(player: &mut HeadlessPlayer) -> WindowFrame {
 struct PendingFrame {
     frame: WindowFrame,
     queued: Option<Instant>,
+    surface_revision: u64,
 }
 
 #[derive(Default)]
 struct PresentationState {
     pending: Option<PendingFrame>,
+    surface_revision: u64,
     stopped: bool,
     error: Option<String>,
 }
@@ -161,6 +163,7 @@ impl WindowPresenter {
         let worker = Arc::clone(&shared);
         let thread = thread::Builder::new().name("CS2 presenter".into()).spawn(move || {
             let (state, wake) = &*worker;
+            let mut presented_revision = None;
             loop {
                 let next = {
                     let ready = state.lock().unwrap();
@@ -172,8 +175,15 @@ impl WindowPresenter {
                 };
                 let started = next.queued.map(|_| Instant::now());
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let revision = (next.surface_revision, next.frame.content_revision());
+                    if presented_revision == Some(revision) && !next.frame.needs_presentation_acknowledgement() {
+                        return Ok(());
+                    }
                     let presented = draw(&next.frame)?;
-                    if presented { next.frame.acknowledge_presented()?; }
+                    if presented {
+                        next.frame.acknowledge_presented()?;
+                        presented_revision = Some(revision);
+                    }
                     if let (Some(queued), Some(started)) = (next.queued, started) {
                         eprintln!("window_present revision={} presented={} queue_us={} draw_us={} latency_us={}",
                             next.frame.content_revision(), u8::from(presented),
@@ -202,7 +212,8 @@ impl WindowPresenter {
         let old = {
             let mut ready = state.lock().unwrap();
             Self::check_state(&ready)?;
-            ready.pending.replace(PendingFrame { frame,
+            let surface_revision = ready.surface_revision;
+            ready.pending.replace(PendingFrame { frame, surface_revision,
                 queued: window_presentation_profiling().then(Instant::now) })
         };
         wake.notify_one();
@@ -232,7 +243,11 @@ impl WindowPresenter {
     }
 
     pub(super) fn discard_pending(&self) {
-        let pending = self.shared.0.lock().unwrap().pending.take();
+        let pending = {
+            let mut state = self.shared.0.lock().unwrap_or_else(|poison| poison.into_inner());
+            state.surface_revision = state.surface_revision.wrapping_add(1);
+            state.pending.take()
+        };
         drop(pending);
     }
 }

@@ -274,7 +274,8 @@ pub(crate) use snapshots::PreparedImageLists;
 
 #[path = "list_tiles.rs"]
 mod tiles;
-pub(super) use tiles::compose;
+pub(super) use tiles::{options_equal, same_render_frame};
+pub(super) use tiles::{compose, fes_projection_current};
 
 #[derive(Default)]
 struct EntryBindings(BTreeMap<(u32, u32), SharedEntry>);

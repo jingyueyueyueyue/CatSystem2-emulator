@@ -1,7 +1,9 @@
 //! Type-34 task ownership and ordinary 447/448/449. Script control is supplied
 //! by fes_driver; rendering/input effects use explicit platform callbacks.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
+use cs2_runtime::resource_router::FesPatchSource;
 use cs2_script::{
     ExpressionState, FesDocument, FesEvent, FesLine, FesProgram, FesSection, NativeReturn, Result,
     SharedExternalStorage, Vm,
@@ -19,6 +21,8 @@ use super::{
 
 #[path = "fes_task_state.rs"]
 pub(crate) mod state;
+#[path = "fes_load.rs"]
+mod script_load;
 
 const MAX_FES_BYTES: usize = 64 * 1024 * 1024;
 const SYNC_BUDGET: usize = 4096;
@@ -401,6 +405,9 @@ pub(super) struct FesTaskStore {
     hooks: FesTaskHooks,
     pub(super) platform: super::fes_task_platform::FesTaskPlatform,
     active_sends: BTreeMap<u32, ActiveFesSend>,
+    expression_locals: Vec<i32>,
+    pub(super) string_tables: super::fes_services::string_table::TableCache,
+    script_cache: script_load::Cache,
 }
 
 #[derive(Default)]
@@ -498,6 +505,8 @@ struct FesTask {
     media_frame: Option<u32>,
     system: Option<SystemCommand>,
     load_now: Option<u32>,
+    #[serde(skip)]
+    script_load: Option<script_load::Pending>,
     start_complete: bool,
     previous_driver: Option<FesScriptDriver>,
     direct_entry: bool,
@@ -526,6 +535,14 @@ struct ButtonMediaRefresh {
     media_advanced: bool,
     pending_effect: Option<FesDriverEffect>,
     notifications: Option<FesMediaNotificationScope>,
+}
+
+#[derive(Clone, Copy)]
+enum MediaBoundary {
+    Driver,
+    Button,
+    System,
+    InputNotification,
 }
 
 #[derive(Clone, cs2_runtime::graph_serde::Serialize, cs2_runtime::graph_serde::Deserialize)]
@@ -655,6 +672,7 @@ impl FesTaskStore {
                     media_frame: None,
                     system: None,
                     load_now: None,
+                    script_load: None,
                     start_complete: false,
                     previous_driver: None,
                     direct_entry: false,
@@ -899,7 +917,7 @@ impl LoggingHost<'_> {
         if self.fes_target(target)?
             && self.data_services.tasks.fes.context_initialized(target)
         {
-            let values = self.scene.scene_nodes[&target].fes_parameters;
+            let values = Arc::clone(&self.scene.scene_nodes[&target].fes_parameters);
             self.copy_fes_locals_to_task(target, self.execution.current_task_id, &values);
         }
         Ok(NativeReturn::Continue)
@@ -1220,7 +1238,7 @@ impl LoggingHost<'_> {
         else {
             return Ok(None);
         };
-        let parameters = &mut self.scene.scene_nodes.get_mut(&target).unwrap().fes_parameters;
+        let node = self.scene.scene_nodes.get_mut(&target).unwrap();
         let reply = match command {
             FesDataCommand::SaveObject(value) => {
                 // This DWORD is an opaque value, not a pointer to dereference.
@@ -1228,22 +1246,26 @@ impl LoggingHost<'_> {
                 FesDataReply::Done
             }
             FesDataCommand::SetParameter { index, value } => {
-                if let Some(parameter) = parameters.get_mut(index as usize) {
-                    *parameter = value as i32;
+                if node.fes_parameters.get(index as usize).is_some_and(|&current| current != value as i32) {
+                    node.fes_parameters_mut()[index as usize] = value as i32;
                 }
                 FesDataReply::Done
             }
             FesDataCommand::GetParameter(index) => FesDataReply::Word(
-                parameters.get(index as usize).copied().unwrap_or(0) as u32,
+                node.fes_parameters.get(index as usize).copied().unwrap_or(0) as u32,
             ),
             FesDataCommand::SaveParameters => FesDataReply::Bytes(
-                parameters.iter().flat_map(|word| word.to_le_bytes()).collect(),
+                node.fes_parameters.iter().flat_map(|word| word.to_le_bytes()).collect(),
             ),
             FesDataCommand::RestoreParameters(bytes) => {
-                for (parameter, chunk) in parameters.iter_mut().zip(bytes.chunks(4)) {
-                    let mut word = parameter.to_le_bytes();
+                for (index, chunk) in bytes.chunks(4).take(node.fes_parameters.len()).enumerate() {
+                    let old = node.fes_parameters[index];
+                    let mut word = old.to_le_bytes();
                     word[..chunk.len()].copy_from_slice(chunk);
-                    *parameter = i32::from_le_bytes(word);
+                    let restored = i32::from_le_bytes(word);
+                    if restored != old {
+                        node.fes_parameters_mut()[index] = restored;
+                    }
                 }
                 slot.restore_entry |= !bytes.is_empty();
                 FesDataReply::Done
@@ -1266,7 +1288,7 @@ impl LoggingHost<'_> {
             .and_then(|object| object.runtime.as_mut())
             .and_then(|runtime| runtime.driver.as_mut())
         {
-            driver.interpreter.local_values_mut().copy_from_slice(parameters);
+            driver.interpreter.local_values_mut().copy_from_slice(node.fes_parameters.as_slice());
             if let Some(value) = slot.save_object.take() {
                 driver.set_named_value("_SAVEOBJ_", 0, value as i32);
             }
@@ -1278,8 +1300,8 @@ impl LoggingHost<'_> {
                 driver.select_main_block(b"_LOAD_");
             }
         }
-        let values = *parameters;
-        self.sync_fes_local_region(target, &values);
+        let values = Arc::clone(&node.fes_parameters);
+        self.sync_fes_local_region(target, values.as_slice());
         Ok(Some(reply))
     }
 
@@ -1327,7 +1349,7 @@ impl LoggingHost<'_> {
                 if command.data[1] != command.sender as u32 {
                     return Err(native_state_error("FES local copy requires the actual sender task binding"));
                 }
-                let values = self.scene.scene_nodes[&id].fes_parameters;
+                let values = Arc::clone(&self.scene.scene_nodes[&id].fes_parameters);
                 self.copy_fes_locals_to_task(id, command.sender as u32, &values);
                 true
             }
@@ -1544,7 +1566,7 @@ impl LoggingHost<'_> {
                 // restored; a true result here could skip that caller's tail.
                 return Ok(false);
             }
-            if object.load_now.is_some() || object.start_now.is_some() || object.system.is_some()
+            if object.script_load.is_some() || object.load_now.is_some() || object.start_now.is_some() || object.system.is_some()
             {
                 // A retained native command owns the continuation; ordinary
                 // tree bodies must not enter its driver at a different time.
@@ -1805,6 +1827,74 @@ impl FesTask {
                 .map_or(0, |clock| clock.elapsed()))
     }
 
+    fn finish_media_boundary(
+        &mut self,
+        host: &mut LoggingHost<'_>,
+        runtime: &mut FesRuntime,
+        driver: &mut FesScriptDriver,
+        now: u32,
+        budget: usize,
+        boundary: MediaBoundary,
+    ) -> Result<bool> {
+        use super::perf_detail::SlowTask;
+
+        let driver_boundary = matches!(boundary, MediaBoundary::Driver);
+        let (motion_advanced, media_advanced, media_done) = match boundary {
+            MediaBoundary::Button => {
+                let button = self.button_refresh.as_mut()
+                    .ok_or_else(|| native_state_error("FES BUTTON media continuation is missing"))?;
+                (Some(&mut button.motion_advanced), Some(&mut button.media_advanced), None)
+            }
+            MediaBoundary::System => {
+                let system = self.system.as_mut()
+                    .ok_or_else(|| native_state_error("FES system media continuation is missing"))?;
+                (None, Some(&mut system.media_advanced), Some(&mut system.media_done))
+            }
+            MediaBoundary::Driver | MediaBoundary::InputNotification => (None, None, None),
+        };
+        let view = |host: &LoggingHost<'_>| {
+            object_view(host, self.id, &self.context, &self.list, now, self.paused)
+        };
+        if driver_boundary || motion_advanced.as_ref().is_some_and(|done| !**done) {
+            let _detail = driver_boundary.then(|| SlowTask::new(self.id, || 34, "fes_motion"));
+            if !super::fes_motion::advance_owner(host, &view(host), runtime, driver, budget)
+                .map_err(|error| host.fes_task_error(self.id, error))?
+            {
+                return Ok(false);
+            }
+            if let Some(done) = motion_advanced {
+                *done = true;
+            }
+        }
+
+        if driver_boundary || media_advanced.as_ref().is_some_and(|done| !**done) {
+            // A synchronous BUTTON call can have already updated this same time.
+            if self.media_frame != Some(now) {
+                let _detail = driver_boundary.then(|| SlowTask::new(self.id, || 34, "fes_media_update"));
+                runtime.update_driver_media(now as u64, budget, host.resources, host.observation.events)
+                    .map_err(|error| host.fes_task_error(self.id, error))?;
+                self.media_frame = Some(now);
+                if driver_boundary && super::host_work_budget::should_yield() {
+                    return Ok(false);
+                }
+            }
+            if let Some(done) = media_advanced {
+                *done = true;
+            }
+        }
+
+        if media_done.as_ref().is_some_and(|done| **done) {
+            return Ok(true);
+        }
+        let _detail = driver_boundary.then(|| SlowTask::new(self.id, || 34, "fes_media_finish"));
+        let finished = super::fes_task_platform::finish_task_media(host, &view(host), runtime, driver)
+            .map_err(|error| host.fes_task_error(self.id, error))?;
+        if let Some(done) = media_done {
+            *done = finished;
+        }
+        Ok(finished)
+    }
+
     /// The sender waits for this exact input handler, while an already
     /// suspended scene/system handler keeps its own queues and pending host
     /// effect. Both operate on the same interpreter, locals and named bank.
@@ -1856,9 +1946,10 @@ impl FesTask {
             for iteration in 0..budget {
                 let pending = self.lower_notification.as_mut().unwrap().pending_effect.take();
                 if pending.is_none() && driver.media_statement_result_ready() {
-                    if !super::fes_task_platform::finish_task_media(
-                        host, &self.view(host, now), &mut runtime, &mut driver,
-                    ).map_err(|error| host.fes_task_error(self.id, error))? {
+                    if !self.finish_media_boundary(
+                        host, &mut runtime, &mut driver, now, budget - iteration,
+                        MediaBoundary::InputNotification,
+                    )? {
                         if driver.media_statement_pending() { continue; }
                         return Ok(false);
                     }
@@ -1963,26 +2054,14 @@ impl FesTask {
                     }
                     continue;
                 }
-                if !self.button_refresh.as_ref().unwrap().motion_advanced {
-                    if !super::fes_motion::advance_owner(
-                        host, &self.view(host, now), &mut runtime, &mut driver, remaining,
-                    ).map_err(|error| host.fes_task_error(self.id, error))? {
-                        return Ok(false);
+                if !self.finish_media_boundary(
+                    host, &mut runtime, &mut driver, now, remaining, MediaBoundary::Button,
+                )? {
+                    if self.button_refresh.as_ref().is_some_and(|button| button.motion_advanced)
+                        && driver.has_media_notification_work()
+                    {
+                        continue;
                     }
-                    self.button_refresh.as_mut().unwrap().motion_advanced = true;
-                }
-                if !self.button_refresh.as_ref().unwrap().media_advanced {
-                    if self.media_frame != Some(now) {
-                        runtime.update_driver_media(now as u64, remaining, host.resources, host.observation.events)
-                            .map_err(|error| host.fes_task_error(self.id, error))?;
-                        self.media_frame = Some(now);
-                    }
-                    self.button_refresh.as_mut().unwrap().media_advanced = true;
-                }
-                if !super::fes_task_platform::finish_task_media(
-                    host, &self.view(host, now), &mut runtime, &mut driver,
-                ).map_err(|error| host.fes_task_error(self.id, error))? {
-                    if driver.has_media_notification_work() { continue; }
                     return Ok(false);
                 }
                 let scope = self.button_refresh.as_mut().unwrap().notifications.take()
@@ -2100,7 +2179,7 @@ impl FesTask {
         let now = system.now;
         let context_free = system.object.is_none() && system.input.is_none();
         let message_push = key == 343 && value == 0 && context_free && block == b"MES_PUSH"
-            && guard_message_push(&mut driver.interpreter.program);
+            && guard_message_push(std::sync::Arc::make_mut(&mut driver.interpreter.program));
         let returns = if self.hatsumira_message_returns(host, &mut driver, key, value, block, context_free) {
             Some(FesSystemReturns::NestedCalls(block))
         } else if message_push
@@ -2147,29 +2226,10 @@ impl FesTask {
                         self.system = None;
                         return Ok(true);
                     }
-                    if !self.system.as_ref().unwrap().media_advanced {
-                        // A synchronous BUTTON refresh may already have
-                        // advanced this same scene time inside the handler.
-                        if self.media_frame != Some(now) {
-                            runtime.update_driver_media(
-                                now as u64, budget - iteration, host.resources, host.observation.events,
-                            ).map_err(|error| host.fes_task_error(self.id, error))?;
-                            self.media_frame = Some(now);
-                        }
-                        self.system.as_mut().unwrap().media_advanced = true;
-                    }
-                    if !self.system.as_ref().unwrap().media_done {
-                        if !super::fes_task_platform::finish_task_media(
-                            host,
-                            &self.view(host, now),
-                            &mut runtime,
-                            &mut driver,
-                        )
-                        .map_err(|error| host.fes_task_error(self.id, error))?
-                        {
-                            return Ok(false);
-                        }
-                        self.system.as_mut().unwrap().media_done = true;
+                    if !self.finish_media_boundary(
+                        host, &mut runtime, &mut driver, now, budget - iteration, MediaBoundary::System,
+                    )? {
+                        return Ok(false);
                     }
                     if key == 343 {
                         self.finish_named_block_redraw(host, &mut driver)?;
@@ -2300,17 +2360,19 @@ impl FesTask {
 
     fn new_runtime(&self, mut document: FesDocument) -> Result<FesRuntime> {
         recover_position_anchors(&mut document);
-        let mut driver = FesScriptDriver::new(&document)
+        let driver = FesScriptDriver::new(&document)
             .map_err(|error| native_state_error_owned(format!("FES program initialization failed: {error:#}")))?;
+        Ok(self.assemble_runtime(document.into(), driver))
+    }
+
+    fn assemble_runtime(&self, document: std::sync::Arc<FesDocument>, mut driver: FesScriptDriver) -> FesRuntime {
         driver.set_task_id(self.id);
         driver.bind_external(self.external.clone());
-        let mut runtime = FesRuntime::new(document);
         // Objects are initialized only by the driver's ordered declaration
         // events, never by the old whitespace-based document shortcut.
-        runtime.media.clear();
-        runtime.planes.clear();
+        let mut runtime = FesRuntime::from_driver_document(document);
         runtime.driver = Some(driver);
-        Ok(runtime)
+        runtime
     }
 
     fn load(
@@ -2336,23 +2398,21 @@ impl FesTask {
             // Parse/allocate before touching the existing object. A missing
             // or unreadable new resource preserves its current controller.
             let Some(candidate) = resolved.iter().find_map(|name| host.resources.find(name)) else {
+                self.script_load = None;
                 host.data_services
                     .tasks
                     .write_task_property(self.id, (-2i32) as u32)?;
                 return Ok(true);
             };
-            if candidate.size > MAX_FES_BYTES as u64 {
-                return Err(native_state_error("FES resource exceeds 64 MiB"));
-            }
-            let bytes = measure_host_operation(HostPhase::ScriptRead, || host.resources.read_candidate(candidate))
-                .map_err(|error| host.fes_task_error(self.id, error))?;
-            let mut replacement = self.new_loaded_runtime(host, candidate, &bytes)?;
-            let mut previous = self
+            let Some(prepared) = self.poll_script_load(host, requested, candidate)? else {
+                return Ok(false);
+            };
+            let mut replacement = self.new_loaded_runtime(host, candidate, prepared)?;
+            let previous = self
                 .runtime
                 .as_ref()
                 .and_then(|runtime| runtime.driver.as_ref())
-                .ok_or_else(|| native_state_error("FES reload has no previous driver"))?
-                .clone();
+                .ok_or_else(|| native_state_error("FES reload has no previous driver"))?;
             replacement.driver.as_mut().unwrap().interpreter.named =
                 previous.interpreter.named.clone();
             replacement
@@ -2364,10 +2424,12 @@ impl FesTask {
                 .copy_from_slice(previous.interpreter.local_values());
             super::fes_task_platform::release_reload_objects(host, self.id)
                 .map_err(|error| host.fes_task_error(self.id, error))?;
-            if let Some(runtime) = self.runtime.as_mut() {
-                super::fes_media::release_image_sources(host, runtime)
-                    .map_err(|error| host.fes_task_error(self.id, error))?;
-            }
+            let runtime = self.runtime.as_mut()
+                .ok_or_else(|| native_state_error("FES reload has no previous runtime"))?;
+            super::fes_media::release_image_sources(host, runtime)
+                .map_err(|error| host.fes_task_error(self.id, error))?;
+            let mut previous = runtime.driver.take()
+                .ok_or_else(|| native_state_error("FES reload has no previous driver"))?;
             previous.bind_external(self.external.clone());
             self.previous_driver = Some(previous);
             self.runtime = Some(replacement);
@@ -2396,22 +2458,21 @@ impl FesTask {
         if !self.loaded {
             let candidate = resolved.iter().find_map(|name| host.resources.find(name));
             let Some(candidate) = candidate else {
+                self.script_load = None;
                 host.data_services
                     .tasks
                     .write_task_property(self.id, (-2i32) as u32)?;
                 self.requested_name = None;
                 return Ok(true);
             };
-            if candidate.size > MAX_FES_BYTES as u64 {
-                return Err(native_state_error("FES resource exceeds 64 MiB"));
-            }
-            let bytes = measure_host_operation(HostPhase::ScriptRead, || host.resources.read_candidate(candidate))
-                .map_err(|error| host.fes_task_error(self.id, error))?;
-            let mut replacement = self.new_loaded_runtime(host, candidate, &bytes)?;
+            let Some(prepared) = self.poll_script_load(host, requested, candidate)? else {
+                return Ok(false);
+            };
+            let mut replacement = self.new_loaded_runtime(host, candidate, prepared)?;
             if let Some(previous) = self
                 .runtime
                 .as_mut()
-                .and_then(|runtime| runtime.driver.as_mut())
+                .and_then(|runtime| runtime.driver.take())
             {
                 replacement.driver.as_mut().unwrap().interpreter.named =
                     previous.interpreter.named.clone();
@@ -2422,7 +2483,7 @@ impl FesTask {
                     .interpreter
                     .local_values_mut()
                     .copy_from_slice(previous.interpreter.local_values());
-                self.previous_driver = Some(previous.clone());
+                self.previous_driver = Some(previous);
             }
             self.runtime = Some(replacement);
             let slot = host.data_services.tasks.fes.slots.get_mut(&self.id).unwrap();
@@ -2443,20 +2504,23 @@ impl FesTask {
         if done {
             self.prepared = true;
             self.load_now = None;
-            if let Some(mut previous) = self.previous_driver.take() {
-                let runtime = self.runtime.as_mut().unwrap();
-                let staged = runtime.driver.take().unwrap();
+            if self.previous_driver.is_some() {
+                let runtime = self.runtime.as_mut()
+                    .ok_or_else(|| native_state_error("FES reload has no prepared runtime"))?;
+                let staged = runtime.driver.take()
+                    .ok_or_else(|| native_state_error("FES reload has no prepared driver"))?;
+                let previous = self.previous_driver.as_mut()
+                    .ok_or_else(|| native_state_error("FES reload lost its previous driver"))?;
                 previous.set_island_gbk_fes_source(staged.is_island_gbk_fes_source());
                 previous.set_rebellions_message_fes_source(staged.is_rebellions_message_fes_source());
                 previous.bounded_message_fes_source = staged.bounded_message_fes_source;
                 previous.neko_message_fes_source = staged.neko_message_fes_source;
                 previous.newton_message_fes_source = staged.newton_message_fes_source;
                 previous.sudden_message_fes_source = staged.sudden_message_fes_source;
-                previous.interpreter = staged.interpreter;
-                previous.adapter = staged.adapter;
+                previous.replace_loaded_program(staged.interpreter, staged.adapter);
                 previous.set_task_id(self.id);
                 previous.bind_external(self.external.clone());
-                runtime.driver = Some(previous);
+                runtime.driver = self.previous_driver.take();
             }
         }
         Ok(done)
@@ -2466,26 +2530,28 @@ impl FesTask {
         &self,
         host: &LoggingHost<'_>,
         candidate: &cs2_runtime::ResourceCandidate,
-        bytes: &[u8],
+        prepared: std::sync::Arc<script_load::Prepared>,
     ) -> Result<FesRuntime> {
-        let mut runtime = self.new_runtime(parse_document(bytes)?)?;
+        let script_load::Prepared { bytes, document, interpreter, .. } = std::sync::Arc::unwrap_or_clone(prepared);
+        let mut runtime = self.assemble_runtime(document, FesScriptDriver::from_interpreter(interpreter));
         let driver = runtime.driver.as_mut().unwrap();
+        let source = FesPatchSource::new(&bytes);
         use cs2_runtime::resource_router::FesPatchRuleKind as Rule;
         let declared = host.resources.resource_router().map_or_else(Vec::new, |router| {
-            router.fes_patch_rules(host.resources, candidate, bytes)
+            router.fes_patch_rules_for_source(host.resources, candidate, &source)
         });
         driver.set_island_gbk_fes_source(declared.contains(&Rule::IslandGbkSource)
             || is_island_gbk_fes_source(host.resources, candidate));
         driver.set_rebellions_message_fes_source(declared.contains(&Rule::RebellionsMessage)
-            || is_rebellions_message_fes_source(host.resources, bytes));
+            || is_rebellions_message_fes_source(&source, || host.matches_rebellions_executable()));
         driver.bounded_message_fes_source = Some(declared.contains(&Rule::BoundedMessage)
             || bounded_message_fes_identity(host).is_some_and(|(size, sha)| bytes.len() as u64 == size
-                && super::particle_plugin_digest::sha256(bytes) == sha));
-        driver.neko_message_fes_source = Some(declared.contains(&Rule::NekoMessage) || is_neko_message_fes_source(host, bytes));
+                && source.sha256() == sha));
+        driver.neko_message_fes_source = Some(declared.contains(&Rule::NekoMessage) || is_neko_message_fes_source(host, &source));
         driver.newton_message_fes_source = Some(declared.contains(&Rule::NewtonMessage)
-            || is_newton_message_fes_source(host, candidate, bytes));
+            || is_newton_message_fes_source(host, candidate, &source));
         driver.sudden_message_fes_source = Some(declared.contains(&Rule::SuddenMessage)
-            || super::fes_task_platform::is_sudden_message_fes(bytes));
+            || super::fes_task_platform::is_sudden_message_fes(&source));
         Ok(runtime)
     }
 
@@ -2521,10 +2587,10 @@ impl FesTask {
             .and_then(|bytes| parse_document(&bytes).ok())
             .and_then(|document| FesProgram::from_document(&document).ok())
             .is_some_and(|mut program| {
-                if program == driver.interpreter.program {
+                if program == *driver.interpreter.program {
                     return true;
                 }
-                guard_message_push(&mut program) && program == driver.interpreter.program
+                guard_message_push(&mut program) && program == *driver.interpreter.program
             });
         driver.bounded_message_fes_source = Some(verified);
         verified
@@ -2544,10 +2610,10 @@ impl FesTask {
             .and_then(|names| names.iter().find_map(|name| host.resources.find(name)))
             .filter(|candidate| candidate.size == NEKO_MESSAGE_FES_SIZE as u64)
             .and_then(|candidate| host.resources.read_candidate(candidate).ok())
-            .filter(|bytes| is_neko_message_fes_source(host, bytes))
+            .filter(|bytes| is_neko_message_fes_source(host, &FesPatchSource::new(bytes)))
             .and_then(|bytes| parse_document(&bytes).ok())
             .and_then(|document| FesProgram::from_document(&document).ok())
-            .is_some_and(|program| program == driver.interpreter.program);
+            .is_some_and(|program| program == *driver.interpreter.program);
         driver.neko_message_fes_source = Some(verified);
         verified
     }
@@ -2565,11 +2631,11 @@ impl FesTask {
             .filter(|candidate| newton_message_fes_digest(candidate).is_some())
             .and_then(|candidate| {
                 let bytes = host.resources.read_candidate(candidate).ok()?;
-                is_newton_message_fes_source(host, candidate, &bytes).then_some(bytes)
+                is_newton_message_fes_source(host, candidate, &FesPatchSource::new(&bytes)).then_some(bytes)
             })
             .and_then(|bytes| parse_document(&bytes).ok())
             .and_then(|document| FesProgram::from_document(&document).ok())
-            .is_some_and(|program| program == driver.interpreter.program);
+            .is_some_and(|program| program == *driver.interpreter.program);
         driver.newton_message_fes_source = Some(verified);
         verified
     }
@@ -2746,6 +2812,9 @@ impl FesTask {
             driver.set_named_value("_MOUSE_Y_", 0, host.execution.pointer_position[1]);
         }
         for iteration in 0..budget {
+            if iteration > 0 && super::host_work_budget::should_yield() {
+                return Ok(false);
+            }
             if !preparing
                 && host.data_services.tasks.message_task_state(self.id)
                     .is_some_and(|(_, deletion, _)| deletion != 0)
@@ -2819,36 +2888,9 @@ impl FesTask {
                         driver.finish_click_input_frame();
                     }
                     self.refresh_child_status(host, driver);
-                    let finish = (|| {
-                        {
-                            let _detail = super::perf_detail::SlowTask::new(self.id, || 34, "fes_motion");
-                            if !super::fes_motion::advance_owner(
-                                host, &self.view(host, now), runtime, driver, budget - iteration,
-                            ).map_err(|error| host.fes_task_error(self.id, error))? {
-                                return Ok(false);
-                            }
-                        }
-                        if self.media_frame != Some(now) {
-                            let _detail = super::perf_detail::SlowTask::new(self.id, || 34, "fes_media_update");
-                            runtime
-                                .update_driver_media(
-                                    now as u64,
-                                    budget - iteration,
-                                    host.resources,
-                                    host.observation.events,
-                                )
-                                .map_err(|error| host.fes_task_error(self.id, error))?;
-                            self.media_frame = Some(now);
-                        }
-                        let _detail = super::perf_detail::SlowTask::new(self.id, || 34, "fes_media_finish");
-                        super::fes_task_platform::finish_task_media(
-                            host,
-                            &self.view(host, now),
-                            runtime,
-                            driver,
-                        )
-                        .map_err(|error| host.fes_task_error(self.id, error))
-                    })();
+                    let finish = self.finish_media_boundary(
+                        host, runtime, driver, now, budget - iteration, MediaBoundary::Driver,
+                    );
                     sync_locals(host, self.id, driver);
                     match finish {
                         Err(error) => {
@@ -2879,7 +2921,7 @@ impl FesTask {
                 driver
                     .interpreter
                     .local_values_mut()
-                    .copy_from_slice(&node.fes_parameters);
+                    .copy_from_slice(node.fes_parameters.as_slice());
             }
         }
         Ok(false)
@@ -2890,7 +2932,7 @@ impl FesTask {
             self.context = context.to_vec();
         }
         if let Some(node) = host.scene.scene_nodes.get(&self.id) {
-            driver.interpreter.local_values_mut().copy_from_slice(&node.fes_parameters);
+            driver.interpreter.local_values_mut().copy_from_slice(node.fes_parameters.as_slice());
         }
         let entry_ready = self.button_refresh.is_none() && self.lower_notification.is_none()
             && !driver.media_statement_pending();
@@ -3068,7 +3110,7 @@ impl FesTask {
             Some(FesSystemReturns::NestedCalls(&call.name))
         } else {
             ((call.bank == 0 && context_free && call.name == b"MES_PUSH"
-                && guard_message_push(&mut driver.interpreter.program))
+                && guard_message_push(std::sync::Arc::make_mut(&mut driver.interpreter.program)))
                 || (neko_message_notification(343, call.bank, &call.name, context_free)
                     && self.verified_neko_message_driver(host, driver)))
                 .then_some(FesSystemReturns::ButtonBlocks(&call.name))
@@ -3298,7 +3340,7 @@ impl FesTask {
                     let node = host.scene.scene_nodes.get_mut(&id).ok_or_else(|| {
                         native_state_error("FES child disappeared before parameters")
                     })?;
-                    node.fes_parameters[..16].copy_from_slice(&pending.parameters);
+                    node.fes_parameters_mut()[..16].copy_from_slice(&pending.parameters);
                     pending.phase = ChildPhase::Load;
                 }
                 ChildPhase::Load => {
@@ -3395,8 +3437,7 @@ fn sync_locals(host: &mut LoggingHost<'_>, id: u32, driver: &FesScriptDriver) {
         slot.headers_dirty = false;
     }
     if let Some(node) = host.scene.scene_nodes.get_mut(&id) {
-        node.fes_parameters
-            .copy_from_slice(driver.interpreter.local_values());
+        node.set_fes_parameters(driver.interpreter.local_values());
     }
     host.sync_fes_local_region(id, driver.interpreter.local_values());
 }
@@ -3405,21 +3446,26 @@ fn with_expression<T>(
     host: &mut LoggingHost<'_>,
     call: impl FnOnce(&mut LoggingHost<'_>, &mut ExpressionState) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
+    let mut local = std::mem::take(&mut host.data_services.tasks.fes.expression_locals);
+    local.clear();
+    local.resize(512, 0);
+    let (words, len, capacity) = std::mem::take(host.execution.shared_values).into_raw_parts();
+    // The vector allocation is transferred intact between i32 and u32.
+    // Both types accept all 32-bit patterns with the same layout.
+    let signed_words = unsafe { Vec::from_raw_parts(words.cast(), len, capacity) };
     let mut shared = ExpressionState {
-        shared: std::mem::take(host.execution.shared_values)
-            .into_iter()
-            .map(|word| word as i32)
-            .collect(),
+        shared: signed_words,
         strings: std::mem::take(host.storage.string_values),
         current: *host.execution.current_parameter as i32,
-        // Struct update from default constructs and immediately discards a
-        // second 2,048-slot shared bank on every dispatcher entry.
-        local: vec![0; 512],
+        local,
         named: BTreeMap::new(),
     };
     let result = call(host, &mut shared);
-    *host.execution.shared_values = shared.shared.into_iter().map(|word| word as u32).collect();
+    let (words, len, capacity) = shared.shared.into_raw_parts();
+    // Transfer the signed expression buffer back with its original word layout.
+    *host.execution.shared_values = unsafe { Vec::from_raw_parts(words.cast(), len, capacity) };
     *host.storage.string_values = shared.strings;
+    host.data_services.tasks.fes.expression_locals = shared.local;
     result
 }
 

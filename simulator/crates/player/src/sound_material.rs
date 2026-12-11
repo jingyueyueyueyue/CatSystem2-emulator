@@ -54,15 +54,15 @@ impl Ticket {
 /// No pending job owns copied payload bytes until a worker slot is available.
 /// At most two jobs can read/decode concurrently across all players.
 pub(super) fn begin(
-    resources: Arc<ResourceIndex>, source: Arc<Source>, cached: Option<&[u8]>,
+    resources: Arc<ResourceIndex>, source: Arc<Source>, cached: Option<&Arc<Vec<u8>>>,
 ) -> RuntimeResult<Option<Arc<Ticket>>> {
     let Some(slot) = WorkerSlot::acquire().map(Arc::new) else { return Ok(None); };
-    let cached = cached.map(<[u8]>::to_vec);
+    let cached = cached.cloned();
     let (sender, receiver) = mpsc::channel();
     let receiver = Arc::new(Mutex::new(receiver));
     let owner = Arc::downgrade(&receiver);
     let worker_slot = slot.clone();
-    std::thread::Builder::new().name("cs2-sound-material".into()).spawn(move || {
+    crate::audio_workers::submit(crate::audio_workers::Kind::Material, move || {
         let _slot = worker_slot;
         if owner.strong_count() == 0 { return; }
         let result = prepare(&resources, &source, cached, &owner);
@@ -73,15 +73,15 @@ pub(super) fn begin(
 
 /// Non-resumable JavaScript calls cannot wait for another caller to consume
 /// its ready ticket on this frame. They retain the old synchronous contract.
-pub(super) fn prepare_compat(resources: &ResourceIndex, source: &Source, cached: Option<&[u8]>) -> Arc<Ticket> {
+pub(super) fn prepare_compat(resources: &ResourceIndex, source: &Source, cached: Option<&Arc<Vec<u8>>>) -> Arc<Ticket> {
     let (sender, receiver) = mpsc::channel();
     let receiver = Arc::new(Mutex::new(receiver));
-    let result = prepare(resources, source, cached.map(<[u8]>::to_vec), &Arc::downgrade(&receiver));
+    let result = prepare(resources, source, cached.cloned(), &Arc::downgrade(&receiver));
     let _ = sender.send(result);
     Arc::new(Ticket { receiver, _slot: None })
 }
 
-fn prepare(resources: &ResourceIndex, source: &Source, cached: Option<Vec<u8>>, owner: &Weak<Receiver>) -> RuntimeResult<Ready> {
+fn prepare(resources: &ResourceIndex, source: &Source, cached: Option<Arc<Vec<u8>>>, owner: &Weak<Receiver>) -> RuntimeResult<Ready> {
     let started = Instant::now();
     #[cfg(test)]
     if let cs2_runtime::ResourceLocation::File { path } = &source.candidate.location {
@@ -93,8 +93,8 @@ fn prepare(resources: &ResourceIndex, source: &Source, cached: Option<Vec<u8>>, 
     }
     let read = Instant::now();
     let encoded = if let Some(cached) = cached { cached }
-        else { resources.read_candidate_bounded(&source.candidate, MAX_ENCODED)?
-            .ok_or_else(|| crate::media_process::error("encoded sound exceeds 64 MiB"))? };
+        else { Arc::new(resources.read_candidate_bounded(&source.candidate, MAX_ENCODED)?
+            .ok_or_else(|| crate::media_process::error("encoded sound exceeds 64 MiB"))?) };
     let read_us = read.elapsed().as_micros();
     if owner.strong_count() == 0 { return Err(crate::media_process::error("sound material load cancelled")); }
     let decoding = Instant::now();

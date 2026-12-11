@@ -1,6 +1,7 @@
 //! Partial 457/628 receivers. Original UI resources are data, never loaded code.
 //! Only inspected pages are exposed; missing pages remain explicit gaps.
 use anyhow::{Context, Result, bail};
+use std::{cell::RefCell, path::PathBuf, sync::Arc, time::SystemTime};
 use super::{HeadlessPlayer, HostWindowRequest, LogicEvent};
 use super::ui_resources::{Reader, UiResources};
 
@@ -100,6 +101,7 @@ pub struct HostMenuConfirmation { pub id: u64, pub title: String, pub message: S
 
 #[derive(Default)]
 pub(super) struct SettingsMenuState {
+    original_ui: RefCell<Option<CachedUiResources>>,
     pub(super) mode: u32,
     next_id: u64,
     effects: Option<HostEffectSettings>,
@@ -113,6 +115,12 @@ pub(super) struct SettingsMenuState {
     confirmation: Option<HostMenuConfirmation>,
     system_volume: Option<(u64, String)>,
     input_defaults: Option<[cs2_runtime::message_object::DeviceBinding; 80]>,
+}
+
+struct CachedUiResources {
+    path: PathBuf,
+    stamp: (u64, SystemTime, Option<SystemTime>),
+    resources: Arc<UiResources>,
 }
 
 fn menu_items(r: &mut Reader<'_>, depth: usize, count: &mut usize) -> Result<Vec<HostMenuItem>> {
@@ -439,12 +447,28 @@ impl HeadlessPlayer {
         self.set_host_joypad_enabled(edit.words[480]);
         Ok(())
     }
-    pub(super) fn original_ui_resources(&self) -> Result<UiResources> {
+    pub(super) fn original_ui_resources(&self) -> Result<Arc<UiResources>> {
         let binary = self.scan.engine.primary_executable.as_ref()
             .context("settings/menu receiver needs the original PE UI resources")?;
         if binary.relative_path.is_absolute() || binary.relative_path.components().any(|part|
             !matches!(part, std::path::Component::Normal(_))) { bail!("UI source escapes game root"); }
-        UiResources::read(&self.scan.root.join(&binary.relative_path))
+        let path = self.scan.root.join(&binary.relative_path);
+        let observe_stamp = || {
+            let metadata = std::fs::metadata(&path).ok()?;
+            Some((metadata.len(), metadata.modified().ok()?, metadata.created().ok()))
+        };
+        let stamp = observe_stamp();
+        let mut cache = self.data_services.window_control.ui.original_ui.borrow_mut();
+        if let (Some(stamp), Some(cached)) = (stamp, cache.as_ref())
+            && cached.path == path && cached.stamp == stamp
+        {
+            return Ok(Arc::clone(&cached.resources));
+        }
+        let resources = Arc::new(UiResources::read(&path)?);
+        *cache = stamp.filter(|stamp| Some(*stamp) == observe_stamp()).map(|stamp| CachedUiResources {
+            path, stamp, resources: Arc::clone(&resources),
+        });
+        Ok(resources)
     }
     pub(super) fn resolve_ui_label(&self, text: &[u16]) -> String {
         String::from_utf16_lossy(&self.resolve_language_text(text))

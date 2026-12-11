@@ -263,7 +263,7 @@ impl LoggingHost<'_> {
         if outcome.is_some_and(|outcome| !outcome.done) { return Ok(NativeReturn::Retry); }
         if index == 281 {
             let offset = vm.program().map(|program|
-                (vm.stack_pointer() as u32).wrapping_sub(program.data.len() as u32))
+                (vm.stack_pointer() as u32).wrapping_sub(program.data().len() as u32))
                 .ok_or(cs2_script::ScriptError::NoProgram)?;
             let code = commands.debug.ok_or_else(no_commands)?[5];
             self.receive_task_command(

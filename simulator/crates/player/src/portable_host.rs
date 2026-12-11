@@ -721,7 +721,11 @@ impl HeadlessPlayer {
         }
         if self.quit_requested() { return Ok(false); }
         self.movie_host.poll()?;
-        self.audio_host.poll()?;
+        if self.frame_in_progress() && !self.data_services.host_pause.paused {
+            // Fresh and host-paused frames poll inside run_frames. An
+            // interrupted phase stays live and still needs completions.
+            self.audio_host.poll()?;
+        }
         let before = self.state.clock.frame;
         let continued = self.frame_in_progress();
         self.run_frames(1, instruction_budget)?;

@@ -26,6 +26,79 @@ pub(crate) mod newton_route_data;
 
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ITEMS: usize = 1_000_000;
+const MAX_CSTL_FRAGMENT_ENDS: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct CstlLookup {
+    columns_by_name: Box<[u32]>,
+    record_ordinals: Box<[u32]>,
+    fragment_rows: Box<[u32]>,
+    fragment_cells: Box<[std::ops::Range<u32>]>,
+    fragment_ends: Box<[u32]>,
+}
+
+impl CstlLookup {
+    pub(super) fn new(table: &CstlTable, document: Option<&CstDocument>) -> Self {
+        let mut columns_by_name: Vec<_> = (0..table.languages.len() as u32).collect();
+        columns_by_name.sort_unstable_by(|&left, &right| {
+            table.languages[left as usize].cmp(&table.languages[right as usize])
+        });
+        let mut lookup = Self { columns_by_name: columns_by_name.into_boxed_slice(), ..Self::default() };
+        let Some(document) = document else { return lookup; };
+        let mut record_ordinals = vec![0; document.records.len()];
+        let mut fragment_rows = vec![u32::MAX; table.messages.len().min(document.inputs.len())];
+        let mut fragment_cells = Vec::new();
+        let mut fragment_ends = Vec::new();
+        for (input, (range, row)) in document.inputs.iter().zip(&table.messages).enumerate() {
+            let mut ordinal = 0;
+            for (slot, record) in record_ordinals[range.clone()].iter_mut().zip(&document.records[range.clone()]) {
+                if record.kind == 0x20 {
+                    *slot = ordinal;
+                    ordinal += 1;
+                }
+            }
+            // Bound the extra table for large inputs and use the original
+            // split for any row whose maximum footprint exceeds the space.
+            let remaining = MAX_CSTL_FRAGMENT_ENDS - fragment_ends.len();
+            if ordinal == 0 || row.len().checked_mul(ordinal as usize).is_none_or(|count| count > remaining) {
+                continue;
+            }
+            fragment_rows[input] = fragment_cells.len() as u32;
+            for message in row {
+                let start = fragment_ends.len() as u32;
+                fragment_ends.extend(message.content.match_indices('\u{1f}').map(|(end, _)| end as u32)
+                    .chain(std::iter::once(message.content.len() as u32)).take(ordinal as usize));
+                fragment_cells.push(start..fragment_ends.len() as u32);
+            }
+        }
+        lookup.record_ordinals = record_ordinals.into_boxed_slice();
+        lookup.fragment_rows = fragment_rows.into_boxed_slice();
+        lookup.fragment_cells = fragment_cells.into_boxed_slice();
+        lookup.fragment_ends = fragment_ends.into_boxed_slice();
+        lookup
+    }
+
+    pub(super) fn column(&self, table: &CstlTable, language: &[u8]) -> Option<usize> {
+        let index = self.columns_by_name.binary_search_by(|&column| {
+            table.languages[column as usize].as_bytes().cmp(language)
+        }).ok()?;
+        Some(self.columns_by_name[index] as usize)
+    }
+
+    fn body<'a>(&self, content: &'a str, input: usize, column: usize, record: usize) -> Option<&'a str> {
+        let ordinal = *self.record_ordinals.get(record)? as usize;
+        let row = *self.fragment_rows.get(input)?;
+        if row == u32::MAX {
+            return content.split('\u{1f}').nth(ordinal);
+        }
+        let cell = self.fragment_cells.get(row as usize + column)?;
+        let ends = self.fragment_ends.get(cell.start as usize..cell.end as usize)?;
+        let end = *ends.get(ordinal)? as usize;
+        let start = if ordinal == 0 { 0 } else { ends[ordinal - 1] as usize + 1 };
+        content.get(start..end)
+    }
+}
+
 pub(super) const NEWTON_PE: &str = ReviewedEngine::Newton.sha256();
 pub(super) const NEWTON_LOCALIZED_PE: &str = ReviewedEngine::NewtonLocalized.sha256();
 const MAX_BODY_SOURCES: usize = 64;
@@ -1008,12 +1081,12 @@ pub(super) fn rebellions_gbk_member_digest(name: &str) -> Option<&'static str> {
     Some(REBELLIONS_GBK_SCENES[index].1)
 }
 
-fn verified_gbk_scene(root: &Path, resource: &SourcedResource) -> bool {
+fn gbk_scene_digest(root: &Path, resource: &SourcedResource) -> Option<&'static str> {
     let relative_matches = |path: &Path, expected: &str| {
         path.strip_prefix(root).ok().is_some_and(|relative|
             relative.to_string_lossy().replace('\\', "/").eq_ignore_ascii_case(expected))
     };
-    let digest = match &resource.source.location {
+    Some(match &resource.source.location {
         ResourceLocation::Archive { path, .. } if relative_matches(path, "update03.int")
             && resource.source.name.eq_ignore_ascii_case("prologue.cst") =>
             "4f713b09acbe41fd0d19e072eb3d5f89d3ee34854904aa8300640f0ba00e05e8",
@@ -1032,9 +1105,13 @@ fn verified_gbk_scene(root: &Path, resource: &SourcedResource) -> bool {
         ResourceLocation::Archive { path, .. } if relative_matches(path, "update05.int")
             && resource.source.name.eq_ignore_ascii_case("common01.cst") =>
             "80bf853d65d55a8683c3860ab4453973404da781bcca092589a8283d22fa4ac1",
-        _ => return false,
-    };
-    sha256(&resource.bytes) == digest
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+fn verified_gbk_scene(root: &Path, resource: &SourcedResource) -> bool {
+    gbk_scene_digest(root, resource).is_some_and(|digest| sha256(&resource.bytes) == digest)
 }
 
 fn require_gbk_records(document: &CstDocument) -> Result<()> {
@@ -1054,7 +1131,7 @@ fn has_archive_gbk_dialogue(document: &CstDocument) -> bool {
     }) && require_gbk_records(document).is_ok()
 }
 
-fn cst_outer_length_valid(bytes: &[u8]) -> bool {
+pub(super) fn cst_outer_length_valid(bytes: &[u8]) -> bool {
     let Some(length) = bytes.get(8..16) else { return false; };
     let packed = u32::from_le_bytes(length[..4].try_into().unwrap()) as usize;
     let plain = u32::from_le_bytes(length[4..].try_into().unwrap()) as usize;
@@ -1074,6 +1151,7 @@ fn is_root_scene_archive(root: &Path, resource: &SourcedResource) -> bool {
         if path.strip_prefix(root).is_ok_and(|relative| relative.as_os_str().eq_ignore_ascii_case("scene.int")))
 }
 
+#[cfg(test)]
 fn verified_rebellions_scene(root: &Path, resource: &SourcedResource) -> bool {
     is_root_scene_archive(root, resource)
         && rebellions_gbk_member_digest(&resource.source.name)
@@ -1380,7 +1458,7 @@ fn repair_scene_commands(document: &mut CstDocument, repairs: &[CstCommandRepair
 }
 
 impl LoggingHost<'_> {
-    fn cst_source_probe(&self, resource: &SourcedResource) -> Option<CstSourceProbe> {
+    fn cst_source_probe(&self, resource: &SourcedResource, matches_digest: impl Fn(&str) -> bool) -> Option<CstSourceProbe> {
         let root = self.resources.root();
         if self.data_services.has_loose_gbk_text()
             && matches!(self.css_task_sha().and_then(ReviewedEngine::from_sha256), Some(ReviewedEngine::Newton | ReviewedEngine::NewtonLocalized))
@@ -1388,13 +1466,13 @@ impl LoggingHost<'_> {
             && (member.eq_ignore_ascii_case("com_001A.cst")
                 || member.eq_ignore_ascii_case("com_001B.cst"))
             && newton_loose_scene(root, resource)
-            && verified_gbk_scene(root, resource)
+            && gbk_scene_digest(root, resource).is_some_and(&matches_digest)
         {
             if member.eq_ignore_ascii_case("com_001A.cst") {
                 return Some(CstSourceProbe::Newton16);
             }
             if member.eq_ignore_ascii_case("com_001B.cst")
-                && sha256(&resource.bytes) == newton_route_data::SECOND_SHA256
+                && matches_digest(newton_route_data::SECOND_SHA256)
             {
                 return Some(CstSourceProbe::Newton16B);
             }
@@ -1402,7 +1480,7 @@ impl LoggingHost<'_> {
         if ReviewedEngine::Tsunaban.matches(self.css_task_sha())
             && matches!(&resource.source.location, ResourceLocation::File { path }
                 if path.strip_prefix(root).is_ok_and(|path| path == Path::new("scene").join("c01_01.cst")))
-            && sha256(&resource.bytes) == "942ca2dbd98382b7196ba97f8b38709d672ce5d9c97d62068a9e3b423dafdee2"
+            && matches_digest("942ca2dbd98382b7196ba97f8b38709d672ce5d9c97d62068a9e3b423dafdee2")
         {
             return Some(CstSourceProbe::Eye08);
         }
@@ -1412,13 +1490,13 @@ impl LoggingHost<'_> {
         if ReviewedEngine::GrisaiaFruit.matches(self.css_task_sha())
             && archive.eq_ignore_ascii_case("UPDATE01.INT")
             && resource.source.name.eq_ignore_ascii_case("op.cst")
-            && sha256(&resource.bytes) == story_trace_14::OP_CST
+            && matches_digest(story_trace_14::OP_CST)
         {
             return Some(CstSourceProbe::Grisaia14);
         }
         if archive.eq_ignore_ascii_case("update05.int")
             && resource.source.name.eq_ignore_ascii_case("common00.cst")
-            && verified_gbk_scene(root, resource)
+            && gbk_scene_digest(root, resource).is_some_and(&matches_digest)
             && self.verified_sudden_sound_loop_source().unwrap_or(false)
         {
             return Some(CstSourceProbe::Sudden19);
@@ -1426,7 +1504,7 @@ impl LoggingHost<'_> {
         if ReviewedEngine::Campanella.matches(self.css_task_sha())
             && archive.eq_ignore_ascii_case("update00.int")
             && resource.source.name.eq_ignore_ascii_case("0001_00.cst")
-            && sha256(&resource.bytes) == story_trace_18::LOCALIZED_CST
+            && matches_digest(story_trace_18::LOCALIZED_CST)
         {
             return Some(CstSourceProbe::CampanellaLocalized);
         }
@@ -1435,7 +1513,7 @@ impl LoggingHost<'_> {
         }
         if ReviewedEngine::Djibril.matches(self.css_task_sha())
             && resource.source.name.eq_ignore_ascii_case("OP01.cst")
-            && sha256(&resource.bytes) == story_trace_10::CST
+            && matches_digest(story_trace_10::CST)
         {
             return Some(CstSourceProbe::Djibril10);
         }
@@ -1449,29 +1527,29 @@ impl LoggingHost<'_> {
             if let Some((_, digest, probe)) = pinned_scenes.into_iter()
                 .find(|(name, _, _)| resource.source.name.eq_ignore_ascii_case(name))
             {
-                return (sha256(&resource.bytes) == digest).then_some(probe);
+                return matches_digest(digest).then_some(probe);
             }
         }
         if resource.source.name.eq_ignore_ascii_case("00_01.cst")
-            && sha256(&resource.bytes) == "306ac319a2eb7589dba849bd5391ae0d189f3d851bdeb775288156a3f6f163c5"
+            && matches_digest("306ac319a2eb7589dba849bd5391ae0d189f3d851bdeb775288156a3f6f163c5")
             && self.verified_utate_sound_loop_source().unwrap_or(false)
         {
             return Some(CstSourceProbe::Utate05);
         }
         if ReviewedEngine::Campanella.matches(self.css_task_sha())
             && resource.source.name.eq_ignore_ascii_case("0001_00.cst")
-            && sha256(&resource.bytes) == story_trace_18::CST
+            && matches_digest(story_trace_18::CST)
         {
             return Some(CstSourceProbe::Campanella);
         }
-        if let Some(probe) = crate::story_semantics::legacy_story_wait::cst_probe_04_06(
+        if let Some(probe) = crate::story_semantics::cst_probe_04_06(
             self.css_task_sha(), &resource.source.name, &resource.bytes,
         ) {
             return Some(probe);
         }
         if ReviewedEngine::Hatsumira.matches(self.css_task_sha())
             && resource.source.name.eq_ignore_ascii_case("op001.cst")
-            && sha256(&resource.bytes) == story_trace_12::CST
+            && matches_digest(story_trace_12::CST)
         {
             return Some(CstSourceProbe::Hatsumira12);
         }
@@ -1479,50 +1557,48 @@ impl LoggingHost<'_> {
             && matches!(&resource.source.location, ResourceLocation::Archive { path, .. }
                 if path.strip_prefix(root).ok().is_some_and(|relative| relative == Path::new("scene.int")))
             && resource.source.name.eq_ignore_ascii_case("OPMOVIE_END.cst")
-            && sha256(&resource.bytes) == story_trace_12::POST_OP_CST
+            && matches_digest(story_trace_12::POST_OP_CST)
         {
             return Some(CstSourceProbe::Hatsumira12PostOp);
         }
         if ReviewedEngine::GrisaiaEden.matches(self.css_task_sha())
             && resource.source.name.eq_ignore_ascii_case("BLAOP1_END.cst")
-            && sha256(&resource.bytes) == "c09bcb90152977cd9d21b68ec019d627ccc80136036503a5ce376a2ae6020561"
+            && matches_digest("c09bcb90152977cd9d21b68ec019d627ccc80136036503a5ce376a2ae6020561")
         {
             Some(CstSourceProbe::Eden)
         } else if ReviewedEngine::KanmiPacked.matches(self.data_services.particle_message_pe_sha256)
             && resource.source.name.eq_ignore_ascii_case("sc01.cst")
-            && sha256(&resource.bytes) == "7c0d796d069db416291effc217aa3664ba449f23ce43b88a11a5d13cfff1a55e"
+            && matches_digest("7c0d796d069db416291effc217aa3664ba449f23ce43b88a11a5d13cfff1a55e")
         {
             Some(CstSourceProbe::Kanmi)
         } else if ReviewedEngine::KanmiPacked.matches(self.data_services.particle_message_pe_sha256)
             && matches!(&resource.source.location, ResourceLocation::Archive { path, .. }
                 if path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("scene.int")))
             && resource.source.name.eq_ignore_ascii_case("sc02.cst")
-            && sha256(&resource.bytes) == "8284a2ad28f30b0f82008ae443b7dea6f811427d8c2f3d5314d6467e89364b10"
+            && matches_digest("8284a2ad28f30b0f82008ae443b7dea6f811427d8c2f3d5314d6467e89364b10")
         {
             Some(CstSourceProbe::KanmiSc02)
         } else if ReviewedEngine::KanmiPacked.matches(self.data_services.particle_message_pe_sha256)
             && matches!(&resource.source.location, ResourceLocation::Archive { path, .. }
                 if path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("scene.int")))
             && resource.source.name.eq_ignore_ascii_case("sc03.cst")
-            && sha256(&resource.bytes) == "68952bbbf0273ba4f1a1d7b77a38304fa65ce71a536d33d140393c22a996c209"
+            && matches_digest("68952bbbf0273ba4f1a1d7b77a38304fa65ce71a536d33d140393c22a996c209")
         {
             Some(CstSourceProbe::KanmiSc03)
         } else if ReviewedEngine::Radio.matches(self.css_task_sha())
             && resource.source.name.eq_ignore_ascii_case("00_001.cst")
-            && sha256(&resource.bytes) == "9e4efc626b072ff3de336665e3f23bb993e9da4f79f9a59e5bee5ba183b8fe78"
+            && matches_digest("9e4efc626b072ff3de336665e3f23bb993e9da4f79f9a59e5bee5ba183b8fe78")
         {
             Some(CstSourceProbe::August)
         } else if ReviewedEngine::Kamikaze.matches(self.css_task_sha())
             && resource.source.name.eq_ignore_ascii_case("com01.cst")
-            && sha256(&resource.bytes) == "bccd3463db8d0f173101609a1ad6e57f4edc5d7f2c084763a17826863d8ce086"
+            && matches_digest("bccd3463db8d0f173101609a1ad6e57f4edc5d7f2c084763a17826863d8ce086")
         {
             Some(CstSourceProbe::Kamikaze)
         } else if resource.source.name.as_bytes().get(..2).is_some_and(|head| head.eq_ignore_ascii_case(b"A_"))
-            && verified_rebellions_scene(root, resource)
-            && self.resources.resolve_plain_file("REBELLIONS.exe").ok().flatten()
-                .filter(|candidate| candidate.size == 4_350_976)
-                .and_then(|candidate| self.resources.read_candidate_bounded(candidate, 4_350_976).ok().flatten())
-                .is_some_and(|bytes| ReviewedEngine::Rebellions.matches_sha256(sha256(&bytes)))
+            && is_root_scene_archive(root, resource)
+            && rebellions_gbk_member_digest(&resource.source.name).is_some_and(&matches_digest)
+            && self.matches_rebellions_executable()
         {
             if resource.source.name.eq_ignore_ascii_case("A_01_01.cst") {
                 Some(CstSourceProbe::Rebellions)
@@ -1635,18 +1711,16 @@ impl LoggingHost<'_> {
         let context = self.storage.cst_contexts.get(&handle)
             .ok_or_else(|| native_state_error("native 1064 invalid/wrong-type CST context"))?;
         let target = read_u32(args, 4)?;
-        match vm.read(target, 1) {
+        match vm.read_u8(target) {
             Err(ScriptError::MemoryOutOfBounds { .. }) => return Ok(NativeReturn::Value(0)),
             other => { other?; }
         }
         let ordinal = read_u32(args, 8)?;
-        let language = formatted(vm, read_u32(args, 12)?, 64)?;
+        let mut language_buffer = [0; 64];
+        let language = formatted(vm, read_u32(args, 12)?, &mut language_buffer)?;
         vm.write(target, &[0])?;
         self.data_services.cst_text_origins.invalidate_returned(self.execution.current_task_id, target);
-        let Some(table) = context.localization.as_ref().filter(|_|
-            context.languages.binary_search_by(|name| name.as_slice().cmp(language.as_slice())).is_ok())
-        else { return Ok(NativeReturn::Value(0)); };
-        let Some(column) = table.languages.iter().position(|name| name.as_bytes() == language)
+        let Some((table, column)) = context.localization_column(language)
         else { return Ok(NativeReturn::Value(0)); };
         let count = context.document.as_ref().map_or(0, |document| document.inputs.len() as u32);
         let input = count.wrapping_sub(1).wrapping_add(ordinal);
@@ -1735,11 +1809,13 @@ impl LoggingHost<'_> {
     }
 
     pub(super) fn load_cst_context(&mut self, handle: u32, address: u32, vm: &Vm) -> Result<NativeReturn> {
-        let name = formatted(vm, address, 260)?;
-        let Some((resolved, resource)) = self.cst_resource_with_source(b"scene", &name)? else {
+        let mut name_buffer = [0; 260];
+        let name = formatted(vm, address, &mut name_buffer)?;
+        let Some((resolved, resource, validated)) = self.cst_resource_with_document(b"scene", name)? else {
             return Ok(NativeReturn::Value(0));
         };
         let bytes = &resource.bytes;
+        let resource_digest = std::cell::LazyCell::new(|| sha256(bytes));
         if bytes.is_empty() { return Ok(NativeReturn::Value(0)); }
         let signature = bytes.get(..8) == Some(b"CatScene");
         let valid_length = signature && cst_outer_length_valid(bytes);
@@ -1748,8 +1824,13 @@ impl LoggingHost<'_> {
         let mut encoding = self.execution.text_encoding;
         let mut command_repairs = Vec::new();
         let loaded = if signature && valid_length {
-            let mut document = measure_host_operation(HostPhase::ScriptParse, || CstDocument::parse(bytes))?;
-            repair_routed_scene_text(self.resources, &resource, &mut document);
+            let mut document = if let Some(document) = validated {
+                document
+            } else {
+                let mut document = measure_host_operation(HostPhase::ScriptParse, || CstDocument::parse(bytes))?;
+                repair_routed_scene_text(self.resources, &resource, &mut document);
+                document
+            };
             for (group, record) in repair_cg_blend_selectors(&mut document) {
                 self.observation.events.push(LogicEvent {
                     frame: self.observation.frame,
@@ -1773,7 +1854,9 @@ impl LoggingHost<'_> {
                     detail: format!("handle={handle} scene={:?} groups={restored:?}", resource.source.name),
                 });
             }
-            let source_encoding = self.cst_scene_encoding_override_with_document(&resource, Some(&document));
+            let source_encoding = self.cst_scene_encoding_override_with_identity(
+                &resource, Some(&document), |expected| *resource_digest == expected,
+            );
             if let Some(source_encoding) = source_encoding {
                 if source_encoding == ScriptTextEncoding::Gbk {
                     require_gbk_records(&document)?;
@@ -1796,7 +1879,7 @@ impl LoggingHost<'_> {
         // their evidence checks identical with diagnostics enabled or disabled.
         let diagnostics = self.data_services.story_trace;
         let probe = (signature && success)
-            .then(|| self.cst_source_probe(&resource)).flatten();
+            .then(|| self.cst_source_probe(&resource, |expected| *resource_digest == expected)).flatten();
         let happiness_probe = probe.and_then(CstSourceProbe::happiness_scene).is_some();
         let operation = success.then(|| cst_load_operation(vm)).flatten();
         let mut happiness_return = None;
@@ -1820,12 +1903,12 @@ impl LoggingHost<'_> {
             let caller = self.execution.current_task_id;
             // The helper owns a separate load while the outer scene is inactive.
             if happiness_member == Some("sub_getatt.cst")
-                && sha256(bytes) == "9cc32f979688a24b5c5ea1230e334d1b265b26856d0d798424c0b826f3062666"
                 && returned.is_none()
                 && let Some(outer) = old_probe
                 && Some(outer.load_id) == old_id
                 && let Some(outer_scene) = outer.probe.happiness_scene()
                 && let Some(context) = self.storage.cst_contexts.get(&handle).filter(|c| c.story.is_scene(outer_scene))
+                && *resource_digest == "9cc32f979688a24b5c5ea1230e334d1b265b26856d0d798424c0b826f3062666"
             {
                 let load_id = outer.load_id;
                 origins.happiness_cst_calls.insert(handle, HappinessCstCall {
@@ -1858,9 +1941,11 @@ impl LoggingHost<'_> {
                     context.encoding = encoding;
                 }
             }
-            context.localization = None;
+            context.set_localization(None);
         }
-        let neko_source = self.verified_neko_cstl();
+        let neko_source = success
+            && (diagnostics || matches!(&resource.source.location, ResourceLocation::Archive { .. }))
+            && self.verified_neko_cstl();
         let neko_archive = match &resource.source.location {
             ResourceLocation::Archive { path, .. } if neko_source => path.file_name().and_then(|name| name.to_str()),
             _ => None,
@@ -1876,52 +1961,48 @@ impl LoggingHost<'_> {
         }
         adjacent.push_str(".cstl");
         if let Some((SourcedResource { bytes, source }, table)) = self.cst_read_localization(&adjacent)? {
-            if success && (neko_source || happiness_probe) {
+            if success && (neko_main.is_some() || diagnostics && (neko_source || happiness_probe)) {
                 let origin = match &source.location {
                     ResourceLocation::File { .. } => source.name.replace('\\', "/"),
                     ResourceLocation::Archive { path, .. } => format!("{}::{}",
                         path.file_name().unwrap_or(path.as_os_str()).to_string_lossy(), source.name),
                 };
-                let digest = sha256(&bytes);
-                if neko_source {
-                    neko_main_table = neko_main.is_some_and(|(archive, member, _, expected)|
-                        origin.eq_ignore_ascii_case(&format!("{archive}::{member}l")) && digest == expected);
-                }
+                let digest = std::cell::LazyCell::new(|| sha256(&bytes));
+                neko_main_table = neko_main.is_some_and(|(archive, member, _, expected)|
+                    origin.eq_ignore_ascii_case(&format!("{archive}::{member}l")) && *digest == expected);
                 if diagnostics {
                     self.observation.events.push(LogicEvent {
                         frame: self.observation.frame,
                         kind: if happiness_probe { "happiness-cstl-load" } else { "neko-cstl-load" }.into(),
-                        detail: format!("handle={handle} requested={adjacent:?} source={origin:?} sha256={digest} columns={:?}",
-                            table.languages),
+                        detail: format!("handle={handle} requested={adjacent:?} source={origin:?} sha256={} columns={:?}",
+                            *digest, table.languages),
                     });
                 }
             }
-            self.storage.cst_contexts.get_mut(&handle).unwrap().localization = Some(table);
+            self.storage.cst_contexts.get_mut(&handle)
+                .ok_or_else(|| native_state_error("CST context handle is invalid"))?
+                .set_localization(Some(table));
         }
         if signature {
             let mut loaded_at = self.observation.frame;
             let previous_neko = self.data_services.cst_text_origins.neko_scene_loads.remove(&handle);
             if success {
-                if ReviewedEngine::Campanella.matches(self.css_task_sha())
+                if diagnostics && ReviewedEngine::Campanella.matches(self.css_task_sha())
                     && resource.source.name.eq_ignore_ascii_case("0001_00.cst")
                     && matches!(&resource.source.location, ResourceLocation::Archive { path, .. }
                         if path.strip_prefix(self.resources.root()).is_ok_and(|relative|
                             relative.as_os_str().eq_ignore_ascii_case("update00.int")))
                 {
-                    let digest = sha256(bytes);
-                    if diagnostics {
-                        self.observation.events.push(LogicEvent {
-                            frame: self.observation.frame,
-                            kind: "campanella-cn-cst-load".into(),
-                            detail: format!("handle={handle} source=update00.int::0001_00.cst sha256={digest}"),
-                        });
-                    }
+                    let digest = &*resource_digest;
+                    self.observation.events.push(LogicEvent {
+                        frame: self.observation.frame,
+                        kind: "campanella-cn-cst-load".into(),
+                        detail: format!("handle={handle} source=update00.int::0001_00.cst sha256={digest}"),
+                    });
                 }
-                let neko_origin = neko_resource.map(|(archive, member, expected, _)|
-                    (archive, member, expected, sha256(&resource.bytes)));
-                let pinned_member = neko_origin.as_ref()
-                    .filter(|(_, _, expected, actual)| neko_main_table && actual == expected)
-                    .map(|&(_, member, _, _)| member);
+                let pinned_member = neko_resource
+                    .filter(|(_, _, expected, _)| neko_main_table && *resource_digest == *expected)
+                    .map(|(_, member, _, _)| member);
                 let neko_operation = operation.filter(|_| {
                     neko_archive.is_some_and(|archive| archive.eq_ignore_ascii_case("scene.int"))
                         || neko_resource.is_some()
@@ -1936,16 +2017,15 @@ impl LoggingHost<'_> {
                 let preserved = pinned_member.and_then(|member| {
                     previous_neko.and_then(|scene| scene.resume(member, neko_operation, self.observation.frame))
                 });
-                if preserved.is_none()
-                    && let Some((_, member, _, digest)) = &neko_origin
-                    && *member != "01.cst"
+                if diagnostics && preserved.is_none()
+                    && let Some((_, member, _, _)) = neko_resource
+                    && member != "01.cst"
                 {
-                    if diagnostics {
-                        self.observation.events.push(LogicEvent {
-                            frame: self.observation.frame, kind: "neko-boundary-load".into(),
-                            detail: format!("handle={handle} member={member} sha256={digest}"),
-                        });
-                    }
+                    let digest = &*resource_digest;
+                    self.observation.events.push(LogicEvent {
+                        frame: self.observation.frame, kind: "neko-boundary-load".into(),
+                        detail: format!("handle={handle} member={member} sha256={digest}"),
+                    });
                 }
                 let (load_id, source_loaded_at) = happiness_return.as_ref()
                     .map(|returned| (returned.outer.load_id, returned.loaded_at))
@@ -1959,7 +2039,7 @@ impl LoggingHost<'_> {
                 } else if let Some((scene, name, digest)) = previous_neko
                     .and_then(|scene| scene.helper_step(neko_operation, self.observation.frame))
                     && resource.source.name.eq_ignore_ascii_case(name)
-                    && sha256(&resource.bytes) == digest
+                    && *resource_digest == digest
                 {
                     // The helper documents keep their own read IDs through the nested call.
                     origins.neko_scene_loads.insert(handle, scene);
@@ -1992,18 +2072,16 @@ impl LoggingHost<'_> {
                         probe, load_id, records: Vec::new(),
                     });
                 }
-                if matches!(probe, Some(CstSourceProbe::KanmiSc02 | CstSourceProbe::KanmiSc03)) {
-                    let digest = sha256(&resource.bytes);
+                if diagnostics && matches!(probe, Some(CstSourceProbe::KanmiSc02 | CstSourceProbe::KanmiSc03)) {
+                    let digest = &*resource_digest;
                     let scene = if probe == Some(CstSourceProbe::KanmiSc02) { "sc02" } else { "sc03" };
-                    if diagnostics {
-                        self.observation.events.push(LogicEvent {
-                            frame: self.observation.frame,
-                            kind: "kanmi-scene-load".into(),
-                            detail: format!("handle={handle} load_id={load_id} scene={scene} sha256={digest}"),
-                        });
-                    }
+                    self.observation.events.push(LogicEvent {
+                        frame: self.observation.frame,
+                        kind: "kanmi-scene-load".into(),
+                        detail: format!("handle={handle} load_id={load_id} scene={scene} sha256={digest}"),
+                    });
                 }
-                if self.data_services.story_trace
+                if diagnostics
                     && ReviewedEngine::KanmiPacked.matches(self.data_services.particle_message_pe_sha256)
                     && matches!(&resource.source.location, ResourceLocation::Archive { path, .. }
                         if path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("scene.int")))
@@ -2014,37 +2092,32 @@ impl LoggingHost<'_> {
                         "sc02_02.cst" => Some("57471b4c2cbafeeaf7d2e02bc7a2a5bf1685ace512636e77baea973523b2fd87"),
                         _ => None,
                     };
-                    if let Some(digest) = digest.filter(|digest| sha256(&resource.bytes) == *digest) {
+                    if let Some(digest) = digest.filter(|digest| *resource_digest == *digest) {
                         let scene = member.trim_end_matches(".cst");
-                        if diagnostics {
-                            self.observation.events.push(LogicEvent {
-                                frame: self.observation.frame, kind: "kanmi-op-branch-load".into(),
-                                detail: format!("scene={scene} handle={handle} load_id={load_id} sha256={digest}"),
-                            });
-                        }
+                        self.observation.events.push(LogicEvent {
+                            frame: self.observation.frame, kind: "kanmi-op-branch-load".into(),
+                            detail: format!("scene={scene} handle={handle} load_id={load_id} sha256={digest}"),
+                        });
                     }
                 }
-                if matches!(probe, Some(CstSourceProbe::RebellionsSecond | CstSourceProbe::RebellionsThird | CstSourceProbe::RebellionsLater)) {
-                    let digest = sha256(bytes);
+                if diagnostics && matches!(probe, Some(CstSourceProbe::RebellionsSecond | CstSourceProbe::RebellionsThird | CstSourceProbe::RebellionsLater)) {
+                    let digest = &*resource_digest;
                     let member = &resource.source.name;
                     let scene = member.get(..member.len().saturating_sub(4))
                         .unwrap_or_default().to_ascii_uppercase();
-                    if diagnostics {
-                        self.observation.events.push(LogicEvent {
-                            frame: self.observation.frame,
-                            kind: "rebellions-scene-load".into(),
-                            detail: format!("handle={handle} load_id={load_id} scene={scene} sha256={digest}"),
-                        });
-                    }
+                    self.observation.events.push(LogicEvent {
+                        frame: self.observation.frame,
+                        kind: "rebellions-scene-load".into(),
+                        detail: format!("handle={handle} load_id={load_id} scene={scene} sha256={digest}"),
+                    });
                 }
-                if let Some((archive, member, _, digest)) = neko_origin.filter(|_| neko_main.is_some()) {
-                    if diagnostics {
-                        self.observation.events.push(LogicEvent {
-                            frame: self.observation.frame,
-                            kind: "neko-cst-origin".into(),
-                            detail: format!("handle={handle} load_id={load_id} source=\"{archive}::{member}\" sha256={digest}"),
-                        });
-                    }
+                if diagnostics && let Some((archive, member, _, _)) = neko_main {
+                    let digest = &*resource_digest;
+                    self.observation.events.push(LogicEvent {
+                        frame: self.observation.frame,
+                        kind: "neko-cst-origin".into(),
+                        detail: format!("handle={handle} load_id={load_id} source=\"{archive}::{member}\" sha256={digest}"),
+                    });
                     if diagnostics {
                         self.observation.events.push(LogicEvent {
                             frame: self.observation.frame,
@@ -2059,7 +2132,7 @@ impl LoggingHost<'_> {
             context.story = if success {
                 // Re-probe the wait marker. A verified reload keeps the birth frame of the
                 // body load, which may already have supplied text before the helper ran.
-                super::story_semantics::CstStoryPosition::loaded(&name, loaded_at)
+                super::story_semantics::CstStoryPosition::loaded(name, loaded_at)
             } else {
                 Default::default()
             };
@@ -2076,7 +2149,7 @@ impl LoggingHost<'_> {
         let target = read_u32(args, 4)?;
         // Ordinary start rejection returns zero without touching the buffer;
         // shared storage lock failures remain real diagnostics.
-        match vm.read(target, 1) {
+        match vm.read_u8(target) {
             Err(ScriptError::MemoryOutOfBounds { .. }) => return Ok(NativeReturn::Value(0)),
             other => { other?; }
         }
@@ -2087,93 +2160,90 @@ impl LoggingHost<'_> {
         else { return Ok(NativeReturn::Value(0)); };
         let Some(record) = usize::try_from(ordinal).ok().and_then(|ordinal| records.get(ordinal))
         else { return Ok(NativeReturn::Value(0)); };
+        let absolute_record = document.inputs[input as usize].start + ordinal as usize;
+        let mut language_buffer = [0; 64];
         let language = if matches!(index, 1033 | 1038) {
-            Some(formatted(vm, read_u32(args, 16)?, 64)?)
+            Some(formatted(vm, read_u32(args, 16)?, &mut language_buffer)?)
         } else { None };
-        let bound = language.as_deref().and_then(|language| {
-            if context.languages.binary_search_by(|name| name.as_slice().cmp(language)).is_err() {
-                return None;
-            }
-            let table = context.localization.as_ref()?;
-            let column = table.languages.iter().position(|name| name.as_bytes() == language)?;
-            Some((table, column))
-        });
+        let bound = language.and_then(|language| context.localization_column(language));
         let localized = bound.filter(|_| matches!(record.kind, 0x20 | 0x21));
         let codec = if localized.is_some() || matches!(index, 1037 | 1038) {
             ScriptTextEncoding::Utf8
         } else {
             context.encoding
         };
-        let text = if let Some((table, column)) = localized {
+        let text: Cow<'_, [u8]> = if let Some((table, column)) = localized {
             let message = table.messages.get(input as usize).and_then(|row| row.get(column));
             if record.kind == 0x21 {
-                message.map_or(&b""[..], |message| message.name.as_bytes()).to_vec()
+                message.map_or(&b""[..], |message| message.name.as_bytes()).into()
             } else {
-                let fragment = records[..ordinal as usize].iter().filter(|r| r.kind == 0x20).count();
-                message.and_then(|message| message.content.split('\u{1f}').nth(fragment))
-                    .unwrap_or("").as_bytes().to_vec()
+                message.and_then(|message| context.localization_lookup.body(&message.content, input as usize, column, absolute_record))
+                    .unwrap_or("").as_bytes().into()
             }
         } else if matches!(index, 1037 | 1038) {
-            if matches!(record.kind, 0x20 | 0x21) {
-                let (text, bad_at) = context.encoding.decode_message(trim_nul(&record.text));
+            let text = if matches!(record.kind, 0x20 | 0x21) {
+                let (text, bad_at) = context.encoding.decode_message_cow(trim_nul(&record.text));
                 if let Some(bad_at) = bad_at {
                     self.data_services.note_text_decode(self.observation.events, self.observation.frame, format!(
                         "CST scene={:?} native={index} input={input} record={ordinal} codec={:?} bad_at={bad_at}",
                         context.story.scene_name(), context.encoding,
                     ));
                 }
-                text.into_bytes()
+                text
             } else {
-                context.encoding.decode(&record.text).into_bytes()
+                context.encoding.decode_cow(&record.text)
+            };
+            match text {
+                Cow::Borrowed(text) => Cow::Borrowed(text.as_bytes()),
+                Cow::Owned(text) => Cow::Owned(text.into_bytes()),
             }
-        } else { record.text.clone() };
+        } else { record.text.as_slice().into() };
         let text = trim_nul(&text);
         write_kcs_terminated(vm, target, text, 1)?;
         if self.data_services.story_trace && index == 327 && record.kind == 0x30 {
-            let absolute = document.inputs[input as usize].start + ordinal as usize;
-            if context.command_repairs.contains(&absolute) {
+            if context.command_repairs.contains(&absolute_record) {
                 let scene = context.story.scene_name();
                 self.observation.events.push(LogicEvent { frame: self.observation.frame, kind: "cst-command-compat-read".into(),
-                    detail: format!("scene={scene} handle={handle} group={input} record={absolute} native={index} ordinal={ordinal} command={:?}",
+                    detail: format!("scene={scene} handle={handle} group={input} record={absolute_record} native={index} ordinal={ordinal} command={:?}",
                         String::from_utf8_lossy(text)),
                 });
             }
         }
-        let trace_neko_group = (0..=2).contains(&input)
-            || context.story.is_scene("01") && ((3..=35).contains(&input)
-                || (36..=491).contains(&input) && record.kind == 0x20 && target == 0x00062c6b)
-            || (context.story.is_scene("01_02") || context.story.is_scene("H01") || context.story.is_scene("h01")
-                || context.story.is_scene("02"))
-                && record.kind == 0x20 && target == 0x00062c6b;
-        let trace_happiness_group = (0..=2).contains(&input)
-            && self.data_services.cst_text_origins.source_probes.get(&handle)
-                .and_then(|load| load.probe.happiness_scene()).is_some();
         if self.data_services.story_trace && index == 1038 && matches!(record.kind, 0x20 | 0x21)
-            && (trace_happiness_group || trace_neko_group && self.trace_neko_cstl())
         {
-            let languages = &self.data_services.language.languages;
-            let ui = languages.prefix(0).map(String::from_utf8_lossy);
-            let main = languages.prefix(1).map(String::from_utf8_lossy);
-            let requested = language.as_deref().map(String::from_utf8_lossy);
-            let column = localized.map(|(_, column)| column);
-            let source = if column.is_some() { "cstl" } else { "raw-cst" };
-            self.observation.events.push(LogicEvent {
-                frame: self.observation.frame,
-                kind: if trace_happiness_group { "happiness-cstl-read" } else { "neko-cstl-read" }.into(),
-                detail: format!("handle={handle} input={input} ordinal={ordinal} kind={:#04x} destination={target:#010x} ui={ui:?} main={main:?} requested={requested:?} source={source} column={column:?} bytes={} sha256={}",
-                    record.kind, text.len(), sha256(text)),
-            });
+            let first_group = (0..=2).contains(&input);
+            let traced_body = record.kind == 0x20 && target == 0x00062c6b;
+            let trace_neko_group = first_group
+                || context.story.is_scene("01") && ((3..=35).contains(&input)
+                    || (36..=491).contains(&input) && traced_body)
+                || traced_body && ["01_02", "H01", "h01", "02"].iter().any(|scene| context.story.is_scene(scene));
+            let trace_happiness_group = first_group
+                && self.data_services.cst_text_origins.source_probes.get(&handle)
+                    .and_then(|load| load.probe.happiness_scene()).is_some();
+            if trace_happiness_group || trace_neko_group && self.trace_neko_cstl() {
+                let languages = &self.data_services.language.languages;
+                let ui = languages.prefix(0).map(String::from_utf8_lossy);
+                let main = languages.prefix(1).map(String::from_utf8_lossy);
+                let requested = language.map(String::from_utf8_lossy);
+                let column = localized.map(|(_, column)| column);
+                let source = if column.is_some() { "cstl" } else { "raw-cst" };
+                self.observation.events.push(LogicEvent {
+                    frame: self.observation.frame,
+                    kind: if trace_happiness_group { "happiness-cstl-read" } else { "neko-cstl-read" }.into(),
+                    detail: format!("handle={handle} input={input} ordinal={ordinal} kind={:#04x} destination={target:#010x} ui={ui:?} main={main:?} requested={requested:?} source={source} column={column:?} bytes={} sha256={}",
+                        record.kind, text.len(), sha256(text)),
+                });
+            }
         }
         if matches!(record.kind, 0x20 | 0x21) {
             let main_prefix = self.data_services.language.languages.prefix(1);
             let origins = &mut self.data_services.cst_text_origins;
             let load = origins.body_loads.get(&handle).copied().filter(|_| {
                 record.kind == 0x20 && !body_control_only(text)
-                    && language.as_deref().is_none_or(|requested|
+                    && language.is_none_or(|requested|
                         main_prefix == Some(requested)
                             || (main_prefix.is_none() && requested.is_empty() && localized.is_none()))
             });
-            let absolute_record = document.inputs[input as usize].start + ordinal as usize;
             if record.kind == 0x21 {
                 origins.record_origin(self.execution.current_task_id, target, text, codec, Vec::new(), Some(CstSpeakerOrigin::Record));
             } else if let Some(load_id) = load {
@@ -2254,8 +2324,9 @@ impl LoggingHost<'_> {
             (vm.read_u32(history_address)?, vm.read_u32(position_address)?,
                 Some((history_address, position_address)))
         } else { (0, read_u32(args, 4)?, None) };
-        let config = formatted(vm, read_u32(args, if index == 992 { 12 } else { 8 })?, 1024)?;
-        let strings = self.cst_snapshot_string_ids(&config)?;
+        let mut config_buffer = [0; 1024];
+        let config = formatted(vm, read_u32(args, if index == 992 { 12 } else { 8 })?, &mut config_buffer)?;
+        let strings = self.cst_snapshot_string_ids(config)?;
         if index == 991 {
             self.ensure_fes_settings()
                 .map_err(|_| native_state_error("CST snapshot flag settings are unavailable"))?;
@@ -2352,7 +2423,7 @@ impl LoggingHost<'_> {
 
     pub(super) fn cst_resource(&self, category: &[u8], name: &[u8]) -> Result<Option<(String, Vec<u8>)>> {
         Ok(self.cst_resource_with_source(category, name)?
-            .map(|(name, resource)| (name, resource.bytes)))
+            .map(|(name, resource)| (name, std::sync::Arc::unwrap_or_clone(resource.bytes))))
     }
 
     pub(super) fn cst_scene_encoding_override(&self, resource: &SourcedResource) -> Option<ScriptTextEncoding> {
@@ -2364,6 +2435,16 @@ impl LoggingHost<'_> {
         resource: &SourcedResource,
         document: Option<&CstDocument>,
     ) -> Option<ScriptTextEncoding> {
+        self.cst_scene_encoding_override_with_identity(resource, document,
+            |expected| sha256(&resource.bytes) == expected)
+    }
+
+    fn cst_scene_encoding_override_with_identity(
+        &self,
+        resource: &SourcedResource,
+        document: Option<&CstDocument>,
+        matches_digest: impl FnOnce(&str) -> bool,
+    ) -> Option<ScriptTextEncoding> {
         if let ResourceLocation::Archive { path, .. } = &resource.source.location
             && let Some(encoding) = self.resources.resource_router()
                 .and_then(|router| router.localized_scene_encoding(self.resources, path))
@@ -2374,7 +2455,7 @@ impl LoggingHost<'_> {
             if self.resources.resource_router().is_some_and(|router|
                 router.is_island_chinese_scene(self.resources, path)
                     || router.is_daydream_gbk_scene_archive(self.resources, path)));
-        if gbk_archive || verified_gbk_scene(self.resources.root(), resource) {
+        if gbk_archive || gbk_scene_digest(self.resources.root(), resource).is_some_and(matches_digest) {
             return Some(ScriptTextEncoding::Gbk);
         }
         if let ResourceLocation::Archive { path, .. } = &resource.source.location
@@ -2399,69 +2480,101 @@ impl LoggingHost<'_> {
     }
 
     pub(super) fn cst_resource_with_source(&self, category: &[u8], name: &[u8]) -> Result<Option<(String, SourcedResource)>> {
+        Ok(self.cst_resource_with_document(category, name)?.map(|(name, source, _)| (name, source)))
+    }
+
+    fn cst_resource_with_document(&self, category: &[u8], name: &[u8])
+        -> Result<Option<(String, SourcedResource, Option<CstDocument>)>> {
+        self.cst_resource_with_prepared_document(category, name, &mut [])
+    }
+
+    pub(super) fn cst_resource_with_prepared_document(
+        &self, category: &[u8], name: &[u8], prepared: &mut [Option<super::backlog_native::PreparedScene>],
+    ) -> Result<Option<(String, SourcedResource, Option<CstDocument>)>> {
         let name = ScriptTextEncoding::Cp932.decode(name);
         let candidates = self.resources.category_names(category, &name)
             .map_err(|_| native_state_error("CST resource category resolution failed"))?;
         let scene = category.eq_ignore_ascii_case(b"scene");
         for name in candidates {
             let resource = if scene && self.resources.game_language() == GameLanguage::Automatic {
-                self.cst_automatic_scene(&name)?
+                self.cst_automatic_scene(&name, prepared)?
             } else {
-                self.cst_read_resource(&name, scene)?
+                self.cst_read_resource_with_document(&name, scene, prepared)?
             };
-            if let Some(resource) = resource {
-                return Ok(Some((name, resource)));
+            if let Some((resource, document)) = resource {
+                return Ok(Some((name, resource, document)));
             }
         }
         Ok(None)
     }
 
-    fn cst_automatic_scene(&self, name: &str) -> Result<Option<SourcedResource>> {
+    fn cst_automatic_scene(
+        &self, name: &str, prepared: &mut [Option<super::backlog_native::PreparedScene>],
+    ) -> Result<Option<(SourcedResource, Option<CstDocument>)>> {
         let _timing = measure_host_phase(HostPhase::ScriptRead);
         let mut rejected = None;
-        let scene = self.resources.read_mode_with(name, ResourceMode::LooseFirst, |candidate| {
-            let result = self.cst_read_resolved(name, candidate);
-            match result {
-                Ok(resource) if self.cst_scene_is_usable(&resource) => Some(resource),
-                rejected_result => {
-                    // Preserve the native load/result for a standalone scene with no fallback.
-                    if rejected.is_none() { rejected = Some(rejected_result); }
-                    None
+        let scene = self.resources.read_mode_with_open(name, ResourceMode::LooseFirst, |candidate, metadata, read| {
+            let result = match self.cst_read_resolved_with_document(name, candidate, metadata, &mut *read, prepared) {
+                Ok((resource, document)) => {
+                    if let Ok(document) = self.validate_automatic_scene(&resource, document) {
+                        return Some((resource, document));
+                    }
+                    Ok((resource, None))
                 }
-            }
+                Err(error) => Err(error),
+            };
+            // Preserve the original load/result for a standalone scene with no fallback.
+            if rejected.is_none() { rejected = Some(result); }
+            None
         }).map_err(|_| native_state_error("CST resource routing failed"))?;
         if scene.is_some() { Ok(scene) } else { rejected.transpose() }
     }
 
     pub(super) fn cst_read_localization(&self, name: &str) -> Result<Option<(SourcedResource, CstlTable)>> {
-        let parse = |resource: SourcedResource| {
+        self.cst_read_localization_with(name, |resource| {
+            measure_host_operation(HostPhase::ScriptParse, || CstlTable::parse_prefix(&resource.bytes))
+                .map(|(table, _)| table)
+                .map_err(|_| native_state_error("CST adjacent localization table is malformed"))
+        })
+    }
+
+    pub(super) fn cst_read_localization_with<T>(
+        &self, name: &str, mut parse: impl FnMut(&SourcedResource) -> Result<T>,
+    ) -> Result<Option<(SourcedResource, T)>> {
+        let mut read = |resource: SourcedResource| -> Result<Option<(SourcedResource, T)>> {
             if resource.bytes.is_empty() { return Ok(None); }
-            let (table, _) = measure_host_operation(HostPhase::ScriptParse, || CstlTable::parse_prefix(&resource.bytes))
-                .map_err(|_| native_state_error("CST adjacent localization table is malformed"))?;
+            let table = parse(&resource)?;
             Ok(Some((resource, table)))
         };
         if self.resources.game_language() == GameLanguage::Automatic {
             let _timing = measure_host_phase(HostPhase::ScriptRead);
-            return self.resources.read_mode_with(name, ResourceMode::LooseFirst, |candidate| {
-                self.cst_read_resolved(name, candidate).and_then(parse).ok().flatten()
+            return self.resources.read_mode_with_open(name, ResourceMode::LooseFirst, |candidate, metadata, fetch| {
+                self.cst_read_resolved_with_document(name, candidate, metadata, &mut *fetch, &mut [])
+                    .and_then(|(resource, _)| read(resource)).ok().flatten()
             }).map_err(|_| native_state_error("CST resource routing failed"));
         }
-        self.cst_read_resource(name, true)?.map(parse).transpose().map(Option::flatten)
+        self.cst_read_resource(name, true)?.map(read).transpose().map(Option::flatten)
     }
 
-    fn cst_scene_is_usable(&self, resource: &SourcedResource) -> bool {
+    fn validate_automatic_scene(
+        &self, resource: &SourcedResource, document: Option<CstDocument>,
+    ) -> std::result::Result<Option<CstDocument>, ()> {
         let archive_encoding = if let ResourceLocation::Archive { path, .. } = &resource.source.location {
-            let Some(router) = self.resources.resource_router() else { return true; };
+            let Some(router) = self.resources.resource_router() else { return Ok(document); };
             let encoding = router.localized_scene_encoding(self.resources, path).map(declared_cst_encoding);
             if encoding.is_none() && !router.is_declared_localization_patch(self.resources, path) {
-                return true;
+                return Ok(document);
             }
             encoding
         } else {
             None
         };
-        if !cst_outer_length_valid(&resource.bytes) { return false; }
-        let Ok(mut document) = CstDocument::parse(&resource.bytes) else { return false; };
+        if !cst_outer_length_valid(&resource.bytes) { return Err(()); }
+        let mut document = match document {
+            Some(document) => document,
+            None => measure_host_operation(HostPhase::ScriptParse, || CstDocument::parse(&resource.bytes))
+                .map_err(|_| ())?,
+        };
         repair_routed_scene_text(self.resources, resource, &mut document);
         let encoding = match &resource.source.location {
             ResourceLocation::File { .. } => Some(self.data_services.loose_scene_encoding.as_ref()
@@ -2469,35 +2582,40 @@ impl LoggingHost<'_> {
                 .unwrap_or(self.execution.text_encoding)),
             ResourceLocation::Archive { .. } => archive_encoding,
         };
-        match encoding {
+        let usable = match encoding {
             Some(ScriptTextEncoding::Gbk) => require_gbk_records(&document).is_ok(),
             Some(encoding) => document.records.iter().filter(|record| matches!(record.kind, 0x20 | 0x21))
                 .all(|record| decode_cst_dialogue(&record.text, encoding).is_ok()),
             None => true,
-        }
+        };
+        usable.then_some(Some(document)).ok_or(())
     }
 
     fn cst_read_resource(&self, name: &str, scene: bool) -> Result<Option<SourcedResource>> {
+        Ok(self.cst_read_resource_with_document(name, scene, &mut [])?.map(|(resource, _)| resource))
+    }
+
+    fn cst_read_resource_with_document(
+        &self, name: &str, scene: bool, prepared: &mut [Option<super::backlog_native::PreparedScene>],
+    ) -> Result<Option<(SourcedResource, Option<CstDocument>)>> {
         let _timing = measure_host_phase(HostPhase::ScriptRead);
-        let resolve = |mode| self.resources.resolve_mode_candidate(name, mode)
-            .map_err(|_| native_state_error("CST resource routing failed"));
         // Generic preloading may have selected a loose replacement for this scene.
-        let preferred = if scene && self.resources.game_language() == GameLanguage::Japanese {
-            resolve(ResourceMode::ArchiveFirst)?
-        } else {
-            None
-        };
-        if let Some(resource) = self.cst_cached_resource(name, preferred)? {
-            return Ok(Some(resource));
+        if scene && self.resources.game_language() == GameLanguage::Japanese {
+            let preferred = self.resources.read_mode_with_open(name, ResourceMode::ArchiveFirst, |candidate, metadata, read| {
+                Some(self.cst_read_resolved_with_document(name, candidate, metadata, &mut *read, prepared))
+            }).map_err(|_| native_state_error("CST resource routing failed"))?;
+            if let Some(result) = preferred {
+                return result.map(Some);
+            }
         }
-        let candidate = match preferred {
-            Some(candidate) => candidate,
-            None => match resolve(ResourceMode::LooseFirst)? {
-                Some(candidate) => candidate,
-                None => return Ok(None),
-            },
-        };
-        self.cst_read_candidate(candidate).map(Some)
+        if let Some(resource) = self.cst_cached_resource(name, None)? {
+            let document = super::backlog_native::PreparedScene::take(prepared, &resource.source, Some(&resource), None)
+                .and_then(|(_, document)| document);
+            return Ok(Some((resource, document)));
+        }
+        self.resources.read_mode_with_open(name, ResourceMode::LooseFirst, |candidate, metadata, read| {
+            Some(self.cst_read_candidate_with_document(candidate, metadata, &mut *read, prepared))
+        }).map_err(|_| native_state_error("CST resource routing failed"))?.transpose()
     }
 
     fn cst_cached_resource(&self, name: &str, candidate: Option<&ResourceCandidate>) -> Result<Option<SourcedResource>> {
@@ -2509,23 +2627,89 @@ impl LoggingHost<'_> {
         Ok(resource.cloned())
     }
 
-    fn cst_read_resolved(&self, name: &str, candidate: &ResourceCandidate) -> Result<SourcedResource> {
-        self.cst_cached_resource(name, Some(candidate))?
-            .map_or_else(|| self.cst_read_candidate(candidate), Ok)
+    fn cst_read_resolved_with_document(
+        &self, name: &str, candidate: &ResourceCandidate,
+        metadata: &std::fs::Metadata,
+        read: impl FnOnce(usize) -> cs2_runtime::RuntimeResult<Option<Vec<u8>>>,
+        prepared: &mut [Option<super::backlog_native::PreparedScene>],
+    ) -> Result<(SourcedResource, Option<CstDocument>)> {
+        if let Some(resource) = self.cst_cached_resource(name, Some(candidate))? {
+            let document = super::backlog_native::PreparedScene::take(prepared, candidate, Some(&resource), Some(metadata))
+                .and_then(|(_, document)| document);
+            return Ok((resource, document));
+        }
+        self.cst_read_candidate_with_document(candidate, metadata, read, prepared)
     }
 
-    fn cst_read_candidate(&self, candidate: &ResourceCandidate) -> Result<SourcedResource> {
+    fn cst_read_candidate_with_document(
+        &self, candidate: &ResourceCandidate, metadata: &std::fs::Metadata,
+        read: impl FnOnce(usize) -> cs2_runtime::RuntimeResult<Option<Vec<u8>>>,
+        prepared: &mut [Option<super::backlog_native::PreparedScene>],
+    ) -> Result<(SourcedResource, Option<CstDocument>)> {
+        if let Some(found) = super::backlog_native::PreparedScene::take(prepared, candidate, None, Some(metadata)) {
+            return Ok(found);
+        }
         if candidate.size > MAX_BYTES as u64 { return Err(native_state_error("CST resource exceeds 64 MiB")); }
-        let bytes = self.resources.read_candidate(candidate)
-            .map_err(|_| native_state_error("CST resource read failed"))?;
-        if bytes.len() > MAX_BYTES { return Err(native_state_error("CST resource exceeds 64 MiB")); }
-        Ok(SourcedResource { source: candidate.clone(), bytes })
+        let bytes = read(MAX_BYTES).map_err(|_| native_state_error("CST resource read failed"))?
+            .ok_or_else(|| native_state_error("CST resource exceeds 64 MiB"))?;
+        Ok((SourcedResource { source: candidate.clone(), bytes: std::sync::Arc::new(bytes) }, None))
     }
 }
 
 #[cfg(test)]
 mod source_encoding_tests {
     use super::*;
+
+    #[test]
+    fn cst_formatted_name_keeps_literal_limits_and_shared_expansion() -> Result<()> {
+        let mut external = b"%s[H16]\0".to_vec();
+        external.resize(16, 0);
+        external.extend_from_slice(b"English\0");
+        let mut vm = Vm::new();
+        vm.bind_external(external)?;
+        let mut buffer = [0; 8];
+        assert_eq!(formatted(&vm, 0x8000_0010, &mut buffer)?, b"English");
+        assert_eq!(formatted(&vm, 0x8000_0000, &mut buffer)?, b"English");
+        assert!(formatted(&vm, 0x8000_0010, &mut [0; 7]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cst_localization_lookup_keeps_columns_and_fragment_boundaries() {
+        let mut context = crate::CstContextState {
+            document: Some(CstDocument {
+                records: [0x21, 0x20, 0x30, 0x20, 0x20, 0x20].into_iter().map(|kind| {
+                    CstRecord { kind, text: Vec::new() }
+                }).collect(),
+                inputs: vec![0..4, 4..6],
+            }),
+            ..Default::default()
+        };
+        context.languages = vec![b"English".to_vec(), b"French".to_vec(), b"Missing".to_vec()];
+        let message = |content: &str| cs2_formats::CstlMessage { name: String::new(), content: content.into() };
+        context.set_localization(Some(CstlTable {
+            languages: vec!["French".into(), "English".into(), "Japanese".into()],
+            messages: vec![
+                vec![message("only"), message("\u{e9}\u{1f}"), message("first\u{1f}second")],
+                vec![message("\u{1f}second"), message("\u{1f}\u{1f}"), message("first\u{1f}second")],
+            ],
+        }));
+        let (table, english) = context.localization_column(b"English").unwrap();
+        let (_, french) = context.localization_column(b"French").unwrap();
+        assert_eq!((english, french), (1, 0));
+        assert!(context.localization_column(b"Japanese").is_none());
+        assert!(context.localization_column(b"Missing").is_none());
+        let lookup = &context.localization_lookup;
+        assert_eq!(&*lookup.record_ordinals, &[0, 0, 0, 1, 0, 1]);
+        assert_eq!(lookup.body(&table.messages[0][english].content, 0, english, 1), Some("\u{e9}"));
+        assert_eq!(lookup.body(&table.messages[0][english].content, 0, english, 3), Some(""));
+        assert_eq!(lookup.body(&table.messages[0][french].content, 0, french, 3), None);
+        assert_eq!(lookup.body(&table.messages[1][french].content, 1, french, 4), Some(""));
+        assert_eq!(lookup.body(&table.messages[1][french].content, 1, french, 5), Some("second"));
+        context.set_localization(None);
+        assert!(context.localization_lookup.record_ordinals.is_empty());
+        assert!(context.localization_column(b"English").is_none());
+    }
     use cs2_script::{CstRecord, Host};
 
     #[test]
@@ -3211,7 +3395,7 @@ mod source_encoding_tests {
                 let source = host.resources.archive_candidates(&member.name).find(|candidate|
                     matches!(&candidate.location, ResourceLocation::Archive { path, offset, .. }
                         if path == &patch_path && *offset == member.offset)).unwrap();
-                let resource = SourcedResource { source: source.clone(), bytes: bytes? };
+                let resource = SourcedResource { source: source.clone(), bytes: std::sync::Arc::new(bytes?) };
                 let original = CstDocument::parse(&resource.bytes)?;
                 let mut repaired = original.clone();
                 repair_routed_scene_text(host.resources, &resource, &mut repaired);
@@ -3228,8 +3412,8 @@ mod source_encoding_tests {
                     revised.records[record].text.extend_from_slice(b" revised");
                     let expected_text = [&[revised.records[record].kind], &revised.records[record].text[..]].concat();
                     let bytes = uncompressed_cst(&revised);
-                    assert_ne!(bytes, resource.bytes);
-                    let revised_resource = SourcedResource { source: source.clone(), bytes };
+                    assert_ne!(bytes, *resource.bytes);
+                    let revised_resource = SourcedResource { source: source.clone(), bytes: std::sync::Arc::new(bytes) };
                     let mut revised = CstDocument::parse(&revised_resource.bytes)?;
                     repair_routed_scene_text(host.resources, &revised_resource, &mut revised);
                     assert_eq!(revised.records[record], CstRecord { kind: 0x20, text: expected_text });
@@ -3283,7 +3467,7 @@ mod source_encoding_tests {
             let (_, winner) = host.cst_resource_with_source(b"scene", scene)?.unwrap();
             assert!(verified_gbk_scene(host.resources.root(), &winner));
             let mut changed = winner.clone();
-            changed.bytes[0] ^= 1;
+            std::sync::Arc::make_mut(&mut changed.bytes)[0] ^= 1;
             assert!(!verified_gbk_scene(host.resources.root(), &changed));
             changed.source.location = ResourceLocation::File {
                 path: host.resources.root().join("scene/BLAOP1_END.cst"),
@@ -3354,7 +3538,7 @@ mod source_encoding_tests {
                 let source = host.resources.archive_candidates(&member.name).find(|candidate|
                     matches!(&candidate.location, ResourceLocation::Archive { path, offset, .. }
                         if path == &archive_path && *offset == member.offset)).unwrap();
-                let resource = SourcedResource { source: source.clone(), bytes: bytes? };
+                let resource = SourcedResource { source: source.clone(), bytes: std::sync::Arc::new(bytes?) };
                 let scene = CstDocument::parse(&resource.bytes)?;
                 let expected_gbk = match name.as_str() {
                     "a_05_09_h.cst" | "a_05_09_h_1.cst" => false,
@@ -3387,7 +3571,7 @@ mod source_encoding_tests {
             let mut revised = patched.clone();
             let mut document = CstDocument::parse(&patched.bytes)?;
             document.records[12].text.extend_from_slice(b" revised");
-            revised.bytes = uncompressed_cst(&document);
+            revised.bytes = uncompressed_cst(&document).into();
             assert!(!verified_rebellions_scene(host.resources.root(), &revised));
             assert_eq!(host.cst_scene_encoding_override(&revised), Some(ScriptTextEncoding::Gbk));
 
@@ -3539,7 +3723,7 @@ mod source_encoding_tests {
             };
             assert!(uses_gbk(&winner));
             let mut changed = winner.clone();
-            changed.bytes[0] ^= 1;
+            std::sync::Arc::make_mut(&mut changed.bytes)[0] ^= 1;
             assert!(!uses_gbk(&changed));
             let mut moved = winner.clone();
             match &mut moved.source.location {
@@ -3726,11 +3910,32 @@ mod source_encoding_tests {
     }
 }
 
-fn formatted(vm: &Vm, address: u32, capacity: usize) -> Result<Vec<u8>> {
-    let bytes = expand_kcs_format(vm, &vm.read_string(address)?, 0)?;
-    let text = trim_nul(&bytes);
-    if text.len() >= capacity { return Err(native_state_error("CST formatted name exceeds fixed buffer")); }
-    Ok(text.to_vec())
+fn formatted<'a>(vm: &Vm, address: u32, buffer: &'a mut [u8]) -> Result<&'a [u8]> {
+    fn copy_name(buffer: &mut [u8], text: &[u8]) -> Result<usize> {
+        if text.len() >= buffer.len() {
+            return Err(native_state_error("CST formatted name exceeds fixed buffer"));
+        }
+        buffer[..text.len()].copy_from_slice(text);
+        Ok(text.len())
+    }
+
+    let input = vm.with_string_bytes(address, |input| {
+        if input.contains(&b'%') {
+            Ok(Err(input.to_vec()))
+        } else {
+            copy_name(buffer, input).map(Ok)
+        }
+    })??;
+    // Expansions can read more VM strings. The external lock was released
+    // when the format input was copied out of the original storage.
+    let length = match input {
+        Ok(length) => length,
+        Err(input) => {
+            let bytes = expand_kcs_format(vm, &input, 0)?;
+            copy_name(buffer, trim_nul(&bytes))?
+        }
+    };
+    Ok(&buffer[..length])
 }
 
 /// Untrimmed, signed decimal/hex prefix with DWORD wrapping. The caller

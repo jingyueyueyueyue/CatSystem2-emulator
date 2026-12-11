@@ -72,6 +72,13 @@ impl DeclaredQuirks {
     pub fn from_json(
         bytes: &[u8], pe_sha256: Option<&str>, script_sha256: Option<&str>,
     ) -> Result<Self, String> {
+        Self::from_json_with_script_digest(bytes, pe_sha256, || script_sha256)
+    }
+
+    /// Obtain the selected script's digest only when the declaration binds to it.
+    pub fn from_json_with_script_digest<T: AsRef<str>>(
+        bytes: &[u8], pe_sha256: Option<&str>, script_sha256: impl FnOnce() -> Option<T>,
+    ) -> Result<Self, String> {
         if bytes.len() > Self::MAX_BYTES { return Err("compatibility data exceeds 64 KiB".into()); }
         let document: Document = serde_json::from_slice(bytes)
             .map_err(|error| format!("invalid compatibility data: {error}"))?;
@@ -87,18 +94,23 @@ impl DeclaredQuirks {
         if document.pe_sha256.is_none() && document.script_sha256.is_none() {
             return Err("compatibility data needs an exact PE or full script SHA-256".into());
         }
-        for (name, declared, actual) in [
-            ("PE", document.pe_sha256.as_deref(), pe_sha256),
-            ("script", document.script_sha256.as_deref(), script_sha256),
+        for (name, declared) in [
+            ("PE", document.pe_sha256.as_deref()),
+            ("script", document.script_sha256.as_deref()),
         ] {
             if let Some(declared) = declared {
                 if declared.len() != 64 || !declared.bytes().all(|b| b.is_ascii_hexdigit()) {
                     return Err(format!("compatibility {name} SHA-256 is malformed"));
                 }
-                if !actual.is_some_and(|actual| declared.eq_ignore_ascii_case(actual)) {
-                    return Err(format!("compatibility {name} identity does not match the selected game"));
-                }
             }
+        }
+        if document.pe_sha256.as_deref().is_some_and(|declared|
+            !pe_sha256.is_some_and(|actual| declared.eq_ignore_ascii_case(actual))) {
+            return Err("compatibility PE identity does not match the selected game".into());
+        }
+        if document.script_sha256.as_deref().is_some_and(|declared|
+            !script_sha256().is_some_and(|actual| declared.eq_ignore_ascii_case(actual.as_ref()))) {
+            return Err("compatibility script identity does not match the selected game".into());
         }
         if document.feature_constants.len() > 64 { return Err("too many declared feature constants".into()); }
         let mut feature_constants = BTreeMap::new();
@@ -184,7 +196,9 @@ mod tests {
     #[test]
     fn identity_bound_declarations_select_only_implemented_operations() {
         let bytes = serde_json::to_vec(&fixture()).unwrap();
-        let declared = DeclaredQuirks::from_json(&bytes, Some(DIGEST), None).unwrap();
+        let declared = DeclaredQuirks::from_json_with_script_digest(&bytes, Some(DIGEST), || -> Option<&str> {
+            panic!("a PE-only declaration must never read or hash the script");
+        }).unwrap();
         let resolver = CapabilityResolver::new(None, None, None).with_declared_quirks(Some(&declared));
         assert_eq!(resolver.feature_constant(925).unwrap().value, ConstantNativeReturn::Value(0));
         assert_eq!(resolver.feature_constant(688), None);

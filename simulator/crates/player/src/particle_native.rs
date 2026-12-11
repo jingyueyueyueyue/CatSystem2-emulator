@@ -4,7 +4,7 @@
 use cs2_runtime::{TaskCommand, TaskCommandBuffers, TaskCommandOutcome};
 use cs2_runtime::native_table::ParticleMessages;
 use cs2_runtime::resource_router::ResourceMode;
-use cs2_runtime::engine_identity_quirks::{ReviewedEngine, KanmiParticleProducer};
+use cs2_runtime::engine_identity_quirks::{ReviewedEngine, KanmiParticleProducer, SoundLoopProducer};
 use cs2_script::{NativeReturn, Result, Vm};
 use super::{LoggingHost, ParticleObjectState, expand_kcs_format, native_state_error,
     particle_vm, read_u32, trim_nul};
@@ -20,6 +20,7 @@ const KANMI_PACKED: &str = ReviewedEngine::KanmiPacked.sha256();
 const KANMI_STARTUP: &str = KanmiParticleProducer::STARTUP;
 const KANMI_SSCRIPT: &str = KanmiParticleProducer::SSCRIPT;
 
+#[cfg(test)]
 fn kanmi_particle_producer_matches(runtime: &str, startup: &str, sscript: &str) -> bool {
     KanmiParticleProducer::matches(runtime, startup, sscript)
 }
@@ -234,7 +235,7 @@ impl LoggingHost<'_> {
             state.plugin = None;
             state.texture = None;
             state.rendered = None;
-            state.points.clear();
+            state.points = super::ParticlePoints::Empty;
             state.enabled = false;
             state.elapsed = 0;
             state.external_extent_bound = false;
@@ -255,10 +256,11 @@ impl LoggingHost<'_> {
                     particle_vm::ParticleSource { color: node.color,
                         position_2d: [node.position[0], node.position[1]], position_3d: node.position }));
             plugin.update(now, &particle.parameters, self.execution.script_random);
-            let snapshot = plugin.snapshot(particle.opacity);
+            let snapshot = std::sync::Arc::new(plugin.snapshot(particle.opacity));
             particle.enabled = plugin.active();
             particle.elapsed = snapshot.elapsed;
-            particle.points = if particle.external_draw == 0 { snapshot_points(&snapshot)? } else { Vec::new() };
+            particle.points = if particle.external_draw == 0 { super::ParticlePoints::Rendered(snapshot.clone()) }
+                else { super::ParticlePoints::Empty };
             if particle.external_draw != 0 && self.data_services.particle_external.legacy_kc_view() {
                 self.data_services.particle_external.submit(target, &snapshot)?;
             }
@@ -286,16 +288,9 @@ impl LoggingHost<'_> {
         particle.elapsed = runner.elapsed();
         if progress != particle_vm::ParticleUpdate::Yield {
             particle.parameters = runner.parameters()?;
-            let snapshot = runner.render_snapshot();
-            particle.points = if particle.external_draw == 0 {
-                snapshot.projected_quads(&particle_vm::ParticleProjection::default())?
-                    .iter().map(|quad| {
-                        let vertex = quad.vertices[0];
-                        super::ParticlePoint::new(super::Point::new(vertex.position[0] as i32, vertex.position[1] as i32),
-                            super::Color::rgba((vertex.color >> 16) as u8, (vertex.color >> 8) as u8,
-                                vertex.color as u8, (vertex.color >> 24) as u8))
-                    }).collect()
-            } else { Vec::new() };
+            let snapshot = std::sync::Arc::new(runner.render_snapshot());
+            particle.points = if particle.external_draw == 0 { super::ParticlePoints::Rendered(snapshot.clone()) }
+                else { super::ParticlePoints::Empty };
             if progress == particle_vm::ParticleUpdate::Complete && particle.external_draw != 0
                 && self.data_services.particle_external.legacy_kc_view() {
                 self.data_services.particle_external.submit(target, &snapshot)?;
@@ -678,21 +673,20 @@ impl super::HeadlessPlayer {
         self.data_services.particle_message_pe_sha256 = identified_pe_sha256(&binary.sha256);
         if self.data_services.particle_message_pe_sha256.is_some() { return Ok(()); }
         let resources = &self.scan.resources;
-        let kanmi_executable = std::path::Path::new(
-            "\u{5c1a}\u{6709}\u{4f73}\u{5bc6}\u{4f34}\u{604b}\u{5fc3}.exe",
-        );
-        if resources.files().iter().any(|file|
-            file.relative_path.as_path() == kanmi_executable && file.size == 4_223_965)
-            && let Ok(runtime) = std::fs::read(resources.root().join(kanmi_executable))
-            && let Ok(Some(startup)) = resources.read_mode("kcs.int/main.kcs", ResourceMode::LooseFirst)
-            && let Ok(sscript) = resources.read_category(b"kcs", "sscript")
+        let digests = &self.data_services.compatibility_digests;
+        let executable = &SoundLoopProducer::Kanmi.executables()[0];
+        if let Ok(Some(candidate)) = resources.resolve_plain_file(executable.name)
+            && candidate.size == executable.size
+            && digests.candidate(resources, candidate).is_ok_and(|digest|
+                executable.identity.matches_sha256(digest))
+            && let Ok(Some(startup)) = resources.resolve_mode_candidate("kcs.int/main.kcs", ResourceMode::LooseFirst)
+            && digests.candidate(resources, startup).is_ok_and(|digest| digest.as_ref() == KANMI_STARTUP)
+            && digests.category(resources, b"kcs", "sscript").ok().flatten()
+                .is_some_and(|digest| digest.as_ref() == KANMI_SSCRIPT)
         {
-            let sha256 = super::particle_plugin_digest::sha256;
-            if kanmi_particle_producer_matches(&sha256(&runtime), &sha256(&startup), &sha256(&sscript)) {
-                self.data_services.particle_message_pe_sha256 = Some(KANMI_PACKED);
-                self.log.push("particle ABI: exact Kanmi KCS producer; packed raw numbering unverified".into());
-                return Ok(());
-            }
+            self.data_services.particle_message_pe_sha256 = Some(KANMI_PACKED);
+            self.log.push("particle ABI: exact Kanmi KCS producer; packed raw numbering unverified".into());
+            return Ok(());
         }
         // These identify the installed package only. They are deliberately
         // Their packed native tables are not proven. The package identities
@@ -704,13 +698,13 @@ impl super::HeadlessPlayer {
             self.log.push("particle ABI unresolved: fixed Happiness2 plain companion is absent".into());
             return Ok(());
         };
-        let bytes = resources.read_candidate(companion)?;
-        if !ReviewedEngine::HappinessPlain.matches_sha256(super::particle_plugin_digest::sha256(&bytes)) {
+        if !ReviewedEngine::HappinessPlain.matches_sha256(digests.candidate(resources, companion)?) {
             self.log.push("particle ABI unresolved: Happiness2 companion identity differs".into());
             return Ok(());
         }
-        let producer = resources.read_category(b"kcs", "sscript")?;
-        if super::particle_plugin_digest::sha256(&producer) != HAPPINESS_PRODUCER {
+        let producer = digests.category(resources, b"kcs", "sscript")?
+            .ok_or_else(|| cs2_runtime::RuntimeError::ResourceNotFound("sscript".into()))?;
+        if producer.as_ref() != HAPPINESS_PRODUCER {
             self.log.push("particle ABI unresolved: effective Happiness2 sscript identity differs".into());
             return Ok(());
         }
@@ -770,7 +764,7 @@ impl super::HeadlessPlayer {
     }
 }
 
-fn snapshot_points(snapshot: &particle_vm::ParticleRenderSnapshot) -> Result<Vec<super::ParticlePoint>> {
+pub(super) fn snapshot_points(snapshot: &particle_vm::ParticleRenderSnapshot) -> Result<Vec<super::ParticlePoint>> {
     Ok(snapshot.projected_quads(&particle_vm::ParticleProjection::default())?.iter().map(|quad| {
         let vertex = quad.vertices[0];
         super::ParticlePoint::new(super::Point::new(vertex.position[0] as i32, vertex.position[1] as i32),

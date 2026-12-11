@@ -17,7 +17,14 @@ class ArchitectureContractTests(unittest.TestCase):
         files = {
             "player/Cargo.toml": '[package]\nname="cs2-player-core"\n[features]\ndefault=[]\ndiagnostics=[]\n[dependencies]\ncs2-runtime={path="../runtime"}\n',
             "android/Cargo.toml": '[package]\nname="cs2-android"\n[dependencies]\ncs2-player-core={path="../player"}\n',
+            "cli/Cargo.toml": (
+                '[package]\nname="cs2-cli"\n[features]\ndefault=["desktop-host"]\n'
+                'desktop-host=["dep:cs2-desktop"]\n[dependencies]\n'
+                'cs2-desktop={path="../desktop",optional=true}\n'
+                'cs2-player-core={path="../player",default-features=false}\n'
+            ),
             "runtime/Cargo.toml": '[package]\nname="cs2-runtime"\n',
+            "renderer/src/scene.rs": "pub enum SceneCommand {}\n",
             "player/src/lib.rs": 'mod host_services;\nmod story_semantics;\n#[cfg(feature = "diagnostics")]\nmod story_trace;\nstruct Position { story: story_semantics::CstStoryPosition }\n',
             "player/src/story_semantics.rs": 'pub struct CstStoryPosition;\n',
             "player/src/story_trace.rs": '// optional probes\n',

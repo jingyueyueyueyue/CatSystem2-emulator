@@ -1,33 +1,12 @@
 //! Type61's ordered f32 sprite/depth/blend equations on the raster device.
-//! Geometry preparation never visits destination pixels. Only an eight-byte
-//! diagnostic counter crosses back, asynchronously, after the scene submits.
+//! Geometry preparation uses projected quads and the ordered GPU target.
 
-use super::{RASTER, Raster, RasterRect, TARGET, UPLOAD, buffer, device_frame};
+use super::{RASTER, Raster, RasterRect, TARGET, UPLOAD, buffer};
 use anyhow::{Context, Result, bail};
 use cs2_renderer::Canvas;
 use cs2_runtime::effekseer::{Quad, Resource};
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, Weak, atomic::{AtomicU8, AtomicU64, Ordering}};
-
-#[derive(Clone)]
-pub(crate) struct PixelReceipt {
-    state: Arc<ReceiptState>,
-    device: wgpu::Device,
-}
-struct ReceiptState { status: AtomicU8, value: AtomicU64 }
-impl PixelReceipt {
-    /// Polling drives callbacks but never waits for a submission or fence.
-    pub(crate) fn ready(&self) -> Option<u64> {
-        if self.state.status.load(Ordering::Acquire) == 0 {
-            let _ = self.device.poll(wgpu::PollType::Poll);
-        }
-        match self.state.status.load(Ordering::Acquire) {
-            1 => Some(self.state.value.load(Ordering::Relaxed)),
-            2 => Some(0), // A lost-device diagnostic never blocks game state.
-            _ => None,
-        }
-    }
-}
+use std::sync::{Arc, Weak, atomic::Ordering};
 
 struct CachedTexture {
     owner: Weak<Resource>, index: usize, bytes: usize,
@@ -41,7 +20,6 @@ pub(super) struct EffekseerRaster {
     tiles: wgpu::Buffer,
     depth: wgpu::Buffer,
     uploads: wgpu::util::StagingBelt,
-    readbacks: Arc<Mutex<Vec<wgpu::Buffer>>>,
     textures: VecDeque<CachedTexture>,
     texture_bytes: usize,
 }
@@ -50,7 +28,6 @@ impl EffekseerRaster {
     pub(super) fn trim(&mut self) {
         self.textures.clear();
         self.texture_bytes = 0;
-        self.readbacks.lock().unwrap_or_else(|error| error.into_inner()).clear();
     }
 
     fn new(device: &wgpu::Device) -> Result<Self> {
@@ -72,8 +49,8 @@ impl EffekseerRaster {
         Ok(Self { pipeline, layout,
             parameters: buffer(device, 48, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST),
             triangles: buffer(device, 176, UPLOAD), tiles: buffer(device, 8, UPLOAD),
-            depth: buffer(device, 12, TARGET), uploads: wgpu::util::StagingBelt::new(1024 * 1024),
-            readbacks: Arc::default(), textures: VecDeque::new(), texture_bytes: 0,
+            depth: buffer(device, 4, TARGET), uploads: wgpu::util::StagingBelt::new(1024 * 1024),
+            textures: VecDeque::new(), texture_bytes: 0,
         })
     }
 
@@ -230,25 +207,25 @@ fn prepare(size: [u32; 2], quads: &[Quad]) -> Result<Vec<PreparedGroup>> {
     Ok(groups)
 }
 
-pub(crate) fn draw(canvas: &mut Canvas, quads: &[Quad]) -> Option<PixelReceipt> {
+pub(crate) fn draw(canvas: &mut Canvas, quads: &[Quad]) -> bool {
     RASTER.with_borrow_mut(|slot| {
-        let raster = slot.as_mut()?;
+        let Some(raster) = slot.as_mut() else { return false; };
         match raster.draw_effekseer(canvas, quads) {
-            Ok(receipt) => Some(receipt),
-            Err(error) => { super::scene_cpu_fallback(&format!("effekseer: {error:#}")); None }
+            Ok(()) => true,
+            Err(error) => { super::scene_cpu_fallback(&format!("effekseer: {error:#}")); false }
         }
     })
 }
 
 impl Raster {
-    fn draw_effekseer(&mut self, canvas: &mut Canvas, quads: &[Quad]) -> Result<PixelReceipt> {
+    fn draw_effekseer(&mut self, canvas: &mut Canvas, quads: &[Quad]) -> Result<()> {
         if self.failed.load(Ordering::Relaxed) || !self.direct_output_enabled() { bail!("raster_unavailable"); }
         let size = [canvas.width(), canvas.height()];
         let bytes = u64::from(size[0]) * u64::from(size[1]) * 4;
         let groups = prepare(size, quads)?;
-        let limits = self.device.limits();
+        let limits = &self.limits;
         let storage_limit = u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
-        if bytes + 8 > storage_limit || bytes == 0 || bytes / 4 > 16 * 1024 * 1024
+        if bytes > storage_limit || bytes == 0 || bytes / 4 > 16 * 1024 * 1024
             || groups.iter().any(|group| [group.triangles.len(), group.tiles.len() + group.indices.len()]
                 .iter().any(|&size| size as u64 > storage_limit)
                 || group.region.size.iter().any(|&axis| axis.div_ceil(8) > limits.max_compute_workgroups_per_dimension)
@@ -256,21 +233,13 @@ impl Raster {
                     let texture = &resource.textures[*index];
                     texture.width > limits.max_texture_dimension_2d || texture.height > limits.max_texture_dimension_2d
                 })) { bail!("effekseer_device_limits"); }
-        let previous = device_frame(canvas);
-        if previous.is_some_and(|frame| !Arc::ptr_eq(&frame.failed, &self.failed)) { bail!("foreign_device_generation"); }
         if self.effekseer.is_none() {
             self.effekseer = Some(EffekseerRaster::new(&self.device)?);
         }
-        self.native.commands.flush();
-        let previous = previous.map(super::DeviceFrame::packed_buffer).transpose()?;
-        self.ensure_target_size(bytes);
-        self.full_target = None;
-        let mut encoder = super::profiled_command_encoder(&self.device, &Default::default());
-        if let Some(previous) = previous { encoder.copy_buffer_to_buffer(&previous, 0, &self.target, 0, bytes); }
-        else { self.queue.write_buffer(&self.target, 0, canvas.try_pixels()?); }
+        let mut encoder = self.begin_compute_scene(canvas, bytes)?;
         let effect = self.effekseer.as_mut().unwrap();
-        if effect.depth.size() < bytes + 8 { effect.depth = buffer(&self.device, bytes + 8, TARGET); }
-        encoder.clear_buffer(&effect.depth, 0, Some(bytes + 8));
+        if effect.depth.size() < bytes { effect.depth = buffer(&self.device, bytes, TARGET); }
+        encoder.clear_buffer(&effect.depth, 0, Some(bytes));
         for mut group in groups {
             let (source, source_size) = if let Some((resource, index)) = &group.source {
                 let texture = &resource.textures[*index];
@@ -286,7 +255,7 @@ impl Raster {
             }
             let mut parameters = Vec::with_capacity(48);
             words(&mut parameters, [group.region.origin[0], group.region.origin[1], group.region.size[0], group.region.size[1],
-                size[0], group.region.size[0].div_ceil(8), index_offset, (bytes / 4) as u32,
+                size[0], group.region.size[0].div_ceil(8), index_offset, 0,
                 source_size[0], source_size[1], 0, 0]);
             upload(&mut effect.uploads, &self.device, &mut encoder, &effect.parameters, &parameters);
             let bindings = super::profiled_bind_group(&self.device, &wgpu::BindGroupDescriptor {
@@ -304,34 +273,11 @@ impl Raster {
             pass.set_pipeline(&effect.pipeline); pass.set_bind_group(0, &bindings, &[]);
             pass.dispatch_workgroups(group.region.size[0].div_ceil(8), group.region.size[1].div_ceil(8), 1);
         }
-        let readback = effect.readbacks.lock().unwrap_or_else(|error| error.into_inner()).pop()
-            .unwrap_or_else(|| buffer(&self.device, 8, super::DOWNLOAD));
-        encoder.copy_buffer_to_buffer(&effect.depth, bytes, &readback, 0, 8);
         effect.uploads.finish();
-        super::submit_gpu_commands(&self.queue, Some(encoder.finish()));
-        effect.uploads.recall();
+        self.commit_compute_scene(canvas, size, encoder);
+        if let Some(effect) = &mut self.effekseer { effect.uploads.recall(); }
         let _ = self.device.poll(wgpu::PollType::Poll);
-        self.native_frame = None;
-        canvas.set_deferred_device_pixels(self.publish_device_frame(size, true));
-        let state = Arc::new(ReceiptState { status: AtomicU8::new(0), value: AtomicU64::new(0) });
-        let output = state.clone();
-        let mapped = readback.clone();
-        let pool = self.effekseer.as_ref().unwrap().readbacks.clone();
-        readback.slice(..).map_async(wgpu::MapMode::Read, move |result| {
-            if result.is_ok() {
-                let bytes = mapped.slice(..).get_mapped_range();
-                let value = u64::from_le_bytes(bytes[..8].try_into().unwrap());
-                drop(bytes); mapped.unmap();
-                output.value.store(value, Ordering::Relaxed);
-                output.status.store(1, Ordering::Release);
-                let mut pool = pool.lock().unwrap_or_else(|error| error.into_inner());
-                if pool.len() < 8 { pool.push(mapped); }
-            } else {
-                output.status.store(2, Ordering::Release);
-                super::report("effekseer_counter status=device_unavailable");
-            }
-        });
-        Ok(PixelReceipt { state, device: self.device.clone() })
+        Ok(())
     }
 }
 fn upload(belt: &mut wgpu::util::StagingBelt, device: &wgpu::Device,

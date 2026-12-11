@@ -14,7 +14,6 @@ pub(super) type OrdinaryConfiguration =
 #[derive(Debug, Clone, Default)]
 pub(super) struct LanguageAdapterState {
     pub(super) resolved_title: Option<String>,
-    pub(super) button_geometry: BTreeMap<String, [i32; 4]>,
     ordinary: BTreeMap<u32, LanguageNotificationCache>,
     ordinary_configuration: Option<OrdinaryConfiguration>,
     configuration: Option<ConfigurationFrame>,
@@ -25,21 +24,6 @@ struct ConfigurationFrame {
     languages: LanguageState,
     tasks: Vec<u32>,
     next_task: usize,
-    fes: Option<FesControl>,
-    fes_started: bool,
-    media: Vec<String>,
-    next_media: usize,
-}
-
-#[derive(Debug, Clone)]
-struct FesControl {
-    section: usize,
-    line: usize,
-    wait_frames: u32,
-    exit_code: Option<i32>,
-    event_return: Option<(usize, usize, u32)>,
-    event_target: Option<String>,
-    event_bank: Option<i32>,
 }
 
 impl LanguageAdapterState {
@@ -59,9 +43,6 @@ impl HeadlessPlayer {
             .interface_refresh
             .get_or_insert(default_interface_refresh);
         platform.text_refresh.get_or_insert(default_text_refresh);
-        platform
-            .button_refresh
-            .get_or_insert(default_button_refresh);
         platform
             .configuration_refresh
             .get_or_insert(default_configuration_refresh);
@@ -102,7 +83,6 @@ fn default_interface_refresh(player: &mut HeadlessPlayer) -> Result<()> {
         .platform
         .adapters
         .resolved_title = title;
-    player.refresh_language_media()?;
     player.request_language_menu_refresh()?;
     Ok(())
 }
@@ -173,34 +153,8 @@ fn default_text_refresh(player: &mut HeadlessPlayer, target: LanguageTarget) -> 
     Ok(())
 }
 
-fn default_button_refresh(player: &mut HeadlessPlayer, name: &str) -> Result<()> {
-    let fes = player.fes.as_ref().context("FES button scene is absent")?;
-    let layer = fes.media.get(name).context("FES button layer is absent")?;
-    let image = layer.image.as_ref().context("FES button image is absent")?;
-    let position = layer.draw_position(&fes.planes);
-    let right = i64::from(position.x) + i64::from(image.width());
-    let bottom = i64::from(position.y) + i64::from(image.height());
-    let geometry = [
-        position.x,
-        position.y,
-        i32::try_from(right).context("FES button right edge exceeds i32")?,
-        i32::try_from(bottom).context("FES button bottom edge exceeds i32")?,
-    ];
-    // FesRuntime::button_contains reads this same layer/image on every hit
-    // test. Replacing its pixels updates the live input rectangle immediately.
-    // Ordinary input regions have independent ids and are not fabricated here.
-    player
-        .data_services
-        .language
-        .platform
-        .adapters
-        .button_geometry
-        .insert(name.to_owned(), geometry);
-    Ok(())
-}
-
 fn default_configuration_refresh(player: &mut HeadlessPlayer) -> Result<bool> {
-    let has_root = player.vm.is_some() || player.fes.is_some() || player.cst.is_some();
+    let has_root = player.vm.is_some() || player.cst.is_some();
     if !has_root {
         return Ok(true);
     }
@@ -217,14 +171,6 @@ fn default_configuration_refresh(player: &mut HeadlessPlayer) -> Result<bool> {
             languages: player.data_services.language.languages.clone(),
             tasks: ordinary_traversal(player)?,
             next_task: 0,
-            fes: None,
-            fes_started: false,
-            media: player
-                .fes
-                .as_ref()
-                .map(|fes| fes.media.keys().cloned().collect())
-                .unwrap_or_default(),
-            next_media: 0,
         },
     };
     let result = refresh_configuration_frame(player, &mut frame);
@@ -342,92 +288,5 @@ fn refresh_configuration_frame(
         }
         frame.next_task += 1;
     }
-    if !refresh_fes_configuration(player, frame)? {
-        return Ok(false);
-    }
-    // The desktop renderer submits the full canvas every frame; rebuilding the
-    // current media sources is the concrete image invalidation for this host.
-    player.refresh_language_media()?;
-    while let Some(name) = frame.media.get(frame.next_media).cloned() {
-        if let Some(layer) = player.fes.as_ref().and_then(|fes| fes.media.get(&name)) {
-            if matches!(layer.kind.as_str(), "IMAGE" | "BUTTON")
-                && layer.file.as_ref().is_some_and(|name| !name.is_empty())
-            {
-                let button = layer.kind == "BUTTON";
-                let mut replacement = layer.clone();
-                super::load_fes_media_image(&mut replacement, &player.scan.resources)
-                    .with_context(|| format!("invalidate FES configuration image {name:?}"))?;
-                if let Some(layer) = player.fes.as_mut().and_then(|fes| fes.media.get_mut(&name)) {
-                    *layer = replacement;
-                }
-                if button {
-                    default_button_refresh(player, &name)?;
-                }
-            }
-        }
-        frame.next_media += 1;
-    }
-    Ok(true)
-}
-
-fn refresh_fes_configuration(
-    player: &mut HeadlessPlayer,
-    frame: &mut ConfigurationFrame,
-) -> Result<bool> {
-    let Some(fes) = player.fes.as_mut() else {
-        return Ok(true);
-    };
-    if !frame.fes_started {
-        frame.fes_started = true;
-        let Some(section) = fes
-            .document
-            .sections
-            .iter()
-            .position(|section| section.header.eq_ignore_ascii_case(b"MES_CHANGECONFIG"))
-        else {
-            return Ok(true);
-        };
-        frame.fes = Some(FesControl {
-            section: fes.section,
-            line: fes.line,
-            wait_frames: fes.wait_frames,
-            exit_code: fes.exit_code,
-            event_return: fes.event_return,
-            event_target: fes.event_target.clone(),
-            event_bank: fes.event_bank,
-        });
-        fes.section = section;
-        fes.line = 0;
-        fes.wait_frames = 0;
-        fes.exit_code = None;
-        fes.event_return = Some((usize::MAX, 0, 0));
-        fes.event_target = None;
-        fes.event_bank = None;
-    }
-    if frame.fes.is_none() {
-        return Ok(true);
-    }
-    // Use the actual scene interpreter. Its successful media/numeric changes
-    // remain in the scene; restore only the suspended body/event control.
-    fes.advance(
-        player.state.clock.frame,
-        &player.scan.resources,
-        &mut player.events,
-        &mut player.scene_nodes,
-    );
-    if fes.section != usize::MAX {
-        return Ok(false);
-    }
-    let saved = frame
-        .fes
-        .take()
-        .context("FES configuration control snapshot is absent")?;
-    fes.section = saved.section;
-    fes.line = saved.line;
-    fes.wait_frames = saved.wait_frames;
-    fes.exit_code = saved.exit_code;
-    fes.event_return = saved.event_return;
-    fes.event_target = saved.event_target;
-    fes.event_bank = saved.event_bank;
     Ok(true)
 }

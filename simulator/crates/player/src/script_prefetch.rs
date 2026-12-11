@@ -6,15 +6,16 @@ use crate::resource_preload::AheadRequest;
 
 impl HeadlessPlayer {
     pub(super) fn update_script_prefetch(&mut self) {
+        for (owner, diagnostic) in self.data_services.ordinary.drain_fes_preload_diagnostics() {
+            crate::compatibility_policy::record_diagnostic(&mut self.data_services.compatibility_policy,
+                &mut self.events, self.state.clock.frame, owner, diagnostic);
+        }
         if self.data_services.fast_forward {
             self.data_services.ordinary.update_prefetch(&self.scan.resources, &[], &[]);
             return;
         }
         let mut requests = Vec::new();
         let mut boundaries = Vec::new();
-        if let Some(driver) = self.fes.as_ref().and_then(|runtime| runtime.driver.as_ref()) {
-            self.collect_fes_prefetch(driver, &mut requests, &mut boundaries);
-        }
         for (_, runtime) in self.data_services.tasks.fes.runtimes().take(32) {
             if let Some(driver) = runtime.driver.as_ref() {
                 self.collect_fes_prefetch(driver, &mut requests, &mut boundaries);
@@ -52,10 +53,10 @@ impl HeadlessPlayer {
 
     fn collect_fes_prefetch(&self, driver: &fes_driver::FesScriptDriver,
         requests: &mut Vec<AheadRequest>, boundaries: &mut Vec<&'static str>) {
-        let scan = driver.interpreter.static_lookahead(20);
+        let scan = driver.prefetch_lookahead();
         if boundaries.len() < 16 { boundaries.push(scan.stopped); }
-        for command in scan.commands {
-            let words = command.parameters;
+        for command in &scan.commands {
+            let words = &command.parameters;
             if words.first().is_none_or(|word| word == b"wait") { continue; }
             let target = &words[0];
             let end = target.iter().position(|byte| *byte == b'[').unwrap_or(target.len());

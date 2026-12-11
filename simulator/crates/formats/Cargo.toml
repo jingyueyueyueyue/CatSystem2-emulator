@@ -11,4 +11,5 @@ lewton = "=0.10.2"
 blowfish = "0.9.1"
 byteorder.workspace = true
 flate2.workspace = true
+rayon-core = "1.13"
 thiserror.workspace = true

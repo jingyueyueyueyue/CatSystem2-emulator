@@ -13,7 +13,7 @@ mod patch_profiles;
 
 #[path = "game_patch_manifest.rs"]
 pub mod game_patch_manifest;
-pub use game_patch_manifest::{GamePatchManifest, FesPatchRuleKind, PatchManifestSource};
+pub use game_patch_manifest::{FesPatchSource, GamePatchManifest, FesPatchRuleKind, PatchManifestSource};
 
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,8 +87,8 @@ pub struct ResourceRouter {
     declared_localization_patches: Vec<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     localization_font_family: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    patch_manifest_sources: Vec<PatchManifestSource>,
+    #[serde(default, skip_serializing_if = "game_patch_manifest::PatchManifestSources::is_empty")]
+    patch_manifest_sources: game_patch_manifest::PatchManifestSources,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     fes_patch_rules: Vec<game_patch_manifest::ResolvedFesPatchRule>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -119,7 +119,7 @@ impl Default for ResourceRouter {
             island_chinese_scene: None, island_chinese_fes: None, daydream_gbk_scene_archive: None,
             campanella_glyph_patch: None, localized_scene_encodings: Vec::new(),
             declared_localization_patches: Vec::new(), localization_font_family: None,
-            patch_manifest_sources: Vec::new(), fes_patch_rules: Vec::new(), ignored_empty_entries: Vec::new() }
+            patch_manifest_sources: Default::default(), fes_patch_rules: Vec::new(), ignored_empty_entries: Vec::new() }
     }
 }
 
@@ -149,13 +149,17 @@ pub(crate) fn encode_wide_name<'a>(name: &str, scratch: &'a mut [u16; MAX_PATH_U
 enum RouteSource<'a> { File(&'a [u16]), Archive(u8), Patch(usize) }
 
 impl ResourceRouter {
-    pub fn patch_manifest_sources(&self) -> &[PatchManifestSource] { &self.patch_manifest_sources }
+    pub fn patch_manifest_sources(&self) -> &[PatchManifestSource] { self.patch_manifest_sources.records() }
 
     /// Rules only authorize a named, implemented compatibility behavior on
     /// exact source bytes. Unknown opcodes and arbitrary FES rewrites are not
     /// expressible by this manifest.
     pub fn fes_patch_rules(&self, index: &crate::ResourceIndex, candidate: &crate::ResourceCandidate, bytes: &[u8]) -> Vec<FesPatchRuleKind> {
-        game_patch_manifest::matching_fes_rules(&self.fes_patch_rules, index, candidate, bytes)
+        self.fes_patch_rules_for_source(index, candidate, &FesPatchSource::new(bytes))
+    }
+
+    pub fn fes_patch_rules_for_source(&self, index: &crate::ResourceIndex, candidate: &crate::ResourceCandidate, source: &FesPatchSource<'_>) -> Vec<FesPatchRuleKind> {
+        game_patch_manifest::matching_fes_rules(&self.fes_patch_rules, index, candidate, source)
     }
 
     pub fn localization_font_family(&self) -> Option<&str> {
@@ -720,7 +724,7 @@ mod island_translation_tests {
                 assert_eq!(*path, index.root().join(pack));
                 assert_eq!(router.is_island_chinese_scene(&index, path), pack == "cnscene.int");
                 assert_eq!(router.is_island_chinese_fes(&index, path), pack == "cnfes.int");
-                let mut digest = crate::sha256::Sha256::default();
+                let mut digest = cs2_script::Sha256::default();
                 digest.update(&index.read_candidate(candidate).unwrap());
                 assert_eq!(digest.finish(), sha256);
             }
@@ -771,7 +775,7 @@ mod localization_manifest_tests {
         assert!(matches!(&scene.location, crate::ResourceLocation::Archive { path, .. }
             if *path == index.root().join("scene.int")));
         let bytes = index.read_candidate(scene).unwrap();
-        let mut digest = crate::sha256::Sha256::default();
+        let mut digest = cs2_script::Sha256::default();
         digest.update(&bytes);
         assert_eq!(digest.finish(), "4b027e93e53dd26746d5220c202e47cfadadc94fc4a6277aacb8f35ca12a75e2");
         assert!(!cs2_script::CstDocument::parse(&bytes).unwrap().records.is_empty());

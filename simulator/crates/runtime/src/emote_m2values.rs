@@ -229,7 +229,7 @@ impl CpuM2ValueTable {
                 }
                 continue;
             }
-            timers.submit_targets(
+            timers.submit_targets_in_place(
                 root,
                 driver,
                 variables,

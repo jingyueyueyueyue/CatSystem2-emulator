@@ -5,7 +5,7 @@ use super::readback::{RenderRevision, VersionedFrame};
 use crate::fes_task_platform::ImageList;
 use anyhow::{Context, Result, bail};
 use cs2_renderer::{Canvas, FrameMetadata, ImageDrawOptions, Point, Rect, RgbaFrame};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 type Key = (u32, String);
 
@@ -168,6 +168,15 @@ impl ListSurface {
     }
 }
 
+impl History {
+    fn matches_layer(&self, layer: &Layer) -> bool {
+        self.priority == layer.priority
+            && self.affine == layer.affine
+            && options_equal(&self.options, &layer.options)
+            && same_render_frame(&self.frame, &layer.frame)
+    }
+}
+
 fn intersection(a: Rect, b: Rect) -> Option<Rect> {
     let left = i64::from(a.x).max(i64::from(b.x));
     let top = i64::from(a.y).max(i64::from(b.y));
@@ -204,7 +213,7 @@ fn union(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
     }
 }
 
-fn options_equal(a: &ImageDrawOptions, b: &ImageDrawOptions) -> bool {
+pub(crate) fn options_equal(a: &ImageDrawOptions, b: &ImageDrawOptions) -> bool {
     a.position == b.position
         && a.scale_x.to_bits() == b.scale_x.to_bits()
         && a.scale_y.to_bits() == b.scale_y.to_bits()
@@ -220,7 +229,7 @@ fn options_equal(a: &ImageDrawOptions, b: &ImageDrawOptions) -> bool {
         && a.filter == b.filter
 }
 
-fn same_render_frame(left: &RgbaFrame, right: &RgbaFrame) -> bool {
+pub(crate) fn same_render_frame(left: &RgbaFrame, right: &RgbaFrame) -> bool {
     left.width() == right.width()
         && left.height() == right.height()
         && std::ptr::eq(left.pixels(), right.pixels())
@@ -272,6 +281,44 @@ fn bounds(
     })
 }
 
+pub(crate) fn fes_projection_current(host: &LoggingHost<'_>, id: u32) -> bool {
+    let native = &host.data_services.list_native;
+    let list = &host.data_services.tasks.fes.platform.lists[&id];
+    let Some(surface) = native.surfaces.get(&id) else { return false; };
+    if surface.size != list.size
+        || list.size.contains(&0)
+        || (list.submit && (list.force || host.scene.canvas.is_none()))
+        || native.animation_updates.contains_key(&id)
+        || native.entries.0.range((id, 0)..=(id, u32::MAX)).next().is_some()
+        || native.invalidated.range((id, 0)..=(id, u32::MAX)).next().is_some()
+        || !surface.intermediate.is_empty()
+        || surface.tiles.iter().any(|tile| tile.dirty.is_some())
+        || list.layers.len() != surface.history.len()
+    {
+        return false;
+    }
+    // A list can contain projections from several owners. Confirm the entire
+    // retained history before skipping preparation and the dirty-tile pass.
+    list.layers.iter().zip(&surface.history).all(|((key, layer), (old_key, old))| {
+        key == old_key && key.0 != u32::MAX && old.matches_layer(layer)
+    }) && host.scene.image_handles.get(&list.output).is_some_and(|frame| {
+        is_canonical_output(frame, surface.size) && is_unaliased_output(host, list.output)
+    })
+}
+
+fn is_canonical_output(frame: &RgbaFrame, size: [u32; 2]) -> bool {
+    [frame.width(), frame.height()] == size && frame.metadata() == FrameMetadata::raster(size)
+        && frame.hg_attributes() == &Default::default()
+}
+
+fn is_unaliased_output(host: &LoggingHost<'_>, handle: u32) -> bool {
+    host.data_services.image_wrapper_pixels.get(&handle).is_none_or(|pixel| {
+        !host.data_services.image_wrapper_pixels.iter().any(|(&wrapper, candidate)| {
+            wrapper != handle && candidate == pixel && host.scene.image_handles.contains_key(&wrapper)
+        })
+    })
+}
+
 pub(crate) fn compose(
     host: &mut LoggingHost<'_>,
     id: u32,
@@ -314,9 +361,7 @@ fn compose_inner(
     surface: &mut ListSurface,
 ) -> Result<()> {
     let list = &host.data_services.tasks.fes.platform.lists[&id];
-    let mut present = BTreeSet::new();
     for (key, layer) in &list.layers {
-        present.insert(key.clone());
         let native = key.0 == u32::MAX;
         let number = key
             .1
@@ -328,16 +373,12 @@ fn compose_inner(
                 .invalidated
                 .contains(&(id, key))
         });
+        let old = surface.history.get(key);
+        let changed = explicit
+            || old.is_none_or(|old| !native && !old.matches_layer(layer));
+        if !changed && !native { continue; }
         let current = bounds(host, id, key, layer, surface.size)?;
         let old = surface.history.remove(key);
-        let changed = explicit
-            || old.as_ref().is_none_or(|old| {
-                !native
-                    && (!same_render_frame(&old.frame, &layer.frame)
-                        || !options_equal(&old.options, &layer.options)
-                        || old.affine != layer.affine
-                        || old.priority != layer.priority)
-            });
         let history = if changed {
             let previous = old.as_ref().and_then(|old| old.bounds);
             if old.as_ref().is_some_and(|old| old.options.visible) {
@@ -370,7 +411,7 @@ fn compose_inner(
     let removed: Vec<_> = surface
         .history
         .keys()
-        .filter(|key| !present.contains(*key))
+        .filter(|key| !list.layers.contains_key(*key))
         .cloned()
         .collect();
     for key in removed {
@@ -419,13 +460,8 @@ fn compose_inner(
         list.force || force,
     );
     let same_size = [old.width(), old.height()] == surface.size;
-    let canonical = same_size && old.metadata() == FrameMetadata::raster(surface.size)
-        && old.hg_attributes() == &Default::default();
-    let unaliased = host.data_services.image_wrapper_pixels.get(&handle).is_none_or(|pixel| {
-        !host.data_services.image_wrapper_pixels.iter().any(|(&wrapper, candidate)| {
-            wrapper != handle && candidate == pixel && host.scene.image_handles.contains_key(&wrapper)
-        })
-    });
+    let canonical = is_canonical_output(old, surface.size);
+    let unaliased = is_unaliased_output(host, handle);
     if dirty.is_empty()
         && !(submit && forced)
         && (!submit || host.scene.canvas.is_some())
@@ -736,7 +772,9 @@ fn draw_list_layers(
             let previous_jobs = jobs.len();
             if !super::append_layer_jobs(host, id, key, layer, clips, &mut jobs) {
                 jobs.truncate(previous_jobs);
-                let (gpu, revision) = draw_list_group(canvas, &jobs, cleared && start == 0);
+                let (gpu, revision) = draw_list_group(
+                    canvas, &jobs, cleared && start == 0, if start == 0 { areas } else { &[] },
+                );
                 if gpu {
                     last_revision = revision;
                 } else {
@@ -747,7 +785,9 @@ fn draw_list_layers(
                 start = index + 1;
             }
         }
-        let (gpu, revision) = draw_list_group(canvas, &jobs, cleared && start == 0);
+        let (gpu, revision) = draw_list_group(
+            canvas, &jobs, cleared && start == 0, if start == 0 { areas } else { &[] },
+        );
         if gpu {
             last_revision = revision;
         } else {
@@ -763,12 +803,12 @@ fn draw_list_layers(
 
 #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
 fn draw_list_group(
-    canvas: &mut Canvas, jobs: &[crate::gpu_raster::RasterJob<'_>], cleared: bool,
+    canvas: &mut Canvas, jobs: &[crate::gpu_raster::RasterJob<'_>], cleared: bool, clean_areas: &[Rect],
 ) -> (bool, Option<RenderRevision>) {
     // A list of bare copies already has a contiguous CPU read/write path.
     // Keep copies in a GPU batch only when it also does actual pixel blending.
     if jobs.iter().any(|job| !matches!(job.operation, crate::gpu_raster::Draw::Copy { .. })) {
-        crate::gpu_raster::draw_list_group(canvas, jobs, cleared)
+        crate::gpu_raster::draw_list_group(canvas, jobs, cleared, clean_areas)
     } else {
         (false, None)
     }
@@ -899,6 +939,50 @@ mod tests {
                 compose_inner(host, id, false, clip, &mut surface)?;
                 assert_eq!(host.scene.image_handles[&handle].pixels(), expected.pixels());
             }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn fes_projection_gate_observes_shared_layers_dirty_tiles_and_force() -> Result<()> {
+        let root = crate::tests::TempDir::new();
+        let mut player = crate::HeadlessPlayer::open_with_save_root(&root.0, root.0.join("profile"))?;
+        player.with_host(|host| {
+            let id = host.create_task_object(15, host.execution.current_task_id, b"FES list", b"")?;
+            host.initialize_fes_image_list(id, 4, 4)?;
+            let list = host.data_services.tasks.fes.platform.lists.get_mut(&id).unwrap();
+            list.submit = false;
+            let output = list.output;
+            let red = RgbaFrame::from_rgba8(1, 1, vec![255, 0, 0, 255])?;
+            let blue = RgbaFrame::from_rgba8(1, 1, vec![0, 0, 255, 255])?;
+            let layer = |frame, priority| Layer {
+                frame, options: ImageDrawOptions::new(Point::new(1, 1)), priority, affine: None,
+            };
+            list.layers.insert((id, "first".into()), layer(red, 1));
+            assert!(!fes_projection_current(host, id));
+            compose(host, id, false, None)?;
+            assert!(fes_projection_current(host, id));
+            let before = host.scene.image_handles[&output].clone();
+            assert_eq!(before.pixel(1, 1)?, cs2_renderer::Color::rgba(255, 0, 0, 255));
+
+            let other_owner = id + 1;
+            host.data_services.tasks.fes.platform.lists.get_mut(&id).unwrap()
+                .layers.insert((other_owner, "second".into()), layer(blue, 2));
+            assert!(!fes_projection_current(host, id));
+            compose(host, id, false, None)?;
+            assert!(fes_projection_current(host, id));
+            assert_eq!(host.scene.image_handles[&output].pixel(1, 1)?,
+                cs2_renderer::Color::rgba(0, 0, 255, 255));
+            assert_eq!(before.pixel(1, 1)?, cs2_renderer::Color::rgba(255, 0, 0, 255));
+
+            host.data_services.list_native.surfaces.get_mut(&id).unwrap().invalidate_all();
+            assert!(!fes_projection_current(host, id));
+            compose(host, id, false, None)?;
+            assert!(fes_projection_current(host, id));
+            let list = host.data_services.tasks.fes.platform.lists.get_mut(&id).unwrap();
+            list.submit = true;
+            list.force = true;
+            assert!(!fes_projection_current(host, id));
             Ok(())
         })
     }

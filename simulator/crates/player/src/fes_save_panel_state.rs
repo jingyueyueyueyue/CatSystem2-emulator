@@ -157,12 +157,12 @@ fn validate_record(record: &cell::Cell) -> Result<()> {
 pub(super) mod css {
     use super::*;
     type Value = (u32, u32, u32, Vec<u8>);
-    pub(crate) fn serialize<S: Serializer>(v: &Option<CssFile>, s: S) -> std::result::Result<S::Ok, S::Error> {
-        v.as_ref().map(|file| (file.tag(), file.capacity(), file.used_len(), file.storage().to_vec())).serialize(s)
+    pub(crate) fn serialize<S: Serializer>(v: &Option<Arc<CssReadView>>, s: S) -> std::result::Result<S::Ok, S::Error> {
+        v.as_ref().map(|file| (file.tag(), file.capacity(), file.used_len(), file.storage())).serialize(s)
     }
-    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<CssFile>, D::Error> {
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<Arc<CssReadView>>, D::Error> {
         Option::<Value>::deserialize(d)?.map(|(tag, capacity, used, storage)|
-            CssFile::from_storage_state(tag, capacity, used, storage)
+            CssReadView::from_storage_state(tag, capacity, used, storage).map(Arc::new)
                 .map_err(cs2_runtime::graph_serde::de::Error::custom)).transpose()
     }
 }
@@ -173,6 +173,6 @@ pub(super) mod image {
     }
     pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<cs2_renderer::RgbaFrame>, D::Error> {
         Option::<ImageFrameSnapshot>::deserialize(d)?.map(|frame|
-            crate::image_manager::restore_frame(&frame).map_err(cs2_runtime::graph_serde::de::Error::custom)).transpose()
+            crate::image_manager::restore_owned_frame(frame).map_err(cs2_runtime::graph_serde::de::Error::custom)).transpose()
     }
 }

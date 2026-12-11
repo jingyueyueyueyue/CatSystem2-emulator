@@ -12,7 +12,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -312,6 +312,42 @@ struct LoadedMovie {
     has_audio: bool,
 }
 
+type MovieResolver = Arc<dyn Fn(&str) -> RuntimeResult<Box<dyn Read + Send>> + Send + Sync>;
+
+enum PreparedMovie {
+    Ready(LoadedMovie),
+    Missing,
+    Disabled,
+}
+
+struct MovieProbe {
+    resolve: MovieResolver,
+    enabled: bool,
+    #[cfg(not(target_os = "android"))]
+    ffmpeg: PathBuf,
+    #[cfg(target_os = "android")]
+    android_resources: Option<Arc<ResourceIndex>>,
+}
+
+struct MovieProbeWork {
+    probe: MovieProbe,
+    request: MovieRequest,
+    sender: mpsc::SyncSender<RuntimeResult<PreparedMovie>>,
+}
+
+pub(super) struct MovieProbeTicket {
+    work: Option<MovieProbeWork>,
+    response: mpsc::Receiver<RuntimeResult<PreparedMovie>>,
+}
+
+pub(super) struct MovieStartTicket {
+    state: Option<PlaybackState>,
+    response: mpsc::Receiver<RuntimeResult<()>>,
+    deadline: Instant,
+    failure: Option<RuntimeError>,
+    _owner: Arc<()>,
+}
+
 enum MovieCommand {
     Pause(bool, mpsc::SyncSender<RuntimeResult<()>>),
     HostPause(mpsc::SyncSender<RuntimeResult<()>>),
@@ -356,11 +392,26 @@ struct ActiveMovie {
     last_time: Arc<AtomicU64>,
     looped: bool,
     thread: Option<JoinHandle<()>>,
+    stop: Option<PendingMovieStop>,
+}
+
+struct PendingMovieStop {
+    frame: Option<Arc<MovieFrame>>,
+    time: Option<f64>,
+    deadline: Instant,
+    timed_out: bool,
+}
+
+pub(super) struct MoviePauseTicket {
+    response: mpsc::Receiver<RuntimeResult<()>>,
+    deadline: Instant,
 }
 
 impl Drop for ActiveMovie {
     fn drop(&mut self) {
-        let _ = self.commands.send(MovieCommand::Stop);
+        if self.stop.is_none() && self.thread.as_ref().is_some_and(|worker| !worker.is_finished()) {
+            let _ = self.commands.send(MovieCommand::Stop);
+        }
         self.decoders.cancel();
         if let Some(worker) = self.thread.take() {
             let _ = worker.join();
@@ -375,11 +426,12 @@ struct Completion {
 }
 
 pub struct MpegMovieHost {
-    resolve: Arc<dyn Fn(&str) -> RuntimeResult<Box<dyn Read + Send>> + Send + Sync>,
+    resolve: MovieResolver,
     loaded: Option<LoadedMovie>,
     ffmpeg: PathBuf,
     next_handle: u64,
     active: HashMap<u64, ActiveMovie>,
+    awaiting_first_frame: Option<(u64, Weak<()>)>,
     completed: HashMap<u64, Completion>,
     surface: Arc<MovieFrameSurface>,
     presenter: Option<Arc<dyn MovieFramePresenter>>,
@@ -417,7 +469,7 @@ mod native_release_trace_tests {
             plane.active.insert(7, ActiveMovie {
                 commands, decoders: Arc::default(), finished,
                 last_time: Arc::new(AtomicU64::new(0.0f64.to_bits())),
-                looped: false, thread: None,
+                looped: false, thread: None, stop: None,
             });
             player.movie_host.planes.movies.insert(99, crate::movie_plane::PlaneMovie {
                 target: 99, kind: crate::movie_plane::PlaneMovieKind::Movie,
@@ -435,6 +487,290 @@ mod native_release_trace_tests {
             // consume it early or turn a successful release into an error.
             assert!(player.movie_host.poll().is_err());
         }
+    }
+
+    #[test]
+    fn movie_native_pause_and_stop_wait_once_for_their_worker() -> anyhow::Result<()> {
+        use cs2_script::NativeReturn;
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let saves = crate::tests::TempDir::new();
+        let mut player = crate::HeadlessPlayer::open_with_save_root(root, &saves.0)?;
+        player.enable_host_async_images();
+        player.movie_resources.insert(22, "fixture.mpg".into());
+        player.movie_playbacks.insert(22, 1);
+        let (commands, receiver) = mpsc::channel();
+        let (finished_sender, finished) = mpsc::channel();
+        player.movie_host.active.insert(1, ActiveMovie {
+            commands, decoders: Arc::default(), finished,
+            last_time: Arc::new(AtomicU64::new(0.25f64.to_bits())),
+            looped: false, thread: None, stop: None,
+        });
+        let frame = Arc::new(MovieFrame {
+            width: 1, height: 1, presentation_time: 0.25, rgba: Arc::from([10, 20, 30, 255]),
+        });
+        let surface = player.movie_host.frame_surface();
+        surface.present(1, frame.clone())?;
+        let args = 22u32.to_le_bytes();
+        player.with_host(|host| {
+            assert_eq!(host.control_movie_native(1083, &args)?, NativeReturn::Retry);
+            let MovieCommand::Pause(true, acknowledge) = receiver.try_recv()? else {
+                anyhow::bail!("movie worker did not receive pause");
+            };
+            assert_eq!(host.control_movie_native(1083, &args)?, NativeReturn::Retry);
+            assert!(matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            acknowledge.send(Ok(()))?;
+            assert_eq!(host.control_movie_native(1083, &args)?, NativeReturn::Value(1));
+
+            assert_eq!(host.control_movie_native(267, &args)?, NativeReturn::Retry);
+            assert!(matches!(receiver.try_recv()?, MovieCommand::Stop));
+            assert_eq!(host.control_movie_native(267, &args)?, NativeReturn::Retry);
+            assert!(matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            finished_sender.send(Ok(()))?;
+            assert_eq!(host.control_movie_native(267, &args)?, NativeReturn::Value(1));
+            assert_eq!(host.control_movie_native(269, &args)?, NativeReturn::Value(0));
+            assert!(host.data_services.movie_controls.is_empty());
+            Ok(())
+        })?;
+        let (owner, retained) = surface.latest()?.ok_or_else(|| error("stopped movie lost its frame"))?;
+        assert_eq!(owner, 1);
+        assert!(Arc::ptr_eq(&retained, &frame));
+        assert!(!player.movie_host.replay_finished_naturally(1));
+        Ok(())
+    }
+
+    #[test]
+    fn movie_native_release_discards_plane_after_worker_failure() -> anyhow::Result<()> {
+        use cs2_script::NativeReturn;
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let saves = crate::tests::TempDir::new();
+        let mut player = crate::HeadlessPlayer::open_with_save_root(root, &saves.0)?;
+        player.enable_host_async_images();
+        let handle = 22u32;
+        let playback = 1;
+        player.movie_resources.insert(handle, "fixture.mpg".into());
+        player.movie_playbacks.insert(handle, playback);
+        let mut plane = player.movie_host.fork_movie_player();
+        let (commands, receiver) = mpsc::channel();
+        let (finished_sender, finished) = mpsc::channel();
+        plane.active.insert(playback, ActiveMovie {
+            commands, decoders: Arc::default(), finished,
+            last_time: Arc::new(AtomicU64::new(0.25f64.to_bits())),
+            looped: false, thread: None, stop: None,
+        });
+        let surface = plane.frame_surface();
+        surface.present(playback, Arc::new(MovieFrame {
+            width: 1, height: 1, presentation_time: 0.25, rgba: Arc::from([10, 20, 30, 255]),
+        }))?;
+        player.movie_host.planes.movies.insert(handle, crate::movie_plane::PlaneMovie {
+            target: 99, kind: crate::movie_plane::PlaneMovieKind::Movie,
+            at: [0.; 3], size: [1.; 2], player: Box::new(plane),
+        });
+        let args = handle.to_le_bytes();
+        player.with_host(|host| {
+            assert_eq!(host.control_movie_native(268, &args)?, NativeReturn::Retry);
+            assert!(matches!(receiver.try_recv()?, MovieCommand::Stop));
+            assert_eq!(host.control_movie_native(268, &args)?, NativeReturn::Retry);
+            assert!(matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            assert!(surface.retained_frame()?.is_some());
+
+            finished_sender.send(Err(error("movie device close failed")))?;
+            assert!(host.control_movie_native(268, &args).is_err());
+            assert!(host.data_services.movie_controls.is_empty());
+            assert_eq!(host.control_movie_native(268, &args)?, NativeReturn::Value(1));
+            assert_eq!(host.control_movie_native(268, &0u32.to_le_bytes())?, NativeReturn::Value(0));
+            Ok(())
+        })?;
+        assert!(surface.retained_frame()?.is_none());
+        assert!(!player.movie_host.is_plane_movie(handle));
+        assert!(!player.movie_resources.contains_key(&handle));
+        assert!(!player.movie_playbacks.contains_key(&handle));
+        Ok(())
+    }
+
+    #[test]
+    fn movie_native_probe_waits_for_the_previous_worker_and_freezes_the_request() -> anyhow::Result<()> {
+        use cs2_script::{NativeReturn, Vm};
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let saves = crate::tests::TempDir::new();
+        let mut player = crate::HeadlessPlayer::open_with_save_root(root, &saves.0)?;
+        player.enable_host_async_images();
+        let (opened_sender, opened) = mpsc::channel();
+        player.movie_host = MpegMovieHost::new(move |name| {
+            let _ = opened_sender.send(name.to_owned());
+            Err(RuntimeError::ResourceNotFound(name.to_owned()))
+        });
+        player.movie_resources.insert(22, "old.mpg".into());
+        player.movie_playbacks.insert(22, 1);
+        let (commands, receiver) = mpsc::channel();
+        let (finished_sender, finished) = mpsc::channel();
+        player.movie_host.active.insert(1, ActiveMovie {
+            commands, decoders: Arc::default(), finished,
+            last_time: Arc::new(AtomicU64::new(f64::NAN.to_bits())),
+            looped: false, thread: None, stop: None,
+        });
+        let mut vm = Vm::new();
+        vm.bind_external(vec![0; 64])?;
+        let address = 0x8000_0000u32;
+        let args = address.to_le_bytes();
+        vm.write(address, b"movie.int/frozen.mpg\0")?;
+        player.with_host(|host| {
+            assert_eq!(host.load_movie_native(&args, &mut vm)?, NativeReturn::Retry);
+            assert!(matches!(receiver.try_recv()?, MovieCommand::Stop));
+            vm.write(address, b"movie.int/changed.mpg\0")?;
+            assert_eq!(host.load_movie_native(&args, &mut vm)?, NativeReturn::Retry);
+            assert!(matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            assert!(matches!(opened.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            finished_sender.send(Ok(()))?;
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let result = host.load_movie_native(&args, &mut vm)?;
+                if result != NativeReturn::Retry {
+                    assert_eq!(result, NativeReturn::Value(0));
+                    break;
+                }
+                anyhow::ensure!(Instant::now() < deadline, "movie probe never completed");
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(opened.try_recv()?, "movie.int/frozen.mpg");
+            assert!(matches!(opened.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            Ok(())
+        })?;
+        assert!(player.movie_resources.is_empty());
+        assert!(player.movie_playbacks.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn movie_first_frame_ticket_owns_startup_errors_and_reaps_the_worker() -> anyhow::Result<()> {
+        for fail in [false, true] {
+            let mut host = MpegMovieHost::new(|_| unreachable!());
+            let (commands, command_receiver) = mpsc::channel();
+            let (started, response) = mpsc::channel();
+            let (finished_sender, finished) = mpsc::channel();
+            host.active.insert(1, ActiveMovie {
+                commands, decoders: Arc::default(), finished,
+                last_time: Arc::new(AtomicU64::new(f64::NAN.to_bits())),
+                looped: false, thread: None, stop: None,
+            });
+            let owner = Arc::new(());
+            host.awaiting_first_frame = Some((1, Arc::downgrade(&owner)));
+            let mut ticket = MovieStartTicket {
+                state: Some(PlaybackState { handle: 1, resource: "fixture.mpg".into(), looped: false, paused: false }),
+                response, deadline: Instant::now() + START_TIMEOUT, failure: None, _owner: owner,
+            };
+            assert!(host.poll_play(&mut ticket)?.is_none());
+            if fail {
+                started.send(Err(error("first frame decode failed")))?;
+                finished_sender.send(Err(error("independent worker completion")))?;
+                host.poll()?;
+                assert!(host.active.contains_key(&1));
+                let Err(cause) = host.poll_play(&mut ticket) else { anyhow::bail!("movie start error was lost") };
+                assert!(cause.to_string().contains("first frame decode failed"));
+                assert!(matches!(command_receiver.try_recv()?, MovieCommand::Stop));
+                assert!(!host.active.contains_key(&1));
+                assert!(!host.completed.contains_key(&1));
+            } else {
+                started.send(Ok(()))?;
+                finished_sender.send(Ok(()))?;
+                host.poll()?;
+                assert!(host.active.contains_key(&1));
+                assert_eq!(host.poll_play(&mut ticket)?.unwrap().handle, 1);
+                assert!(host.finished(1)?);
+                assert!(host.replay_finished_naturally(1));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn movie_plane_owned_load_retries_after_teardown_for_direct_and_queued_commands() -> anyhow::Result<()> {
+        use cs2_script::{Host, NativeReturn, Vm};
+
+        for queued in [false, true] {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+            let saves = crate::tests::TempDir::new();
+            let mut player = crate::HeadlessPlayer::open_with_save_root(root, &saves.0)?;
+            player.enable_host_async_images();
+            let (opened_sender, opened) = mpsc::channel();
+            player.movie_host = MpegMovieHost::new(move |name| {
+                let _ = opened_sender.send(name.to_owned());
+                Err(RuntimeError::ResourceNotFound(name.to_owned()))
+            });
+            let mut vm = Vm::new();
+            vm.bind_external(vec![0; 128])?;
+            let address = 0x8000_0010u32;
+            let target = player.with_host(|host| {
+                Ok(host.create_task_object(2, host.execution.current_task_id, b"movie plane", b"")?)
+            })?;
+            let mut plane = player.movie_host.fork_movie_player();
+            let (commands, receiver) = mpsc::channel();
+            let (finished_sender, finished) = mpsc::channel();
+            plane.active.insert(1, ActiveMovie {
+                commands, decoders: Arc::default(), finished,
+                last_time: Arc::new(AtomicU64::new(f64::NAN.to_bits())),
+                looped: false, thread: None, stop: None,
+            });
+            player.movie_host.planes.movies.insert(22, crate::movie_plane::PlaneMovie {
+                target, kind: crate::movie_plane::PlaneMovieKind::Movie,
+                at: [0.; 3], size: [1.; 2], player: Box::new(plane),
+            });
+            player.movie_resources.insert(22, "movie.int/old.mpg".into());
+            player.movie_playbacks.insert(22, 1);
+            let args = if queued {
+                vm.write(address + 12, b"movie.int/frozen.mpg\0")?;
+                [target, 43, 0, address].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>()
+            } else {
+                vm.write(address, b"movie.int/frozen.mpg\0")?;
+                [target, address].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>()
+            };
+            player.with_host(|host| {
+                if queued {
+                    assert_eq!(host.call(70, &args, &mut vm)?, NativeReturn::Value(1));
+                    assert!(!host.update_task_command_buffers(target, 4096)?);
+                } else {
+                    assert_eq!(host.call(701, &args, &mut vm)?, NativeReturn::Retry);
+                }
+                assert!(matches!(receiver.try_recv()?, MovieCommand::Stop));
+                vm.write(address + if queued { 12 } else { 0 }, b"movie.int/changed.mpg\0")?;
+                if queued {
+                    assert!(!host.update_task_command_buffers(target, 4096)?);
+                } else {
+                    assert_eq!(host.call(701, &args, &mut vm)?, NativeReturn::Retry);
+                }
+                assert!(matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)));
+                assert!(matches!(opened.try_recv(), Err(mpsc::TryRecvError::Empty)));
+                assert!(host.media.movie_resources.contains_key(&22));
+                finished_sender.send(Ok(()))?;
+
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let done = if queued {
+                        host.update_task_command_buffers(target, 4096)?
+                    } else {
+                        match host.call(701, &args, &mut vm)? {
+                            NativeReturn::Continue => true,
+                            NativeReturn::Retry => false,
+                            other => anyhow::bail!("unexpected movie plane load return: {other:?}"),
+                        }
+                    };
+                    if done { break; }
+                    anyhow::ensure!(Instant::now() < deadline, "movie plane probe never completed");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                assert_eq!(opened.try_recv()?, "movie.int/frozen.mpg");
+                assert!(matches!(opened.try_recv(), Err(mpsc::TryRecvError::Empty)));
+                Ok(())
+            })?;
+            assert!(player.movie_host.planes.pending_loads.is_empty());
+            assert!(player.movie_resources.is_empty());
+            assert!(player.movie_playbacks.is_empty());
+            assert!(!player.scene_nodes[&target].initialized);
+        }
+        Ok(())
     }
 }
 
@@ -479,6 +815,7 @@ impl MpegMovieHost {
             ffmpeg: ffmpeg.into(),
             next_handle: 1,
             active: HashMap::new(),
+            awaiting_first_frame: None,
             completed: HashMap::new(),
             surface: Arc::new(MovieFrameSurface::default()),
             presenter: None,
@@ -571,6 +908,10 @@ impl MpegMovieHost {
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
     }
+
+    pub(super) fn synchronize_idle_host_pause(&self, player: &Self) {
+        player.host_paused.store(self.host_paused.load(Ordering::Acquire), Ordering::Release);
+    }
     pub fn enabled(&self) -> bool {
         self.enabled
     }
@@ -631,10 +972,18 @@ impl MpegMovieHost {
             .retained_frame()?
             .filter(|(owner, _)| *owner == handle);
         let result = self.release(handle);
-        if let Some((owner, frame)) = frame {
-            self.surface.present(owner, frame)?;
+        self.preserve_stopped_frame(handle, frame.map(|(_, frame)| frame), time, result)
+    }
+
+    fn preserve_stopped_frame(
+        &mut self, handle: u64, frame: Option<Arc<MovieFrame>>, time: Option<f64>, result: RuntimeResult<()>,
+    ) -> RuntimeResult<()> {
+        let restored = frame.map_or(Ok(()), |frame| {
+            self.surface.present(handle, frame)?;
             self.show_on_window();
-        }
+            Ok(())
+        });
+        let result = result.and(restored);
         self.completed.insert(
             handle,
             Completion {
@@ -644,6 +993,48 @@ impl MpegMovieHost {
             },
         );
         result
+    }
+
+    pub(super) fn begin_stop_preserving_frame(&mut self, handle: u64) -> RuntimeResult<()> {
+        let time = self.presentation_time(handle)?;
+        let frame = self.surface.retained_frame()?
+            .filter(|(owner, _)| *owner == handle).map(|(_, frame)| frame);
+        let playback = self.active.get_mut(&handle)
+            .ok_or_else(|| error("movie stop lost its active playback"))?;
+        if playback.stop.is_none() {
+            playback.stop = Some(PendingMovieStop {
+                frame, time, deadline: Instant::now() + CONTROL_TIMEOUT, timed_out: false,
+            });
+            let _ = playback.commands.send(MovieCommand::Stop);
+        }
+        Ok(())
+    }
+
+    /// Request teardown of this movie player only. Existing stop tickets
+    /// already notified their worker and only need to discard any retained frame.
+    pub(super) fn begin_unload(&mut self) -> bool {
+        for playback in self.active.values_mut() {
+            if let Some(stop) = &mut playback.stop {
+                stop.frame = None;
+            } else {
+                playback.stop = Some(PendingMovieStop {
+                    frame: None, time: None, deadline: Instant::now() + CONTROL_TIMEOUT, timed_out: false,
+                });
+                let _ = playback.commands.send(MovieCommand::Stop);
+            }
+        }
+        !self.active.is_empty()
+    }
+
+    pub(super) fn poll_unload(&mut self) -> bool {
+        self.begin_unload();
+        let completed = self.active.iter_mut().filter_map(|(&handle, playback)| {
+            Self::try_finished(playback).map(|result| (handle, result))
+        }).collect::<Vec<_>>();
+        for (handle, result) in completed {
+            self.finish_stop(handle, result);
+        }
+        self.active.is_empty()
     }
 
     pub(super) fn replay_finished_naturally(&self, handle: u64) -> bool {
@@ -702,20 +1093,24 @@ impl MpegMovieHost {
         for movie in self.planes.movies.values_mut() {
             movie.player.poll()?;
         }
+        let awaiting = self.awaiting_first_frame.as_ref().map(|(handle, owner)| (*handle, owner.strong_count() != 0));
+        if let Some((handle, false)) = awaiting {
+            self.discard_start(handle);
+        }
         let completed = self
             .active
-            .iter()
-            .filter_map(|(&handle, playback)| match playback.finished.try_recv() {
-                Ok(result) => Some((handle, result)),
-                Err(mpsc::TryRecvError::Disconnected) => Some((
-                    handle,
-                    Err(error("movie worker exited without a completion result")),
-                )),
-                Err(mpsc::TryRecvError::Empty) => None,
+            .iter_mut()
+            .filter_map(|(&handle, playback)| {
+                if awaiting == Some((handle, true)) && playback.stop.is_none() { return None; }
+                Self::try_finished(playback).map(|result| (handle, result))
             })
             .collect::<Vec<_>>();
         let mut first_error = None;
         for (handle, result) in completed {
+            if self.active[&handle].stop.is_some() {
+                self.finish_stop(handle, result);
+                continue;
+            }
             let last_time = self.presentation_time(handle)?;
             self.active.remove(&handle); // Drop joins and cancels any decoder.
             if let Err(cause) = &result {
@@ -730,19 +1125,49 @@ impl MpegMovieHost {
                 },
             );
         }
+        if let Some((handle, false)) = awaiting && !self.active.contains_key(&handle) {
+            self.completed.remove(&handle);
+            self.awaiting_first_frame = None;
+        }
         first_error.map_or(Ok(()), |cause| Err(error(cause)))
     }
 
+    fn try_finished(playback: &mut ActiveMovie) -> Option<RuntimeResult<()>> {
+        if let Some(stop) = &mut playback.stop
+            && playback.thread.as_ref().is_some_and(|worker| !worker.is_finished())
+        {
+            if Instant::now() >= stop.deadline && !stop.timed_out {
+                playback.decoders.cancel();
+                stop.timed_out = true;
+            }
+            return None;
+        }
+        match playback.finished.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(error("movie worker exited without a completion result"))),
+            Err(mpsc::TryRecvError::Empty) => None,
+        }
+    }
+
+    fn finish_stop(&mut self, handle: u64, result: RuntimeResult<()>) {
+        let Some(stop) = self.active.get_mut(&handle).and_then(|playback| playback.stop.take()) else { return };
+        let Some(mut playback) = self.active.remove(&handle) else { return };
+        let panicked = playback.thread.take().is_some_and(|worker| worker.join().is_err());
+        let clear = self.clear_playback_surface(handle);
+        let result = if panicked {
+            Err(error("movie worker panicked during release"))
+        } else if stop.timed_out {
+            Err(error("movie stop did not complete: timed out waiting on channel"))
+        } else { result };
+        let _ = self.preserve_stopped_frame(handle, stop.frame, stop.time, result.and(clear));
+    }
+
     pub fn release(&mut self, handle: u64) -> RuntimeResult<()> {
-        let current_surface = self
-            .surface
-            .retained_frame()?
-            .is_some_and(|(owner, _)| owner == handle);
         let mut result = Ok(());
         if let Some(mut playback) = self.active.remove(&handle) {
             let mut completion = playback.finished.try_recv().ok();
             if completion.is_none() {
-                let _ = playback.commands.send(MovieCommand::Stop);
+                if playback.stop.is_none() { let _ = playback.commands.send(MovieCommand::Stop); }
                 completion = match playback.finished.recv_timeout(CONTROL_TIMEOUT) {
                     Ok(completion) => Some(completion),
                     Err(cause) => {
@@ -765,6 +1190,12 @@ impl MpegMovieHost {
         if let Some(completed) = self.completed.remove(&handle) {
             result = result.and(completed.result.map_err(error));
         }
+        result.and(self.clear_playback_surface(handle))
+    }
+
+    fn clear_playback_surface(&mut self, handle: u64) -> RuntimeResult<()> {
+        let current_surface = self.surface.retained_frame()?
+            .is_some_and(|(owner, _)| owner == handle);
         let surface_result = self.surface.clear(handle);
         if self
             .planes
@@ -778,10 +1209,11 @@ impl MpegMovieHost {
             self.surface.visible.store(false, Ordering::Release);
             self.planes.exclusive_pixels = None;
         }
-        result.and(surface_result)
+        surface_result
     }
 
     pub fn unload(&mut self) -> RuntimeResult<()> {
+        self.awaiting_first_frame = None;
         let handles = self
             .active
             .keys()
@@ -859,7 +1291,7 @@ impl MpegMovieHost {
         }
     }
 
-    fn send_pause(&self, handle: u64, paused: bool) -> RuntimeResult<()> {
+    pub(super) fn begin_pause(&self, handle: u64, paused: bool) -> RuntimeResult<MoviePauseTicket> {
         let playback = self
             .active
             .get(&handle)
@@ -869,7 +1301,27 @@ impl MpegMovieHost {
             .commands
             .send(MovieCommand::Pause(paused, acknowledge))
             .map_err(|_| error("movie worker stopped before pause"))?;
-        response
+        Ok(MoviePauseTicket { response, deadline: Instant::now() + CONTROL_TIMEOUT })
+    }
+
+    pub(super) fn poll_pause(
+        &mut self, handle: u64, ticket: &MoviePauseTicket,
+    ) -> RuntimeResult<Option<bool>> {
+        let result = match ticket.response.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) if Instant::now() < ticket.deadline => return Ok(None),
+            Err(mpsc::TryRecvError::Empty) => Err(error("movie pause was not acknowledged: timed out waiting on channel")),
+            Err(mpsc::TryRecvError::Disconnected) => Err(error("movie pause was not acknowledged: channel is empty and sending half is closed")),
+        };
+        match result {
+            Ok(()) => Ok(Some(true)),
+            Err(_) if self.finished(handle)? => Ok(Some(false)),
+            Err(cause) => Err(cause),
+        }
+    }
+
+    fn send_pause(&self, handle: u64, paused: bool) -> RuntimeResult<()> {
+        self.begin_pause(handle, paused)?.response
             .recv_timeout(CONTROL_TIMEOUT)
             .map_err(|cause| error(format!("movie pause was not acknowledged: {cause}")))?
     }
@@ -903,7 +1355,87 @@ impl MpegMovieHost {
         for handle in handles {
             self.release(handle)?;
         }
-        let movie = self.loaded.clone().expect("loaded above");
+        let (state, playback, started) = self.spawn_playback(request, count)?;
+        match started.recv_timeout(START_TIMEOUT) {
+            Ok(Ok(())) => {
+                self.active.insert(state.handle, playback);
+                self.show_on_window();
+                Ok(state)
+            }
+            Ok(Err(cause)) => {
+                drop(playback);
+                self.surface.clear(state.handle)?;
+                Err(cause)
+            }
+            Err(cause) => {
+                drop(playback);
+                self.surface.clear(state.handle)?;
+                Err(error(format!("movie did not decode/publish its first frame: {cause}")))
+            }
+        }
+    }
+
+    pub(super) fn begin_play(
+        &mut self, request: MovieRequest, count: u32,
+    ) -> RuntimeResult<MovieStartTicket> {
+        if !self.active.is_empty() {
+            return Err(error("movie startup requires an idle surface"));
+        }
+        let (state, playback, response) = self.spawn_playback(request, count)?;
+        let owner = Arc::new(());
+        self.awaiting_first_frame = Some((state.handle, Arc::downgrade(&owner)));
+        self.active.insert(state.handle, playback);
+        Ok(MovieStartTicket { state: Some(state), response, deadline: Instant::now() + START_TIMEOUT,
+            failure: None, _owner: owner })
+    }
+
+    pub(super) fn ready_for_start(&mut self) -> RuntimeResult<bool> {
+        self.poll()?;
+        Ok(self.active.is_empty())
+    }
+
+    pub(super) fn poll_play(&mut self, ticket: &mut MovieStartTicket) -> RuntimeResult<Option<PlaybackState>> {
+        let handle = ticket.state.as_ref().ok_or_else(|| error("movie start ticket already completed"))?.handle;
+        if ticket.failure.is_none() {
+            let acknowledgement = match ticket.response.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) if Instant::now() < ticket.deadline => return Ok(None),
+                Err(mpsc::TryRecvError::Empty) => Err(error("movie did not decode/publish its first frame: timed out waiting on channel")),
+                Err(mpsc::TryRecvError::Disconnected) => Err(error("movie did not decode/publish its first frame: channel is empty and sending half is closed")),
+            };
+            if acknowledgement.is_ok() && self.active.get(&handle).is_some_and(|playback| playback.stop.is_none()) {
+                self.awaiting_first_frame = None;
+                self.show_on_window();
+                return Ok(ticket.state.take());
+            }
+            ticket.failure = Some(acknowledgement.err().unwrap_or_else(|| error("movie was stopped before start completed")));
+            self.discard_start(handle);
+        }
+        if let Some(result) = self.active.get_mut(&handle).and_then(Self::try_finished) {
+            self.finish_stop(handle, result);
+        }
+        if self.active.contains_key(&handle) { return Ok(None); }
+        self.awaiting_first_frame = None;
+        self.completed.remove(&handle);
+        Err(ticket.failure.take().unwrap_or_else(|| error("movie startup failed")))
+    }
+
+    fn discard_start(&mut self, handle: u64) {
+        let Some(playback) = self.active.get_mut(&handle) else { return };
+        if playback.stop.is_none() {
+            playback.stop = Some(PendingMovieStop {
+                frame: None, time: None, deadline: Instant::now() + CONTROL_TIMEOUT, timed_out: false,
+            });
+            let _ = playback.commands.send(MovieCommand::Stop);
+        }
+        if !playback.decoders.cancelled.load(Ordering::Acquire) { playback.decoders.cancel(); }
+    }
+
+    fn spawn_playback(
+        &mut self, request: MovieRequest, count: u32,
+    ) -> RuntimeResult<(PlaybackState, ActiveMovie, mpsc::Receiver<RuntimeResult<()>>)> {
+        let movie = self.loaded.as_ref().filter(|movie| movie.resource == request.resource).cloned()
+            .ok_or_else(|| error("movie startup has no matching loaded resource"))?;
         #[cfg(target_os = "android")]
         let mut movie = movie;
         self.show_on_window();
@@ -990,31 +1522,9 @@ impl MpegMovieHost {
             last_time,
             looped,
             thread: Some(worker),
+            stop: None,
         };
-        match started_receiver.recv_timeout(START_TIMEOUT) {
-            Ok(Ok(())) => {
-                self.active.insert(handle, playback);
-                self.show_on_window();
-                Ok(PlaybackState {
-                    handle,
-                    resource: request.resource,
-                    looped,
-                    paused: false,
-                })
-            }
-            Ok(Err(cause)) => {
-                drop(playback);
-                self.surface.clear(handle)?;
-                Err(cause)
-            }
-            Err(cause) => {
-                drop(playback);
-                self.surface.clear(handle)?;
-                Err(error(format!(
-                    "movie did not decode/publish its first frame: {cause}"
-                )))
-            }
-        }
+        Ok((PlaybackState { handle, resource: request.resource, looped, paused: false }, playback, started_receiver))
     }
 }
 
@@ -1024,10 +1534,8 @@ impl Drop for MpegMovieHost {
     }
 }
 
-impl MovieHost for MpegMovieHost {
-    fn load(&mut self, request: MovieRequest) -> RuntimeResult<MovieLoadResult> {
-        // Never reuse the previous asset after a failed load.
-        self.loaded = None;
+impl MovieProbe {
+    fn prepare(&self, request: MovieRequest) -> RuntimeResult<PreparedMovie> {
         #[cfg(target_os = "android")]
         let trace = Arc::new(crate::movie_android::MovieTrace::begin());
         #[cfg(target_os = "android")]
@@ -1035,12 +1543,12 @@ impl MovieHost for MpegMovieHost {
         if !self.enabled {
             #[cfg(target_os = "android")]
             trace.event("disabled", format_args!("reason=playback_setting"));
-            return Ok(MovieLoadResult::Disabled);
+            return Ok(PreparedMovie::Disabled);
         }
         #[cfg(not(target_os = "android"))]
         let reader = match (self.resolve)(&request.resource) {
             Ok(reader) => reader,
-            Err(RuntimeError::ResourceNotFound(_)) => return Ok(MovieLoadResult::Missing),
+            Err(RuntimeError::ResourceNotFound(_)) => return Ok(PreparedMovie::Missing),
             Err(cause) => return Err(cause),
         };
         #[cfg(not(target_os = "android"))]
@@ -1056,7 +1564,7 @@ impl MovieHost for MpegMovieHost {
             ).inspect_err(|cause| trace.event("resolve_error", format_args!("{cause:?}")))?;
             let Some(candidate) = candidate else {
                 trace.event("missing", format_args!("source=indexed"));
-                return Ok(MovieLoadResult::Missing);
+                return Ok(PreparedMovie::Missing);
             };
             let value = candidate.value;
             let source = match &value.location {
@@ -1076,7 +1584,7 @@ impl MovieHost for MpegMovieHost {
                 .inspect_err(|cause| trace.event("signature_error", format_args!("{cause:?}")))?,
             Err(RuntimeError::ResourceNotFound(_)) => {
                 trace.event("missing", format_args!("source=open"));
-                return Ok(MovieLoadResult::Missing);
+                return Ok(PreparedMovie::Missing);
             }
             Err(cause) => {
                 trace.event("open_error", format_args!("{cause:?}"));
@@ -1101,7 +1609,7 @@ impl MovieHost for MpegMovieHost {
                 "movie dimensions exceed the 64 MiB decoded frame limit",
             ));
         }
-        self.loaded = Some(LoadedMovie {
+        Ok(PreparedMovie::Ready(LoadedMovie {
             resource: request.resource,
             rate_percent: Arc::new(AtomicU32::new(100)),
             #[cfg(not(target_os = "android"))]
@@ -1111,12 +1619,63 @@ impl MovieHost for MpegMovieHost {
             #[cfg(target_os = "android")]
             trace,
             format,
-            metadata: metadata.clone(),
+            metadata,
             width: width.into(),
             height: height.into(),
             has_audio,
-        });
-        Ok(MovieLoadResult::Ready(metadata))
+        }))
+    }
+}
+
+impl MpegMovieHost {
+    fn probe(&self) -> MovieProbe {
+        MovieProbe {
+            resolve: Arc::clone(&self.resolve), enabled: self.enabled,
+            #[cfg(not(target_os = "android"))]
+            ffmpeg: self.ffmpeg.clone(),
+            #[cfg(target_os = "android")]
+            android_resources: self.android_resources.clone(),
+        }
+    }
+
+    fn install_probed(&mut self, prepared: PreparedMovie) -> MovieLoadResult {
+        match prepared {
+            PreparedMovie::Missing => MovieLoadResult::Missing,
+            PreparedMovie::Disabled => MovieLoadResult::Disabled,
+            PreparedMovie::Ready(movie) => {
+                let metadata = movie.metadata.clone();
+                self.loaded = Some(movie);
+                MovieLoadResult::Ready(metadata)
+            }
+        }
+    }
+
+    pub(super) fn begin_load(&mut self, request: MovieRequest) -> MovieProbeTicket {
+        self.loaded = None;
+        let (sender, response) = mpsc::sync_channel(1);
+        MovieProbeTicket { work: Some(MovieProbeWork { probe: self.probe(), request, sender }), response }
+    }
+
+    pub(super) fn poll_load(&mut self, ticket: &mut MovieProbeTicket) -> RuntimeResult<Option<MovieLoadResult>> {
+        if let Some(work) = ticket.work.take() {
+            ticket.work = crate::resource_workers::submit(crate::resource_workers::Priority::Demand, work, |work| {
+                let _ = work.sender.send(work.probe.prepare(work.request));
+            }).err();
+            return Ok(None);
+        }
+        match ticket.response.try_recv() {
+            Ok(result) => result.map(|prepared| Some(self.install_probed(prepared))),
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::TryRecvError::Disconnected) => Err(error("movie resource probe worker exited without a result")),
+        }
+    }
+}
+
+impl MovieHost for MpegMovieHost {
+    fn load(&mut self, request: MovieRequest) -> RuntimeResult<MovieLoadResult> {
+        self.loaded = None;
+        let prepared = self.probe().prepare(request)?;
+        Ok(self.install_probed(prepared))
     }
 
     fn play(&mut self, request: MovieRequest) -> RuntimeResult<PlaybackState> {
@@ -1215,6 +1774,14 @@ struct DecodedStream<T> {
     packets: mpsc::Receiver<RuntimeResult<Option<T>>>,
     cancellation: Cancellation,
     worker: Option<JoinHandle<()>>,
+}
+
+impl<T> DecodedStream<T> {
+    fn try_recv(&self) -> std::result::Result<RuntimeResult<Option<T>>, mpsc::TryRecvError> {
+        let packet = self.packets.try_recv()?;
+        self.cancellation.notify_queue_space();
+        Ok(packet)
+    }
 }
 
 // Decoder timing belongs to the internal scheduler. Keep public MovieFrame
@@ -1439,11 +2006,16 @@ fn video_stream(
             let result =
                 (|| {
                     let frame_length = width as usize * height as usize * 4;
+                    let buffer_limit = (64 * 1024 * 1024 / frame_length).clamp(1, 4);
                     let mut frames = 0_u64;
                     let mut previous = 0.0;
+                    let mut buffers: Vec<Arc<[u8]>> = Vec::new();
                     loop {
-                        let mut rgba = vec![0; frame_length];
-                        if !read_packet(&mut stdout, &mut rgba)? {
+                        let mut rgba = buffers.iter().position(|buffer| Arc::strong_count(buffer) == 1
+                            && Arc::weak_count(buffer) == 0).map(|index| buffers.swap_remove(index))
+                            .unwrap_or_else(|| std::iter::repeat_n(0, frame_length).collect());
+                        let bytes = Arc::get_mut(&mut rgba).ok_or_else(|| error("movie decoder buffer is shared"))?;
+                        if !read_packet(&mut stdout, bytes)? {
                             break;
                         }
                         let timing = process.timestamps.recv_timeout(CONTROL_TIMEOUT).map_err(
@@ -1460,6 +2032,11 @@ fn video_stream(
                         }
                         previous = time;
                         frames += 1;
+                        // The decoder alone may write a buffer. Published frames
+                        // retain their own immutable reference until rendering ends.
+                        if buffers.len() < buffer_limit {
+                            buffers.push(Arc::clone(&rgba));
+                        }
                         if !send_bounded(
                             &sender,
                             Ok(Some(DecodedVideo {
@@ -1467,7 +2044,7 @@ fn video_stream(
                                     width,
                                     height,
                                     presentation_time: time,
-                                    rgba: rgba.into(),
+                                    rgba,
                                 }),
                                 duration: timing.duration,
                             })),
@@ -2094,6 +2671,7 @@ fn run_iteration(
         )
         .unwrap_or(1.0 / 30.0);
     let mut last_interval = nominal_frame;
+    let mut wake_command = None;
     loop {
         if group.cancelled.load(Ordering::Acquire) {
             if let Some(output) = audio.as_mut() {
@@ -2102,7 +2680,7 @@ fn run_iteration(
             return Ok(false);
         }
         // Process control before inspecting potentially full decoder queues.
-        while let Ok(command) = commands.try_recv() {
+        while let Some(command) = wake_command.take().or_else(|| commands.try_recv().ok()) {
             match command {
                 MovieCommand::Stop => {
                     if let Some(output) = audio.as_mut() {
@@ -2142,7 +2720,7 @@ fn run_iteration(
             }
         }
         if next_video.is_none() && !video_eof {
-            match video.packets.try_recv() {
+            match video.try_recv() {
                 Ok(frame) => match frame? {
                     Some(frame) => next_video = Some(frame),
                     None => video_eof = true,
@@ -2157,7 +2735,7 @@ fn run_iteration(
             && !audio_eof
             && let Some(stream) = audio_stream.as_ref()
         {
-            match stream.packets.try_recv() {
+            match stream.try_recv() {
                 Ok(samples) => match samples? {
                     Some(samples) => pending_pcm = Some(samples),
                     None => {
@@ -2176,6 +2754,7 @@ fn run_iteration(
         clock.configure(paused || suspended || !running, rate_percent);
         if !running
             && suspended
+            && started.is_some()
             && let Some(frame) = next_video.as_ref()
         {
             surface.present(handle, frame.frame.clone())?;
@@ -2273,7 +2852,24 @@ fn run_iteration(
             }
         }
         if !consumed_packet && pcm.output_frames == submitted_before {
-            thread::sleep(Duration::from_millis(2));
+            let until_video = next_video.as_ref().map_or(0.002, |video| {
+                (video.frame.presentation_time - now - 0.001) * 100. / f64::from(rate_percent.max(1))
+            });
+            let seconds = if paused || suspended {
+                0.020
+            } else if audio.is_some() && (!audio_eof || pending_pcm.is_some()) {
+                until_video.clamp(0.001, 0.005)
+            } else {
+                until_video.clamp(0.001, 0.020)
+            };
+            match commands.recv_timeout(Duration::from_secs_f64(seconds)) {
+                Ok(command) => wake_command = Some(command),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if let Some(output) = audio.as_mut() { output.stop()?; }
+                    return Ok(false);
+                }
+            }
         }
     }
 }

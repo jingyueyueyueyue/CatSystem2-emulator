@@ -227,9 +227,9 @@ pub(super) fn apply_effect(
         if verb == b"sysvoice" {
             host.ensure_fes_settings()?;
             if host.data_services.fes_globals.legacy_voice_channels.is_none() {
-                let startup = host.resources.startup_configuration()?;
+                let startup = host.resources.startup_configuration_ref()?;
                 let channels = (0..48).filter(|index| {
-                    startup.as_ref().is_some_and(|document| {
+                    startup.is_some_and(|document| {
                         super::xml_text(document, &format!("document/SYSTEMVOICE/ch{index:02}/name"))
                             .is_some_and(|name| !trim_nul(name).is_empty())
                     })

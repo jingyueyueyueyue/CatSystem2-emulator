@@ -364,7 +364,7 @@ fn command_path(bytes: Option<&[u8]>) -> Result<&[u8]> {
     Ok(&bytes[..end])
 }
 
-fn live_state(canvas: &crate::particle_canvas::ParticleCanvas) -> Result<LegacyModelState> {
+fn live_state(canvas: &crate::campanella_canvas::ParticleCanvas) -> Result<LegacyModelState> {
     LegacyModelState::from_live_nodes(canvas.root_overrides.clone(), canvas.nodes.iter().map(|node| ModelStateNode {
         name: node.name.clone(), parent: node.parent, alive: node.alive, overrides: node.overrides.clone(),
     }).collect()).map_err(|_| native_state_error("live model transform graph is invalid or excessive"))

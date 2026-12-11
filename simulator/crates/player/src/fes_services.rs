@@ -4,11 +4,35 @@ use anyhow::Result;
 use cs2_script::ExpressionState;
 
 use super::fes_driver::{FesDriverEffect, FesScriptDriver};
-use super::fes_tasks::FesTaskView;
+use super::fes_tasks::{FesExtraEffectHandler, FesTaskView};
 use super::{FesRuntime, LoggingHost};
 
 #[path = "fes_string_table.rs"]
-mod string_table;
+pub(super) mod string_table;
+
+const OBJECT_SERVICES: [FesExtraEffectHandler; 5] = [
+    super::fes_draw::apply_effect,
+    super::fes_motion::apply_effect,
+    super::fes_save_panel::apply_effect,
+    super::fes_controls::apply_effect,
+    super::fes_controls::apply_text_viewport_initializer,
+];
+
+type TableEffect = for<'a> fn(
+    &mut LoggingHost<'a>, &mut FesScriptDriver, &FesDriverEffect, &mut ExpressionState,
+) -> Result<bool>;
+
+const TABLE_SERVICES: [TableEffect; 3] = [
+    super::fes_gallery::apply_effect,
+    super::database_native::apply_fes_effect,
+    string_table::apply_effect,
+];
+
+const MEDIA_SERVICES: [FesExtraEffectHandler; 3] = [
+    super::fes_particle::apply_effect,
+    super::fes_sound::apply_effect,
+    super::fes_text::apply_effect,
+];
 
 pub(super) fn apply_effect(
     host: &mut LoggingHost<'_>, view: &FesTaskView, runtime: &mut FesRuntime,
@@ -27,25 +51,17 @@ pub(super) fn apply_effect(
     if let Some(result) = super::fes_window::apply_effect(host, view, driver, effect, shared)? {
         return Ok(Some(result));
     }
-    if matches!(effect, FesDriverEffect::Waiting { .. } | FesDriverEffect::CancelWait { .. }) {
-        if let Some(result) = super::fes_motion::apply_effect(host, view, runtime, driver, effect, shared)? {
+    // Explicit motion waits take priority over DRAW. Ordinary object commands
+    // reach DRAW before motion through the object service order below.
+    if matches!(effect, FesDriverEffect::Waiting { .. } | FesDriverEffect::CancelWait { .. })
+        && let Some(result) = super::fes_motion::apply_effect(host, view, runtime, driver, effect, shared)?
+    {
+        return Ok(Some(result));
+    }
+    for handle in OBJECT_SERVICES {
+        if let Some(result) = handle(host, view, runtime, driver, effect, shared)? {
             return Ok(Some(result));
         }
-    }
-    if let Some(result) = super::fes_draw::apply_effect(host, view, runtime, driver, effect, shared)? {
-        return Ok(Some(result));
-    }
-    if let Some(result) = super::fes_motion::apply_effect(host, view, runtime, driver, effect, shared)? {
-        return Ok(Some(result));
-    }
-    if let Some(result) = super::fes_save_panel::apply_effect(host, view, runtime, driver, effect, shared)? {
-        return Ok(Some(result));
-    }
-    if let Some(result) = super::fes_controls::apply_effect(host, view, runtime, driver, effect, shared)? {
-        return Ok(Some(result));
-    }
-    if let Some(result) = super::fes_controls::apply_text_viewport_initializer(host, view, runtime, driver, effect, shared)? {
-        return Ok(Some(result));
     }
     if host.apply_fes_external_variable(view.id, driver, effect, shared)? {
         return Ok(Some(true));
@@ -53,25 +69,20 @@ pub(super) fn apply_effect(
     if let Some(result) = super::fes_globals::apply_effect(host, view, runtime, driver, effect, shared)? {
         return Ok(Some(result));
     }
-    if super::fes_gallery::apply_effect(host, driver, effect, shared)? {
-        return Ok(Some(true));
+    for handle in TABLE_SERVICES {
+        if handle(host, driver, effect, shared)? {
+            return Ok(Some(true));
+        }
     }
-    if super::database_native::apply_fes_effect(host, driver, effect, shared)? {
-        return Ok(Some(true));
-    }
-    if string_table::apply_effect(host, driver, effect, shared)? {
-        return Ok(Some(true));
-    }
-    if let Some(result) = driver.apply_file_effect(host, effect, shared)? {
+    if let Some(result) = driver.apply_file_effect(host, view.id, effect, shared)? {
         return Ok(Some(result));
     }
-    if let Some(result) = super::fes_particle::apply_effect(host, view, runtime, driver, effect, shared)? {
-        return Ok(Some(result));
+    for handle in MEDIA_SERVICES {
+        if let Some(result) = handle(host, view, runtime, driver, effect, shared)? {
+            return Ok(Some(result));
+        }
     }
-    if let Some(result) = super::fes_sound::apply_effect(host, view, runtime, driver, effect, shared)? {
-        return Ok(Some(result));
-    }
-    super::fes_text::apply_effect(host, view, runtime, driver, effect, shared)
+    Ok(None)
 }
 
 pub(super) fn finish(

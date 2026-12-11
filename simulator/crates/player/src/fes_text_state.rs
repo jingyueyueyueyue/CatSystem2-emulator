@@ -93,6 +93,8 @@ impl FesTextStore {
         if self.next_surface >= 0 || self.banks.len() > MAX_BANKS
             || self.declarations.len() > 1_000_000 || self.initializers.len() > 1_000_000
             || self.waits.len() > MAX_BANKS
+            || self.remakes.len() > MAX_BANKS
+            || self.remakes.iter().any(|(&id, remake)| !owner(&id) || !remake.valid_for(id))
             || self.declarations.iter().any(|(id, _)| !owner(id))
             || self.initializers.keys().any(|(id, _)| !owner(id))
             || self.waits.iter().any(|(id, (_, name, _))| !owner(id) || !valid_name(name))
@@ -149,7 +151,7 @@ fn collect_bank<'a>(
         }
     }
     if let Some(projection) = &bank.projection {
-        if projection.owner != owner || projection.name != name || projection.bank != index
+        if projection.owner != owner || projection.name.as_ref() != name || projection.bank != index
             || projection.frame.pixels().len() > MAX_TEXT_BYTES
         { bail!("FES text checkpoint projection differs from its original bank/row"); }
     }
@@ -240,7 +242,7 @@ pub(super) mod projection {
         }
         value.as_ref().map(|v| {
             let o = &v.options;
-            Saved { owner: v.owner, name: v.name.clone(), bank: v.bank,
+            Saved { owner: v.owner, name: v.name.to_vec(), bank: v.bank,
                 frame: crate::image_manager::capture_frame(&v.frame),
                 at: [o.position.x, o.position.y], scale: [o.scale_x.to_bits(), o.scale_y.to_bits()],
                 opacity: o.opacity, visible: o.visible, clip: o.clip, pivot: o.pivot.map(f32::to_bits),
@@ -264,7 +266,8 @@ pub(super) mod projection {
             options.flip_x = s.flip[0]; options.flip_y = s.flip[1];
             options.blend_mode = cs2_renderer::BlendMode::from_raw(s.blend);
             options.filter = if s.linear { cs2_renderer::ScaleFilter::Linear } else { cs2_renderer::ScaleFilter::Nearest };
-            Ok(FesTextProjection { owner: s.owner, name: s.name, bank: s.bank,
+            let layer_key = layer_key(&s.name, s.bank).into();
+            Ok(FesTextProjection { owner: s.owner, name: s.name.into(), bank: s.bank, layer_key,
                 frame, options, priority: s.priority })
         }).transpose()
     }

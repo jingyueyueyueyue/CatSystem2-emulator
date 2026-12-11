@@ -315,6 +315,10 @@ JNIEXPORT jint JNICALL JNI(nativeClose)(JNIEnv *env, jclass type, jlong handle) 
     }
     return cs2_android_close((uint64_t)handle);
 }
+JNIEXPORT jint JNICALL JNI(nativeTrimMemory)(JNIEnv *env, jclass type, jlong handle, jboolean severe) {
+    (void)env; UNUSED_TYPES;
+    return cs2_android_trim_memory((uint64_t)handle, severe != JNI_FALSE);
+}
 JNIEXPORT jint JNICALL JNI(nativeStep)(JNIEnv *env, jclass type, jlong handle, jint budget) {
     (void)env; UNUSED_TYPES;
     const int timed = perf.handle && perf.handle == (uint64_t)handle;
@@ -375,30 +379,6 @@ JNIEXPORT jint JNICALL JNI(nativeSize)(JNIEnv *env, jclass type, jlong handle, j
     (void)env; UNUSED_TYPES;
     return cs2_android_size((uint64_t)handle, (uint32_t)axis);
 }
-JNIEXPORT jint JNICALL JNI(nativePointer)(JNIEnv *env, jclass type, jlong handle, jintArray output) {
-    UNUSED_TYPES;
-    if (output == NULL || (*env)->GetArrayLength(env, output) < 2) return -1;
-    int32_t point[2];
-    const int result = cs2_android_take_pointer((uint64_t)handle, point);
-    if (result == 1) {
-        const jint values[2] = { (jint)point[0], (jint)point[1] };
-        (*env)->SetIntArrayRegion(env, output, 0, 2, values);
-        if ((*env)->ExceptionCheck(env)) return -1;
-    }
-    return result;
-}
-JNIEXPORT jint JNICALL JNI(nativeCursorVisibility)(JNIEnv *env, jclass type, jlong handle) {
-    (void)env; UNUSED_TYPES;
-    return cs2_android_take_cursor_visibility((uint64_t)handle);
-}
-JNIEXPORT jint JNICALL JNI(nativeWindowRequest)(JNIEnv *env, jclass type, jlong handle) {
-    (void)env; UNUSED_TYPES;
-    return cs2_android_take_window_request((uint64_t)handle);
-}
-JNIEXPORT jint JNICALL JNI(nativeGeneralWindowPolicy)(JNIEnv *env, jclass type, jlong handle) {
-    (void)env; UNUSED_TYPES;
-    return cs2_android_general_window_policy((uint64_t)handle);
-}
 JNIEXPORT jint JNICALL JNI(nativeWindowMode)(JNIEnv *env, jclass type, jlong handle, jint windowed) {
     (void)env; UNUSED_TYPES;
     return cs2_android_window_mode((uint64_t)handle, (int32_t)windowed);
@@ -409,8 +389,7 @@ JNIEXPORT jint JNICALL JNI(nativeRequestFullscreen)(JNIEnv *env, jclass type, jl
     (void)type;
     return cs2_android_request_fullscreen((uint64_t)handle, fullscreen == JNI_TRUE);
 }
-JNIEXPORT jcharArray JNICALL JNI(nativeClipboard)(JNIEnv *env, jclass type, jlong handle) {
-    UNUSED_TYPES;
+static jcharArray read_clipboard(JNIEnv *env, jlong handle) {
     const uint16_t *text = NULL;
     size_t length = 0;
     const int status = cs2_android_take_clipboard_wide((uint64_t)handle, &text, &length);
@@ -445,13 +424,87 @@ static jbyteArray host_payload(
     if (result != NULL) (*env)->SetByteArrayRegion(env, result, 0, (jsize)length, (const jbyte *)data);
     return result;
 }
-JNIEXPORT jbyteArray JNICALL JNI(nativeCursorImage)(JNIEnv *env, jclass type, jlong handle) {
-    UNUSED_TYPES;
-    return host_payload(env, handle, cs2_android_cursor_image, "Cursor image request failed");
+// Keep the scalar fields and payload slots in sync with PlayerEngineActivity.
+enum {
+    HOST_LISTS, HOST_TOOLS, HOST_ENTRY, HOST_CURSOR_IMAGE, HOST_CAPTION, HOST_WINDOW_UI,
+    HOST_QUEUE_LIMIT = 64,
+    HOST_OPEN = HOST_WINDOW_UI + 1,
+    HOST_DIALOG = HOST_OPEN + HOST_QUEUE_LIMIT,
+    HOST_CLIPBOARD = HOST_DIALOG + HOST_QUEUE_LIMIT,
+    HOST_PAYLOAD_COUNT = HOST_CLIPBOARD + HOST_QUEUE_LIMIT,
+};
+enum {
+    HOST_POINTER, HOST_POINTER_X, HOST_POINTER_Y, HOST_CURSOR, HOST_POLICY, HOST_WINDOW,
+    HOST_OPEN_COUNT, HOST_DIALOG_COUNT, HOST_CLIPBOARD_COUNT, HOST_SCALAR_COUNT,
+};
+
+static int store_host_event(JNIEnv *env, jobjectArray payloads, jint index, jobject payload) {
+    if (payload == NULL) return (*env)->ExceptionCheck(env) ? -1 : 0;
+    (*env)->SetObjectArrayElement(env, payloads, index, payload);
+    (*env)->DeleteLocalRef(env, payload);
+    return (*env)->ExceptionCheck(env) ? -1 : 1;
 }
-JNIEXPORT jbyteArray JNICALL JNI(nativeTextEntry)(JNIEnv *env, jclass type, jlong handle) {
+
+static int drain_host_requests(JNIEnv *env, jlong handle, jobjectArray payloads, jint first,
+    HostPayloadReader reader, const char *failure) {
+    for (int i = 0; i < HOST_QUEUE_LIMIT; ++i) {
+        const int result = store_host_event(env, payloads, first + i, host_payload(env, handle, reader, failure));
+        if (result <= 0) return result == 0 ? i : -1;
+    }
+    return HOST_QUEUE_LIMIT;
+}
+
+JNIEXPORT jint JNICALL JNI(nativePollHostEvents)(JNIEnv *env, jclass type, jlong handle,
+    jint previous_policy, jintArray scalars, jobjectArray payloads) {
     UNUSED_TYPES;
-    return host_payload(env, handle, cs2_android_text_entry, "Text entry request failed");
+    if (scalars == NULL || payloads == NULL ||
+        (*env)->GetArrayLength(env, scalars) != HOST_SCALAR_COUNT ||
+        (*env)->GetArrayLength(env, payloads) != HOST_PAYLOAD_COUNT) return -1;
+
+    if (store_host_event(env, payloads, HOST_LISTS,
+            host_payload(env, handle, cs2_android_message_lists, "Message-list snapshot failed")) < 0 ||
+        store_host_event(env, payloads, HOST_TOOLS,
+            host_payload(env, handle, cs2_android_scene_tools, "Scene-tool snapshot failed")) < 0) return -1;
+
+    jint values[HOST_SCALAR_COUNT] = {0};
+    values[HOST_OPEN_COUNT] = drain_host_requests(env, handle, payloads, HOST_OPEN,
+        cs2_android_system_open, "System-open request failed");
+    if (values[HOST_OPEN_COUNT] < 0) return -1;
+    values[HOST_DIALOG_COUNT] = drain_host_requests(env, handle, payloads, HOST_DIALOG,
+        cs2_android_dialog, "Dialog request failed");
+    if (values[HOST_DIALOG_COUNT] < 0 ||
+        store_host_event(env, payloads, HOST_ENTRY,
+            host_payload(env, handle, cs2_android_text_entry, "Text entry request failed")) < 0) return -1;
+
+    int32_t point[2] = {0};
+    values[HOST_POINTER] = cs2_android_take_pointer((uint64_t)handle, point);
+    if (values[HOST_POINTER] < 0) return -1;
+    values[HOST_POINTER_X] = point[0];
+    values[HOST_POINTER_Y] = point[1];
+    values[HOST_CURSOR] = cs2_android_take_cursor_visibility((uint64_t)handle);
+    if (values[HOST_CURSOR] < 0 ||
+        store_host_event(env, payloads, HOST_CURSOR_IMAGE,
+            host_payload(env, handle, cs2_android_cursor_image, "Cursor image request failed")) < 0) return -1;
+
+    const int policy = cs2_android_general_window_policy((uint64_t)handle);
+    if (policy < 0 || (policy != previous_policy && (policy & 2) &&
+        store_host_event(env, payloads, HOST_CAPTION,
+            host_payload(env, handle, cs2_android_general_window_caption, "General window caption failed")) != 1)) return -1;
+    values[HOST_POLICY] = policy;
+    const int window = cs2_android_take_window_request((uint64_t)handle);
+    if (window < 0 || (window >= 3 && window <= 7 &&
+        store_host_event(env, payloads, HOST_WINDOW_UI,
+            host_payload(env, handle, cs2_android_window_ui, "Window UI snapshot failed")) != 1)) return -1;
+    values[HOST_WINDOW] = window;
+
+    for (int i = 0; i < HOST_QUEUE_LIMIT; ++i) {
+        const int result = store_host_event(env, payloads, HOST_CLIPBOARD + i, read_clipboard(env, handle));
+        if (result < 0) return -1;
+        if (result == 0) break;
+        ++values[HOST_CLIPBOARD_COUNT];
+    }
+    (*env)->SetIntArrayRegion(env, scalars, 0, HOST_SCALAR_COUNT, values);
+    return (*env)->ExceptionCheck(env) ? -1 : 0;
 }
 JNIEXPORT jint JNICALL JNI(nativeTextEntryResult)(JNIEnv *env, jclass type, jlong handle,
     jlong request, jbyteArray value) {
@@ -463,18 +516,6 @@ JNIEXPORT jint JNICALL JNI(nativeTextEntryResult)(JNIEnv *env, jclass type, jlon
     (*env)->GetByteArrayRegion(env, value, 0, length, (jbyte *)bytes);
     if ((*env)->ExceptionCheck(env)) return -1;
     return cs2_android_text_entry_result((uint64_t)handle, (uint64_t)request, 1, bytes, (size_t)length);
-}
-JNIEXPORT jbyteArray JNICALL JNI(nativeMessageLists)(JNIEnv *env, jclass type, jlong handle) {
-    UNUSED_TYPES;
-    return host_payload(env, handle, cs2_android_message_lists, "Message-list snapshot failed");
-}
-JNIEXPORT jbyteArray JNICALL JNI(nativeWindowUi)(JNIEnv *env, jclass type, jlong handle) {
-    UNUSED_TYPES;
-    return host_payload(env, handle, cs2_android_window_ui, "Window UI snapshot failed");
-}
-JNIEXPORT jbyteArray JNICALL JNI(nativeGeneralWindowCaption)(JNIEnv *env, jclass type, jlong handle) {
-    UNUSED_TYPES;
-    return host_payload(env, handle, cs2_android_general_window_caption, "General window caption failed");
 }
 JNIEXPORT jint JNICALL JNI(nativeWindowUiAction)(JNIEnv *env, jclass type, jlong handle,
     jlong request, jint action, jint a, jint b, jint c) {
@@ -512,10 +553,6 @@ JNIEXPORT jbyteArray JNICALL JNI(nativeSettingsFontPreview)(JNIEnv *env, jclass 
     if (result != NULL) (*env)->SetByteArrayRegion(env, result, 0, (jsize)length, (const jbyte *)data);
     return result;
 }
-JNIEXPORT jbyteArray JNICALL JNI(nativeSceneTools)(JNIEnv *env, jclass type, jlong handle) {
-    UNUSED_TYPES;
-    return host_payload(env, handle, cs2_android_scene_tools, "Scene-tool snapshot failed");
-}
 JNIEXPORT jint JNICALL JNI(nativeSceneToolAction)(
     JNIEnv *env, jclass type, jlong handle, jint task, jint operation, jint parameter, jint value
 ) {
@@ -529,10 +566,6 @@ JNIEXPORT jint JNICALL JNI(nativeMessageListAction)(
     (void)env; UNUSED_TYPES;
     return cs2_android_message_list_action((uint64_t)handle, (uint32_t)task,
         (uint32_t)operation, (uint32_t)value);
-}
-JNIEXPORT jbyteArray JNICALL JNI(nativeSystemOpen)(JNIEnv *env, jclass type, jlong handle) {
-    UNUSED_TYPES;
-    return host_payload(env, handle, cs2_android_system_open, "System-open request failed");
 }
 JNIEXPORT jbyteArray JNICALL Java_org_catsystem2_player_AndroidTweetHost_nativeTake(
     JNIEnv *env, jclass type, jlong handle
@@ -585,10 +618,6 @@ JNIEXPORT jint JNICALL Java_org_catsystem2_player_AndroidTweetHost_nativeCount(
     (*env)->GetByteArrayRegion(env, suffix, 0, suffix_length, (jbyte *)tags);
     if ((*env)->ExceptionCheck(env)) return -1;
     return cs2_android_tweet_count(body, (size_t)text_length, tags, (size_t)suffix_length);
-}
-JNIEXPORT jbyteArray JNICALL JNI(nativeDialog)(JNIEnv *env, jclass type, jlong handle) {
-    UNUSED_TYPES;
-    return host_payload(env, handle, cs2_android_dialog, "Dialog request failed");
 }
 JNIEXPORT jint JNICALL JNI(nativeDialogResult)(
     JNIEnv *env, jclass type, jlong handle, jlong request, jint shown
@@ -750,9 +779,10 @@ JNIEXPORT jint JNICALL JNI(nativePresent)(JNIEnv *env, jclass type, jlong handle
     if (backend == CS2_EGL_READY) {
         // EGL acquires a buffer inside swap, so the legacy lock column is zero.
         lock_start = copy_start = perf_now_ns();
-        result = cs2_android_copy_frame(cs2_egl_pixels(), width, height, width);
+        const uint8_t *pixels = NULL;
+        result = cs2_android_borrow_frame_rgba(&pixels);
         if (result == 0) {
-            if (cs2_egl_draw()) {
+            if (cs2_egl_draw(pixels)) {
                 post_start = perf_now_ns();
                 if (cs2_egl_swap()) {
                     posted_at = perf_now_ns();
@@ -824,9 +854,9 @@ JNIEXPORT void JNICALL JNI(nativeRecordPresent)(JNIEnv *env, jclass type, jlong 
     }
 }
 
-JNIEXPORT jint JNICALL JNI(nativeDetachSurface)(JNIEnv *env, jclass type) {
+JNIEXPORT jint JNICALL JNI(nativeDetachSurface)(JNIEnv *env, jclass type, jlong handle) {
     (void)env; UNUSED_TYPES;
-    cs2_android_detach_vulkan();
+    cs2_android_detach_vulkan((uint64_t)handle);
     if (!cs2_egl_close()) return -2;
     return 0;
 }

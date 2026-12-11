@@ -4,7 +4,7 @@ use super::*;
 use std::collections::BTreeMap;
 use anyhow::{bail, ensure};
 use cs2_formats::HgFile;
-use cs2_renderer::{Canvas, FrameMetadata, GlyphEffects, ImageDrawOptions, Point, RgbaFrame};
+use cs2_renderer::{Canvas, Color, FrameMetadata, GlyphEffects, ImageDrawOptions, Point, RgbaFrame};
 use cs2_runtime::message_object::{MessageConfiguration, MessageDefaults, MessageEncoding};
 use crate::{FesRuntime, ScriptTextEncoding};
 
@@ -175,6 +175,10 @@ fn blend_image(target: &mut Canvas, image: &RgbaFrame, at: [i32; 2]) -> Result<(
     let width = image.width().min((end[0] - i64::from(start[0])) as u32);
     let height = image.height().min((end[1] - i64::from(start[1])) as u32);
     if width == 0 || height == 0 { return Ok(()); }
+    if width == image.width() && height == image.height() {
+        target.draw_frame(image, &ImageDrawOptions::new(Point::new(start[0], start[1])))?;
+        return Ok(());
+    }
     let mut clipped = vec![0; width as usize * height as usize * 4];
     for y in 0..height as usize {
         let input = y * image.width() as usize * 4;
@@ -242,6 +246,7 @@ fn text(target: &mut Canvas, host: &mut LoggingHost<'_>, sources: &mut BTreeMap<
     let start = position[0]; let (mut width, mut line) = (0i32, 0i32);
     let effects = GlyphEffects { outline: record.word(0x4c) != 0, shadow: record.word(0x50) != 0,
         ..Default::default() };
+    let mut glyph_canvas = Canvas::new(size + 8, size + 8)?;
     for character in text.chars() {
         if width > limit {
             line = line.wrapping_add(1);
@@ -249,7 +254,7 @@ fn text(target: &mut Canvas, host: &mut LoggingHost<'_>, sources: &mut BTreeMap<
             position[0] = start; position[1] = position[1].wrapping_add(size_i).wrapping_add(record.word(0x60) as i32);
             width = 0;
         }
-        let mut glyph_canvas = Canvas::new(size + 8, size + 8)?;
+        glyph_canvas.clear(Color::TRANSPARENT);
         // 5b629f..5b6411 registers the appended entries in ascending order;
         // 5e7b54..5e7b94 removes an existing character before replacing it.
         // Keep the original vector for checkpoint/release, but consume its
@@ -266,12 +271,16 @@ fn text(target: &mut Canvas, host: &mut LoggingHost<'_>, sources: &mut BTreeMap<
             } else { 0 }
         } else {
             let glyph = host.data_services.message_device.legacy_mask(&config, character, size)?;
-            crate::message_backend::paint_message_mask(&mut glyph_canvas, &glyph, [0; 2], size,
+            host.data_services.message_device.paint_panel_mask(&mut glyph_canvas, &glyph, size,
                 record.word(0x38), record.word(0x54), effects)?;
             glyph.advance()
         };
-        let image = RgbaFrame::from_rgba8(size + 8, size + 8, glyph_canvas.pixels().to_vec())?;
+        let image = glyph_canvas.try_into_frame()?;
         blend_image(target, &image, position)?;
+        glyph_canvas = match image.try_into_canvas() {
+            Ok(canvas) => canvas,
+            Err(_) => Canvas::new(size + 8, size + 8)?,
+        };
         position[0] = position[0].wrapping_add(if advance == 0 { size_i / 2 } else { advance });
         width = width.wrapping_add(if advance == 0 { size_i } else { advance });
         if effects.outline || effects.shadow {

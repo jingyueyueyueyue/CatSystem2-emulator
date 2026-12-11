@@ -61,7 +61,7 @@ impl ImageManager {
                 || key.rsplit_once(':').is_none_or(|(_, id)| id.parse::<i32>().is_err()) {
                 anyhow::bail!("saved image cache key is invalid");
             }
-            let image = restore_frame(&frame)?;
+            let image = restore_owned_frame(frame)?;
             if cost != cache_cost(&image)? { anyhow::bail!("saved image cache native cost differs from its pixels"); }
             bytes = bytes.checked_add(cost).filter(|&n| n <= MAX_CACHE)
                 .ok_or_else(|| anyhow::anyhow!("saved image cache native storage exceeds limit"))?;
@@ -107,17 +107,28 @@ impl ImageManager {
         Ok(())
     }
 
-    pub(crate) fn resource_layers_snapshot(&self, handle: u32) -> Option<ImageResourceLayersSnapshot> {
-        self.resource_layers.get(&handle).map(|s| ImageResourceLayersSnapshot {
-            layers: s.layers.iter().map(|layer| ImageSourceLayerSnapshot {
-                frames: layer.frames.iter().map(|(&id, frame)| (id, capture_frame(frame))).collect(),
-                selected: layer.selected, animation: layer.animation.execution_snapshot(),
-            }).collect(),
+    pub(crate) fn resource_layers_snapshot(&self, handle: u32) -> anyhow::Result<Option<ImageResourceLayersSnapshot>> {
+        let Some(s) = self.resource_layers.get(&handle) else { return Ok(None); };
+        let mut layers = Vec::with_capacity(s.layers.len());
+        for layer in &s.layers {
+            let frames = if let Some(lazy) = &layer.lazy {
+                // Materialize one frame at a time into the existing portable
+                // snapshot. The live cache keeps its normal resident bounds.
+                lazy.source.ids().map(|id| {
+                    if let Some(frame) = layer.frames.get(&id) { return Ok((id, capture_frame(frame))); }
+                    let frame = lazy.source.decode(id)?;
+                    Ok((id, capture_frame(&frame)))
+                }).collect::<Result<BTreeMap<_, _>>>()?
+            } else { layer.frames.iter().map(|(&id, frame)| (id, capture_frame(frame))).collect() };
+            layers.push(ImageSourceLayerSnapshot { frames, selected: layer.selected, animation: layer.animation.execution_snapshot() });
+        }
+        Ok(Some(ImageResourceLayersSnapshot {
+            layers,
             bounds: s.geometry.bounds, canvas: s.geometry.canvas, base: s.geometry.base,
             pending: s.pending.as_ref().map(|p| ImageResourceRoundSnapshot {
                 now: p.now, cursor: p.cursor, restart: p.restart, started: p.started, changed: p.changed,
             }), changed: s.changed, surface: s.surface.clone(),
-        })
+        }))
     }
 
     pub(crate) fn prepare_resource_layers_restore(
@@ -141,9 +152,15 @@ impl ImageManager {
                 anyhow::bail!("saved single static source differs from its aliased current image");
             }
             let mut layers = Vec::new();
-            for layer in &s.layers {
+            for (index, layer) in s.layers.iter().enumerate() {
                 if layer.frames.is_empty() || !layer.frames.contains_key(&layer.selected) {
                     anyhow::bail!("saved resource source has no selected frame");
+                }
+                if let Some(id) = layer.animation.frame_change
+                    && (s.pending.as_ref().is_none_or(|round| round.cursor != index)
+                        || layer.animation.timeline.as_ref().is_none_or(|timeline| timeline.pending_remaining.is_some())
+                        || layer.animation.display[0] != id || !layer.frames.contains_key(&(id as u32))) {
+                    anyhow::bail!("saved resource ANM frame selection has no matching continuation");
                 }
                 let mut images = BTreeMap::new();
                 for (&id, frame) in &layer.frames {
@@ -158,7 +175,7 @@ impl ImageManager {
                     anyhow::bail!("saved ANM maximum ID differs from its retained frame directory");
                 }
                 let animation = cs2_script::ImageAnimation::from_execution_snapshot(&layer.animation)?;
-                layers.push(ResourceLayer { frames: images, animation, selected: layer.selected });
+                layers.push(ResourceLayer { frames: images, animation, selected: layer.selected, lazy: None });
             }
             let mut restored = ResourceLayers::new(layers)?;
             // 726 changes source frames without rebuilding the original
@@ -226,18 +243,28 @@ pub(crate) fn restore_list_frame(s: &ImageFrameSnapshot, memory: crate::fes_task
 }
 
 fn restore_frame_with_limit(s: &ImageFrameSnapshot, limit: usize) -> anyhow::Result<RgbaFrame> {
+    let metadata = restored_metadata(s, limit)?;
+    Ok(RgbaFrame::from_native_rgba8_with_limit(s.size[0], s.size[1], s.rgba.clone(), metadata, limit)?
+        .with_hg_attributes(HgFrameAttributes::new(s.attributes.clone())))
+}
+
+pub(crate) fn restore_owned_frame(s: ImageFrameSnapshot) -> anyhow::Result<RgbaFrame> {
+    let metadata = restored_metadata(&s, MAX_PIXELS)?;
+    Ok(RgbaFrame::from_native_rgba8_with_limit(s.size[0], s.size[1], s.rgba, metadata, MAX_PIXELS)?
+        .with_hg_attributes(HgFrameAttributes::new(s.attributes)))
+}
+
+fn restored_metadata(s: &ImageFrameSnapshot, limit: usize) -> anyhow::Result<FrameMetadata> {
     use cs2_renderer::HgContainer;
     let size = (s.size[0] as usize).checked_mul(s.size[1] as usize).and_then(|n| n.checked_mul(4));
     if size != Some(s.rgba.len()) || s.rgba.len() > limit || !matches!(s.bit_depth, 24 | 32) {
         anyhow::bail!("saved image has invalid dimensions, storage size or pixel depth");
     }
-    let m = FrameMetadata {
+    Ok(FrameMetadata {
         container: match s.container { 0 => HgContainer::None, 1 => HgContainer::Hg2V10,
             2 => HgContainer::Hg2V20, 3 => HgContainer::Hg2V25, 4 => HgContainer::Hg3V300,
             _ => anyhow::bail!("saved image container is invalid") },
         frame_id: s.frame_id, bit_depth: s.bit_depth, offset: s.offset,
         canvas_size: s.canvas_size, base: s.base, alpha_flag: s.alpha_flag,
-    };
-    Ok(RgbaFrame::from_native_rgba8_with_limit(s.size[0], s.size[1], s.rgba.clone(), m, limit)?
-        .with_hg_attributes(HgFrameAttributes::new(s.attributes.clone())))
+    })
 }

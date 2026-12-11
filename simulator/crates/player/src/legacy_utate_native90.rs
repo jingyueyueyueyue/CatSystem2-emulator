@@ -43,7 +43,7 @@ impl LoggingHost<'_> {
         }
         let pc = vm.instruction_pointer.checked_sub(11);
         let source = pc.filter(|&pc| vm.program().is_some_and(|program| {
-            program.code.len() == CAMPANELLA_SSCRIPT_CODE_LEN
+            program.code().len() == CAMPANELLA_SSCRIPT_CODE_LEN
                 && program.instruction_at(pc).is_some_and(|instruction| instruction.opcode == 0x2b)
         })).and_then(|pc| campanella_motion_slot(index, pc, vm));
         if index != 311 && source.is_none() {

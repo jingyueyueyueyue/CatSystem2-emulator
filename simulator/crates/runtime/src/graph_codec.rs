@@ -226,8 +226,9 @@ impl<'de> de::Deserializer<'de> for &mut Reader<'de> {
         // layout. Their serde defaults decode checkpoints written before them.
         let minimum = match name {
             "FesScriptDriver" => len.saturating_sub(6),
+            "FesTextStore" => len.saturating_sub(1),
             "BacklogSnapshot" => len.saturating_sub(1),
-            "HostContinuation" => len.saturating_sub(1),
+            "HostContinuation" => len.saturating_sub(2),
             "GraphCompatibilityIdentity" => len.saturating_sub(1),
             _ => len,
         };

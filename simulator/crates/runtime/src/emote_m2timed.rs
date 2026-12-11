@@ -373,11 +373,26 @@ impl CpuM2TimedVariables {
         base: &mut BTreeMap<String, f64>,
         requests: &[CpuEmoteControllerTarget],
     ) -> Result<()> {
+        if requests.is_empty() { return Ok(()); }
+        let mut next = self.clone();
+        let mut writes = base.clone();
+        next.submit_targets_in_place(root, current, &mut writes, requests)?;
+        *self = next;
+        *base = writes;
+        Ok(())
+    }
+
+    /// Only callers who own the pending transaction may apply partial writes.
+    pub(super) fn submit_targets_in_place(
+        &mut self,
+        root: &PsbValue,
+        current: &BTreeMap<String, f64>,
+        base: &mut BTreeMap<String, f64>,
+        requests: &[CpuEmoteControllerTarget],
+    ) -> Result<()> {
         if requests.len() > 4096 {
             return Err(EmoteError::Capacity);
         }
-        let mut next = self.clone();
-        let mut writes = base.clone();
         for request in requests {
             if request.name.is_empty() || request.name.len() > 4095 || request.name.contains('\0') {
                 return Err(invalid("M2 controller target name"));
@@ -395,10 +410,10 @@ impl CpuM2TimedVariables {
             if emote_immediate_target(root, &request.name)
                 == Some(CpuEmoteImmediateTarget::Selector)
             {
-                next.submit_selector(root, current, &mut writes, request)?;
+                self.submit_selector(root, current, base, request)?;
                 continue;
             }
-            let from = next
+            let from = self
                 .active
                 .get(&request.name)
                 .map(State::value)
@@ -415,7 +430,7 @@ impl CpuM2TimedVariables {
             //da94..db08,eye67df..6848,eyebrow922c..928f retain the
             //existing equal endpoint if its remaining time is shorter.
             if duration > 0.0
-                && next.active.get(&request.name).is_some_and(|state| {
+                && self.active.get(&request.name).is_some_and(|state| {
                     state.retain_equal_target(target, duration)
                 })
             {
@@ -424,15 +439,13 @@ impl CpuM2TimedVariables {
             if let Some(state) =
                 prepare(root, &request.name, from, target, duration, request.easing)?
             {
-                next.active.insert(request.name.clone(), state);
-                writes.insert(request.name.clone(), f64::from(from));
+                self.active.insert(request.name.clone(), state);
+                write_base_value(base, &request.name, f64::from(from));
             } else {
-                next.active.remove(&request.name);
-                writes.insert(request.name.clone(), f64::from(target));
+                self.active.remove(&request.name);
+                write_base_value(base, &request.name, f64::from(target));
             }
         }
-        *self = next;
-        *base = writes;
         Ok(())
     }
 
@@ -452,7 +465,7 @@ impl CpuM2TimedVariables {
     ) {
         for option in self.selector_options.values().flatten() {
             if let Some(value) = base.get(option) {
-                variables.insert(option.clone(), *value);
+                write_base_value(variables, option, *value);
             }
         }
     }
@@ -580,23 +593,41 @@ impl CpuM2TimedVariables {
         }
     }
     pub fn advance(&mut self, delta: f32, base: &mut BTreeMap<String, f64>) -> Result<()> {
-        if !delta.is_finite() || delta < 0.0 {
-            return Err(invalid("M2 timed advance delta"));
-        }
+        if self.active.is_empty() { return self.advance_in_place(delta, base); }
         let mut next = self.clone();
         let mut writes = base.clone();
-        let mut finished = Vec::new();
-        for (name, state) in &mut next.active {
-            if state.advance(delta)? {
-                finished.push(name.clone());
-            }
-            writes.insert(name.clone(), f64::from(state.value()));
-        }
-        for name in finished {
-            next.active.remove(&name);
-        }
+        next.advance_in_place(delta, &mut writes)?;
         *self = next;
         *base = writes;
         Ok(())
+    }
+
+    pub(super) fn advance_in_place(&mut self, delta: f32, base: &mut BTreeMap<String, f64>) -> Result<()> {
+        if !delta.is_finite() || delta < 0.0 {
+            return Err(invalid("M2 timed advance delta"));
+        }
+        let mut result = Ok(());
+        self.active.retain(|name, state| {
+            if result.is_err() { return true; }
+            match state.advance(delta) {
+                Ok(finished) => {
+                    write_base_value(base, name, f64::from(state.value()));
+                    !finished
+                }
+                Err(error) => {
+                    result = Err(error);
+                    true
+                }
+            }
+        });
+        result
+    }
+}
+
+pub(super) fn write_base_value(base: &mut BTreeMap<String, f64>, name: &str, value: f64) {
+    if let Some(current) = base.get_mut(name) {
+        *current = value;
+    } else {
+        base.insert(name.to_owned(), value);
     }
 }

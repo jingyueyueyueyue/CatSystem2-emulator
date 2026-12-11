@@ -1035,9 +1035,7 @@ fn bounded_name(value: &[u8], capacity: usize) -> Result<Vec<u8>> {
 }
 
 fn split_target(target: &[u8]) -> Result<(&[u8], Option<&[u8]>)> {
-    let Some(open) = target.iter().position(|&byte| byte == b'[') else { return Ok((target, None)); };
-    if target.last() != Some(&b']') { bail!("SOUND bank target is not closed"); }
-    Ok((&target[..open], Some(&target[open + 1..target.len() - 1])))
+    super::fes_common::split_target(target, None, "SOUND bank target is not closed")
 }
 
 fn number(

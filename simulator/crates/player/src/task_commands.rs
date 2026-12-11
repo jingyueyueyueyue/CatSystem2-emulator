@@ -128,7 +128,7 @@ impl LoggingHost<'_> {
     pub(crate) fn enter_task_values(&mut self, id: u32) -> Result<TaskValueScope> {
         self.ensure_task_record(id)?;
         let fes_locals = self.scene.scene_nodes.get(&id).filter(|node| node.kind == 34)
-            .map(|node| node.fes_parameters);
+            .map(|node| node.fes_parameters.as_slice());
         let store = &mut self.data_services.tasks;
         let area = store.records[&id].shared_area;
         if let Some(area) = area {
@@ -138,7 +138,7 @@ impl LoggingHost<'_> {
             let locals = store.shared_areas.local_regions.entry(area).or_default()
                 .entry(id).or_insert_with(|| vec![0; 512]);
             if let Some(values) = fes_locals {
-                for (target, value) in locals.iter_mut().zip(values) { *target = value as u32; }
+                for (target, &value) in locals.iter_mut().zip(values) { *target = value as u32; }
             }
         }
         let previous_area = store.shared_areas.active;
@@ -269,7 +269,7 @@ impl LoggingHost<'_> {
         if let Some(node) = self.scene.scene_nodes.get_mut(&self.execution.current_task_id)
             .filter(|node| node.kind == 34)
         {
-            node.fes_parameters.copy_from_slice(values);
+            node.set_fes_parameters(values);
         }
     }
 
@@ -289,7 +289,7 @@ impl LoggingHost<'_> {
         if target.len() != 512 { return false; }
         for (target, &value) in target.iter_mut().zip(values) { *target = value as u32; }
         if let Some(node) = self.scene.scene_nodes.get_mut(&destination).filter(|node| node.kind == 34) {
-            node.fes_parameters.copy_from_slice(values);
+            node.set_fes_parameters(values);
         }
         true
     }
@@ -342,11 +342,12 @@ impl LoggingHost<'_> {
                 let value = read_u32(args, 4)?;
                 if let Some(slot) = self.current_local_values_mut()
                     .and_then(|values| values.get_mut(first as usize)) { *slot = value; }
-                if let Some(parameter) = self.scene.scene_nodes.get_mut(&self.execution.current_task_id)
+                if let Some(node) = self.scene.scene_nodes.get_mut(&self.execution.current_task_id)
                     .filter(|node| node.kind == 34)
-                    .and_then(|node| node.fes_parameters.get_mut(first as usize))
+                    .filter(|node| node.fes_parameters.get(first as usize)
+                        .is_some_and(|&current| current != value as i32))
                 {
-                    *parameter = value as i32;
+                    node.fes_parameters_mut()[first as usize] = value as i32;
                 }
                 Ok(NativeReturn::Continue)
             }
@@ -659,7 +660,7 @@ impl LoggingHost<'_> {
                             .ok_or_else(|| native_state_error("task context input is not terminated"))?;
                         if end > 31 { return Err(native_state_error("task context exceeds 31 bytes")); }
                         let record = self.data_services.tasks.records.get_mut(&id).unwrap();
-                        record.context = bytes[..end].to_vec();
+                        record.set_context(&bytes[..end]);
                         if let Some(task) = record.ordinary.as_mut() {
                             task.set_creation_context(&record.context)
                                 .expect("the context length and termination were validated");

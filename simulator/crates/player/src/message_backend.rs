@@ -11,9 +11,10 @@
 //! separate from this portable pixel/layout implementation.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use cs2_renderer::{
     Canvas, Color, FontRasterizer, GlyphEffects, GlyphMask, GlyphMetrics, ImageDrawOptions, Point,
@@ -39,6 +40,11 @@ use super::text::{
 };
 
 const MAX_SURFACE_BYTES: usize = 64 * 1024 * 1024;
+
+fn next_font_layout_revision() -> u64 {
+    static REVISION: AtomicU64 = AtomicU64::new(0);
+    REVISION.fetch_add(1, Ordering::Relaxed)
+}
 
 #[cfg(any(windows, target_os = "android"))]
 fn is_east_asian_message_character(character: char) -> bool {
@@ -169,11 +175,13 @@ pub(super) struct DesktopMessageDevice {
     resource_font_files: BTreeMap<String, GameFontFile>,
     fallback_faces: Vec<Arc<NamedFace>>,
     localization_font_family: Option<String>,
+    font_selection: RefCell<FontSelectionCache>,
     #[cfg(any(windows, target_os = "android"))]
     fallback_cache: RefCell<FontFallbackCache>,
     platform_substitutions: RefCell<BTreeSet<MessageFontSubstitution>>,
     fonts_loaded: bool,
     font_registration_us: u128,
+    font_layout_revision: u64,
     font_source_versions: Vec<(String, std::result::Result<FontVersion, String>)>,
     fes_font_faces: OnceLock<Vec<String>>,
     surfaces: BTreeMap<i32, MessageSurface>,
@@ -186,6 +194,19 @@ pub(super) struct DesktopMessageDevice {
     raw_font_controls: Option<[u32; 5]>,
     cursor_visible: bool,
     cursor_visibility_request: Option<bool>,
+}
+
+#[derive(Debug, Default)]
+struct FontSelectionCache {
+    names: BTreeMap<Vec<u16>, Arc<RequestedFontName>>,
+    rankings: BTreeMap<(Option<Arc<str>>, bool, bool), Arc<[usize]>>,
+}
+
+#[derive(Debug)]
+struct RequestedFontName {
+    display: String,
+    family: Arc<str>,
+    file: String,
 }
 
 /// Ranking has at most 64 policies. Keep the character table separately
@@ -351,11 +372,43 @@ impl GameFontFace {
 }
 
 struct SelectedFont<'a> {
-    font: &'a FontRasterizer,
+    font: &'a Arc<FontRasterizer>,
     name: &'a str,
     bold: bool,
     italic: bool,
     missing: bool,
+}
+
+const MAX_GLYPH_WARMUP: usize = 32;
+const MAX_GLYPH_WARMUP_ATOMS: usize = 96;
+
+struct GlyphWarmup {
+    font: Weak<FontRasterizer>,
+    character: char,
+    size: u32,
+    bold: bool,
+}
+
+impl GlyphWarmup {
+    fn remember(batch: &mut Vec<Self>, font: &Arc<FontRasterizer>, character: char, size: u32, bold: bool) {
+        if size > 128 || batch.len() >= MAX_GLYPH_WARMUP
+            || batch.iter().any(|warmup| {
+                warmup.font.as_ptr() == Arc::as_ptr(font) && warmup.character == character
+                    && warmup.size == size && warmup.bold == bold
+            })
+        {
+            return;
+        }
+        batch.push(Self { font: Arc::downgrade(font), character, size, bold });
+    }
+
+    fn prepare(batch: Vec<Self>) {
+        for glyph in batch {
+            if let Some(font) = glyph.font.upgrade() {
+                let _ = font.rasterize_styled_shared(glyph.character, glyph.size, glyph.bold, false);
+            }
+        }
+    }
 }
 
 fn message_glyph_error(stage: &str, requested: &str, actual: Option<&str>, character: char) -> ScriptError {
@@ -393,11 +446,11 @@ struct NamedFace {
 }
 
 impl NamedFace {
-    fn select<'a>(&'a self, font: &'a FontRasterizer) -> SelectedFont<'a> {
+    fn select<'a>(&'a self, font: &'a Arc<FontRasterizer>) -> SelectedFont<'a> {
         SelectedFont { font, name: &self.face_name, bold: self.weight == 700, italic: self.italic, missing: false }
     }
 
-    fn get_if_covers(&self, characters: impl IntoIterator<Item = char> + Clone) -> Option<&FontRasterizer> {
+    fn get_if_covers(&self, characters: impl IntoIterator<Item = char> + Clone) -> Option<&Arc<FontRasterizer>> {
         if self.font.get().is_none()
             && self.cmap.as_deref().and_then(ttf_parser::cmap::Table::parse).is_some_and(|table| {
                 characters.clone().into_iter().any(|character| {
@@ -412,9 +465,9 @@ impl NamedFace {
         self.get().filter(|font| characters.into_iter().all(|character| font.has_character(character)))
     }
 
-    fn get(&self) -> Option<&FontRasterizer> {
+    fn get(&self) -> Option<&Arc<FontRasterizer>> {
         if let Some(font) = self.font.get() {
-            return font.as_deref();
+            return font.as_ref();
         }
         let _load = TextTimer::new(TextStage::FaceLoad).face(self.face_name.as_bytes(), self.index);
         let bytes = match self.source.as_ref() {
@@ -426,7 +479,7 @@ impl NamedFace {
             prepare_font_face(&bytes, self.index, &shared)
         });
         let _ = self.font.set(prepared);
-        self.font.get()?.as_deref()
+        self.font.get()?.as_ref()
     }
 
 }
@@ -439,11 +492,13 @@ impl Default for DesktopMessageDevice {
             resource_font_files: BTreeMap::new(),
             fallback_faces: Vec::new(),
             localization_font_family: None,
+            font_selection: RefCell::default(),
             #[cfg(any(windows, target_os = "android"))]
             fallback_cache: RefCell::default(),
             platform_substitutions: RefCell::new(BTreeSet::new()),
             fonts_loaded: false,
             font_registration_us: 0,
+            font_layout_revision: next_font_layout_revision(),
             font_source_versions: Vec::new(),
             fes_font_faces: OnceLock::new(),
             surfaces: BTreeMap::new(),
@@ -471,6 +526,8 @@ struct MessageSurface {
     dirty: Option<Rect>,
     /// Local ink bounds and reveal starts survive clock reversal and failures.
     glyphs: BTreeMap<usize, RevealGlyph>,
+    reveal_layout: Option<Weak<MessageLayout>>,
+    reveal_starts: Vec<Option<i32>>,
     restore_pending: bool,
     /// Restored/reconstructed surfaces may intentionally retain RGB that
     /// differs from the pre-generated source until the next paint call.
@@ -523,6 +580,12 @@ pub(super) struct MessageSurfaceView<'a> {
 }
 
 impl DesktopMessageDevice {
+    pub(super) fn set_glyph_cache_budget(&mut self, bytes: usize) {
+        let cache = self.composited_glyphs.get_mut();
+        cache.host_budget = Some(bytes);
+        cache.trim(bytes, MAX_GLYPH_CACHE_ENTRIES);
+    }
+
     /// Commit E's already validated, negative-ID FES staging surfaces. Keep
     /// the live font device/cache and ordinary nonnegative message surfaces.
     pub(crate) fn commit_fes_surfaces(&mut self, mut prepared: Self) {
@@ -560,6 +623,15 @@ impl DesktopMessageDevice {
         )
     }
 
+    pub(super) fn paint_panel_mask(
+        &self, target: &mut Canvas, glyph: &GlyphMask, size: u32,
+        color: u32, shadow_color: u32, effects: GlyphEffects,
+    ) -> Result<()> {
+        paint_font_glyph(target, glyph, [0; 2], size, color, shadow_color, effects,
+            false, Some(&self.composited_glyphs))?;
+        Ok(())
+    }
+
     pub(super) fn load_fonts(&mut self, resources: &ResourceIndex) {
         // FES and input hooks call this every frame. The registered fonts are
         // an immutable session snapshot: do not enumerate directories, stat
@@ -590,7 +662,8 @@ impl DesktopMessageDevice {
             self.fallback_faces.clear();
             self.fes_font_faces.take();
             self.platform_substitutions.get_mut().clear();
-            *self.composited_glyphs.get_mut() = CompositedGlyphCache::default();
+            let cache = self.composited_glyphs.get_mut();
+            *cache = CompositedGlyphCache { host_budget: cache.host_budget, ..CompositedGlyphCache::default() };
             #[cfg(any(windows, target_os = "android"))]
             { *self.fallback_cache.get_mut() = FontFallbackCache::default(); }
         }
@@ -601,6 +674,8 @@ impl DesktopMessageDevice {
         self.font_source_versions = source_versions;
         self.fonts_loaded = true;
         self.font_registration_us = start.elapsed().as_micros();
+        self.font_layout_revision = next_font_layout_revision();
+        self.font_selection.get_mut().rankings.clear();
     }
 
     pub(super) fn font_prewarm_report(&self) -> String {
@@ -649,6 +724,8 @@ impl DesktopMessageDevice {
             .or_default()
             .push(face.clone());
         self.fallback_faces.push(face);
+        self.font_layout_revision = next_font_layout_revision();
+        self.font_selection.get_mut().rankings.clear();
         #[cfg(any(windows, target_os = "android"))]
         {
             *self.fallback_cache.get_mut() = FontFallbackCache::default();
@@ -802,6 +879,7 @@ impl DesktopMessageDevice {
         if bytes.len() > FontRasterizer::MAX_FONT_BYTES {
             return;
         }
+        self.font_selection.get_mut().rankings.clear();
         #[cfg(any(windows, target_os = "android"))]
         {
             *self.fallback_cache.get_mut() = FontFallbackCache::default();
@@ -924,7 +1002,7 @@ impl DesktopMessageDevice {
                     if tint != u32::MAX {
                         tint_message_rgba(&mut rgba, tint);
                     }
-                    cached.frame = cached.frame.replace_region_rgba(rectangle, &rgba)?;
+                    cached.frame.replace_region_rgba_mut(rectangle, &rgba)?;
                 }
                 cached.dirty = None;
             }
@@ -932,7 +1010,7 @@ impl DesktopMessageDevice {
         }
         if let Some(dirty) = cached.source_dirty {
             if let Some((rectangle, rgba)) = message_projection_region(&surface.submitted, dirty, [0; 2]) {
-                cached.source = cached.source.replace_region_rgba(rectangle, &rgba)?;
+                cached.source.replace_region_rgba_mut(rectangle, &rgba)?;
             }
             cached.source_dirty = None;
         }
@@ -1055,6 +1133,8 @@ impl DesktopMessageDevice {
             projection: RefCell::default(),
             dirty,
             glyphs,
+            reveal_layout: None,
+            reveal_starts: Vec::new(),
             restore_pending: false,
             rgb_sync_pending: true,
         };
@@ -1177,6 +1257,8 @@ impl DesktopMessageDevice {
                 projection: RefCell::default(),
                 dirty: None,
                 glyphs: BTreeMap::new(),
+                reveal_layout: None,
+                reveal_starts: Vec::new(),
                 restore_pending: object
                     .glyph_states()
                     .iter()
@@ -1185,6 +1267,47 @@ impl DesktopMessageDevice {
             },
         );
         Ok(())
+    }
+
+    fn requested_font_name(&self, units: &[u16], invalid_name: &'static str) -> Result<Arc<RequestedFontName>> {
+        let mut cache = self.font_selection.borrow_mut();
+        if let Some(name) = cache.names.get(units) {
+            return Ok(Arc::clone(name));
+        }
+        let display = String::from_utf16(units).map_err(|_| invalid(invalid_name))?;
+        let name = Arc::new(RequestedFontName {
+            family: Arc::from(display.to_lowercase()),
+            file: display.replace('\\', "/").to_ascii_lowercase(),
+            display,
+        });
+        if units.len() <= 64 {
+            if cache.names.len() >= 128 { cache.names.clear(); }
+            cache.names.insert(units.to_vec(), Arc::clone(&name));
+        }
+        Ok(name)
+    }
+
+    fn rank_requested_faces(
+        &self, name: Option<&Arc<str>>, faces: &[Arc<NamedFace>], bold: bool, italic: bool,
+    ) -> Arc<[usize]> {
+        let key = (name.cloned(), bold, italic);
+        let mut cache = self.font_selection.borrow_mut();
+        if let Some(order) = cache.rankings.get(&key) {
+            return Arc::clone(order);
+        }
+        let weight = if bold { 700 } else { 400 };
+        let mut order = faces.iter().enumerate().filter_map(|(index, face)|
+            (!face.last_resort).then_some(index)).collect::<Vec<_>>();
+        order.sort_by_key(|&index| {
+            let face = &faces[index];
+            (!face.private, face.italic != italic, face.weight.abs_diff(weight))
+        });
+        let order: Arc<[usize]> = order.into();
+        if name.is_none_or(|name| name.len() <= 256) {
+            if cache.rankings.len() >= 512 { cache.rankings.clear(); }
+            cache.rankings.insert(key, Arc::clone(&order));
+        }
+        order
     }
 
     fn font(
@@ -1197,13 +1320,17 @@ impl DesktopMessageDevice {
     ) -> Result<SelectedFont<'_>> {
         let _select = TextTimer::new(TextStage::FontSelect);
         let allow_missing_glyph = !character.is_control() && character != ' ';
+        let owned_units;
+        let units = if let Some(name) = override_name { name } else {
+            owned_units = configuration.font_name();
+            owned_units.as_slice()
+        };
         if configuration.font_backend() != 0 {
-            let units = override_name.map_or_else(|| configuration.font_name(), |name| name.to_vec());
-            let name = String::from_utf16(&units)
-                .map_err(|_| invalid("message font filename has an isolated UTF-16 surrogate"))?;
-            let key = name.replace('\\', "/").to_ascii_lowercase();
-            let file = self.resource_font_files.get(&key).or_else(|| {
-                if std::path::Path::new(&key).extension().is_some() {
+            let requested = self.requested_font_name(units, "message font filename has an isolated UTF-16 surrogate")?;
+            let name = &requested.display;
+            let key = &requested.file;
+            let file = self.resource_font_files.get(key).or_else(|| {
+                if std::path::Path::new(key).extension().is_some() {
                     return None;
                 }
                 // A bare font name may refer to a uniquely named game font file.
@@ -1216,11 +1343,11 @@ impl DesktopMessageDevice {
                 message: format!("message font resource font/{name} not found for U+{:04X}; actual_font=none", character as u32),
             })?;
             let face = file.face().map_err(|error| {
-                message_glyph_error(error, &name, None, character)
+                message_glyph_error(error, name, None, character)
             })?;
             let missing = !face.font.has_character(character);
             if missing && !allow_missing_glyph {
-                return Err(message_glyph_error("not covered", &name, Some(&face.name), character));
+                return Err(message_glyph_error("not covered", name, Some(&face.name), character));
             }
             return Ok(SelectedFont {
                 font: &face.font, name: &face.name, bold: face.bold, italic: face.italic, missing,
@@ -1255,7 +1382,6 @@ impl DesktopMessageDevice {
                 "message font extra parameter contains an unknown Windows character set",
             ));
         }
-        let units = override_name.map_or_else(|| configuration.font_name(), |name| name.to_vec());
         if let Some(fonts) = self.localization_font_family.as_ref().and_then(|family| self.named_fonts.get(family))
             && let Some((face, font)) = fonts.iter().filter(|face| face.private && !face.last_resort)
                 .filter_map(|face| face.get_if_covers([character]).map(|font| (face, font)))
@@ -1264,20 +1390,9 @@ impl DesktopMessageDevice {
             return Ok(face.select(font));
         }
         if units.is_empty() {
-            let requested_weight = if bold { 700 } else { 400 };
-            let mut candidates: Vec<_> = self
-                .fallback_faces
-                .iter()
-                .filter(|face| !face.last_resort)
-                .collect();
-            candidates.sort_by_key(|face| {
-                (
-                    !face.private,
-                    face.italic != italic,
-                    (i32::from(face.weight) - requested_weight).abs(),
-                )
-            });
-            for &face in &candidates {
+            let ranking = self.rank_requested_faces(None, &self.fallback_faces, bold, italic);
+            let candidates = ranking.iter().map(|&index| &self.fallback_faces[index]);
+            for face in candidates.clone() {
                 if let Some(font) = face.get_if_covers([character]) {
                     return Ok(face.select(font));
                 }
@@ -1303,43 +1418,36 @@ impl DesktopMessageDevice {
             }
             return Err(message_glyph_error("no covering font", "<default>", None, character));
         }
-        let name = String::from_utf16(&units)
-            .map_err(|_| invalid("message font name has an isolated UTF-16 surrogate"))?;
+        let requested = self.requested_font_name(units, "message font name has an isolated UTF-16 surrogate")?;
+        let name = &requested.display;
         if name.starts_with('@') {
             return Err(invalid("vertical message font is unsupported"));
         }
-        let fonts = self.named_fonts.get(&name.to_lowercase());
-        let mut candidates: Vec<_> = fonts.into_iter().flatten().filter(|face| !face.last_resort).collect();
-        let requested_weight = if bold { 700 } else { 400 };
-        candidates.sort_by_key(|face| {
-            (
-                !face.private,
-                face.italic != italic,
-                (i32::from(face.weight) - requested_weight).abs(),
-            )
-        });
-        for &face in &candidates {
+        let fonts = self.named_fonts.get(requested.family.as_ref()).map_or(&[][..], Vec::as_slice);
+        let ranking = self.rank_requested_faces(Some(&requested.family), fonts, bold, italic);
+        let candidates = ranking.iter().map(|&index| &fonts[index]);
+        for face in candidates.clone() {
             if let Some(font) = face.get_if_covers([character]) {
                 return Ok(face.select(font));
             }
         }
         #[cfg(any(windows, target_os = "android"))]
-        if let Some(selected) = self.platform_substitute(&units, configuration, character, bold, italic) {
+        if let Some(selected) = self.platform_substitute(units, &requested.family, configuration, character, bold, italic) {
             return Ok(selected);
         }
         // Render the face's normal glyph zero after every covering face
         // has been tried. The original character remains in the message.
         if allow_missing_glyph {
-            if let Some((face, font)) = candidates.iter().find_map(|&face| face.get().map(|font| (face, font))) {
+            if let Some((face, font)) = candidates.clone().find_map(|face| face.get().map(|font| (face, font))) {
                 return Ok(SelectedFont { missing: true, ..face.select(font) });
             }
             #[cfg(any(windows, target_os = "android"))]
-            if let Some(selected) = self.platform_substitute(&units, configuration, ' ', bold, italic) {
+            if let Some(selected) = self.platform_substitute(units, &requested.family, configuration, ' ', bold, italic) {
                 return Ok(SelectedFont { missing: true, ..selected });
             }
         }
         Err(message_glyph_error(
-            "no covering font", &name, candidates.first().map(|face| face.face_name.as_str()), character,
+            "no covering font", name, candidates.into_iter().next().map(|face| face.face_name.as_str()), character,
         ))
     }
 
@@ -1347,6 +1455,7 @@ impl DesktopMessageDevice {
     fn platform_substitute(
         &self,
         requested: &[u16],
+        requested_family: &str,
         configuration: &MessageConfiguration,
         character: char,
         bold: bool,
@@ -1365,8 +1474,7 @@ impl DesktopMessageDevice {
             return Some(face.select(font));
         }
 
-        let requested_name = String::from_utf16_lossy(requested).to_lowercase();
-        let policy = FallbackPolicy::new(&requested_name, key);
+        let policy = FallbackPolicy::new(requested_family, key);
         let selected = {
             use std::collections::btree_map::Entry;
             let mut cache = self.fallback_cache.borrow_mut();
@@ -1417,6 +1525,16 @@ impl DesktopMessageDevice {
         character: char,
         height: i32,
     ) -> Result<i32> {
+        self.measure_for_layout(configuration, character, height, None)
+    }
+
+    fn measure_for_layout(
+        &self,
+        configuration: &MessageConfiguration,
+        character: char,
+        height: i32,
+        warmup: Option<&mut Vec<GlyphWarmup>>,
+    ) -> Result<i32> {
         let size = message_font_size(height)?;
         if size == 0 {
             return Ok(0);
@@ -1435,13 +1553,16 @@ impl DesktopMessageDevice {
         let _measure = TextTimer::new(TextStage::GlyphMeasure);
         let bold = bold && !selected.bold;
         let measured = if selected.missing {
-            selected.font.rasterize_missing_glyph(size, bold, false).map(|glyph| glyph.advance())
+            selected.font.measure_styled_missing_glyph(size, bold, false)
         } else {
             selected.font.measure_styled(character, size, bold, false)
         }.map_err(|error| message_glyph_error(
                 &format!("measurement failed: {error}"),
                 &requested_font_name(configuration, None), Some(selected.name), character,
             ))?;
+        if let Some(warmup) = warmup && !selected.missing {
+            GlyphWarmup::remember(warmup, selected.font, character, size, bold);
+        }
         if configuration.measure_parameter() == 0 {
             return Ok(measured);
         }
@@ -1474,8 +1595,8 @@ impl DesktopMessageDevice {
             if !self.fallback_faces.iter().any(|face| {
                     face.font
                         .get()
-                        .and_then(Option::as_deref)
-                        .is_some_and(|loaded| std::ptr::eq(loaded, font))
+                        .and_then(Option::as_ref)
+                        .is_some_and(|loaded| Arc::ptr_eq(loaded, font))
             }) {
                 return Err(invalid("inline image selected font has no retained SFNT source"));
             }
@@ -1660,6 +1781,10 @@ impl DesktopMessageDevice {
 }
 
 impl MessageBackend for DesktopMessageDevice {
+    fn layout_revision(&self) -> Option<u64> {
+        Some(self.font_layout_revision)
+    }
+
     fn layout(
         &mut self,
         configuration: &MessageConfiguration,
@@ -1796,7 +1921,17 @@ impl DesktopMessageDevice {
         request: &MessageRenderRequest<'_>,
     ) -> Result<MessagePaintResult> {
         let mut result = MessagePaintResult::default();
-        let starts = reveal_starts(request)?;
+        if !request.prepare.is_empty()
+            || (request.reveal_phase.is_some() && !request.process.is_empty())
+        {
+            let identity = request.object.layout_identity();
+            let unchanged = identity.as_ref().zip(surface.reveal_layout.as_ref())
+                .is_some_and(|(current, previous)| current.ptr_eq(previous));
+            if !unchanged {
+                surface.reveal_starts = reveal_starts(request)?;
+                surface.reveal_layout = identity;
+            }
+        }
         let mut rgb_dirty = surface.rgb_sync_pending.then(|| {
             Rect::new(0, 0, surface.visible.width(), surface.visible.height())
         });
@@ -1831,7 +1966,7 @@ impl DesktopMessageDevice {
                         RevealGlyph {
                             position: request.layout.entries[index].position,
                             bounds,
-                            start: starts[index].unwrap_or(0),
+                            start: surface.reveal_starts[index].unwrap_or(0),
                         },
                     );
                     let bounds = clipped_bounds(target, request.layout.entries[index].position, bounds);
@@ -1866,7 +2001,7 @@ impl DesktopMessageDevice {
                     };
                     // Re-layout retains ink but future reveal uses new positions.
                     glyph.position = request.layout.entries[index].position;
-                    glyph.start = starts[index].unwrap_or(glyph.start);
+                    glyph.start = surface.reveal_starts[index].unwrap_or(glyph.start);
                     surface.glyphs.insert(index, glyph);
                     let (complete, active) = apply_reveal(
                         &mut surface.visible,
@@ -1995,7 +2130,10 @@ fn layout_atoms(
         return Err(invalid("message normal font size exceeds i32"));
     }
     let mut sizes = Vec::with_capacity(atoms.len());
-    for atom in atoms {
+    let mut glyph_warmup = Vec::new();
+    let first_new_atom = previous.and_then(|layout| layout.entries.iter().rev().find_map(|entry| entry.atom))
+        .map_or(0, |atom| atom.saturating_add(1));
+    for (index, atom) in atoms.iter().enumerate() {
         sizes.push(match &atom.kind {
             MessageAtomKind::Glyph {
                 character,
@@ -2010,6 +2148,12 @@ fn layout_atoms(
                 } as i32;
                 let width = if atom.inline_image.is_some() {
                     device.measure_inline_image(configuration, height)?
+                } else if device.drawing_enabled
+                    && (first_new_atom..first_new_atom.saturating_add(MAX_GLYPH_WARMUP_ATOMS)).contains(&index)
+                    && atom.font_depth == 0 && style.bold == (configuration.font_weight() == 700)
+                    && !style.italic && glyph_warmup.len() < MAX_GLYPH_WARMUP
+                {
+                    device.measure_for_layout(configuration, *character, height, Some(&mut glyph_warmup))?
                 } else {
                     device.measure(configuration, *character, height)?
                 };
@@ -2261,6 +2405,11 @@ fn layout_atoms(
         configuration.word(0x5c)? as i32,
     )?;
     layout.validate(atoms)?;
+    if !glyph_warmup.is_empty() {
+        let _ = crate::resource_workers::submit(
+            crate::resource_workers::Priority::Prefetch, glyph_warmup, GlyphWarmup::prepare,
+        );
+    }
     Ok(layout)
 }
 
@@ -2724,6 +2873,7 @@ mod reveal_pixel_tests {
             generation: message.surface_generation(), visible: Canvas::new(16, 9).unwrap(),
             source: Some(Canvas::new(16, 9).unwrap()), submitted: Canvas::new(16, 9).unwrap(),
             projection: RefCell::default(), dirty: None, glyphs: BTreeMap::new(),
+            reveal_layout: None, reveal_starts: Vec::new(),
             restore_pending: false, rgb_sync_pending: false,
         };
         let mut request = MessageRenderRequest {
@@ -2798,6 +2948,8 @@ mod projection_cache_tests {
             projection: RefCell::default(),
             dirty: None,
             glyphs: BTreeMap::new(),
+            reveal_layout: None,
+            reveal_starts: Vec::new(),
             restore_pending: false,
             rgb_sync_pending: false,
         });
@@ -3099,7 +3251,7 @@ mod game_font_tests {
         assert!(file.prepared_face().is_some(), "filename backend must prepare its face during startup");
         let filename = device.font(&configuration("face.ttf", 1), 'A', false, false, None).unwrap();
         let family = device.font(&configuration("Arial", 0), 'A', false, false, None).unwrap();
-        assert!(std::ptr::eq(filename.font, family.font), "filename/family backends must share decoded face and glyph cache");
+        assert!(Arc::ptr_eq(filename.font, family.font), "filename/family backends must share decoded face and glyph cache");
         let filename_mask = filename.font.rasterize_styled_shared('A', 24, false, false).unwrap();
         let family_mask = family.font.rasterize_styled_shared('A', 24, false, false).unwrap();
         assert!(Arc::ptr_eq(&filename_mask, &family_mask), "one backend must hit glyphs cached by the other");
@@ -3109,6 +3261,26 @@ mod game_font_tests {
             FontSource::Bytes(bytes) => assert!(Arc::ptr_eq(bytes, &original.bytes), "SFNT alias discovery must reuse original bytes"),
             _ => panic!("game face source must retain shared bytes"),
         }
+    }
+
+    #[test]
+    fn cached_font_rankings_refresh_when_a_family_is_registered() -> anyhow::Result<()> {
+        let windows = PathBuf::from(std::env::var_os("WINDIR").ok_or_else(|| anyhow::anyhow!("missing WINDIR"))?);
+        let font = fs::read(windows.join("Fonts/arial.ttf"))?;
+        let mut device = DesktopMessageDevice::default();
+        let configuration = configuration("test family", 0);
+        assert!(device.font(&configuration, 'A', false, false, None).is_err());
+        let decoded = device.requested_font_name(&configuration.font_name(), "invalid fixture font")?;
+        assert!(Arc::ptr_eq(&decoded, &device.requested_font_name(&configuration.font_name(), "invalid fixture font")?));
+        assert!(device.font_selection.borrow().rankings.values().any(|order| order.is_empty()));
+
+        device.bind_font("test family", &font, 0)?;
+        assert!(device.font_selection.borrow().rankings.is_empty());
+        let first = device.font(&configuration, 'A', false, false, None)?;
+        let second = device.font(&configuration, 'B', false, false, None)?;
+        assert!(!first.missing && !second.missing && Arc::ptr_eq(first.font, second.font));
+        assert_eq!(device.font_selection.borrow().rankings.len(), 1);
+        Ok(())
     }
 
     struct FontFixture(PathBuf);
@@ -3377,7 +3549,7 @@ mod game_font_tests {
         device.register_sfnt(&bytes, Arc::clone(&source), &origin);
         device.register_sfnt(&bytes, source, &FontOrigin::Resource("other/face.ttf".into()));
         let selected = device.font(&configuration("Arial", 0), 'A', false, false, None).unwrap().font;
-        assert!(std::ptr::eq(selected, rasterizer.as_ref()));
+        assert!(Arc::ptr_eq(selected, &rasterizer));
         assert!(device.fallback_faces[1].font.get().is_none());
     }
 
@@ -3489,31 +3661,74 @@ struct CompositedGlyphKey {
 
 #[derive(Debug, Default)]
 struct CompositedGlyphCache {
-    frames: BTreeMap<CompositedGlyphKey, (GlyphMask, RgbaFrame)>,
-    order: VecDeque<CompositedGlyphKey>,
+    frames: BTreeMap<CompositedGlyphKey, (GlyphMask, RgbaFrame, u64)>,
+    order: BTreeMap<u64, CompositedGlyphKey>,
+    newest: u64,
     bytes: usize,
+    host_budget: Option<usize>,
 }
 
+const MAX_GLYPH_CACHE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_GLYPH_CACHE_ENTRIES: usize = 1024;
+
 impl CompositedGlyphCache {
-    fn insert(&mut self, key: CompositedGlyphKey, glyph: &GlyphMask, frame: &RgbaFrame) {
-        const MAX_GLYPH_CACHE_BYTES: usize = 4 * 1024 * 1024;
-        const MAX_GLYPH_CACHE_ENTRIES: usize = 1024;
-        let size = glyph.alpha().len().saturating_add(frame.pixels().len());
-        if size > MAX_GLYPH_CACHE_BYTES {
-            return;
-        }
-        while self.bytes + size > MAX_GLYPH_CACHE_BYTES || self.frames.len() >= MAX_GLYPH_CACHE_ENTRIES {
-            let Some(old) = self.order.pop_front() else { return };
-            if let Some((mask, frame)) = self.frames.remove(&old) {
+    fn trim(&mut self, bytes: usize, entries: usize) {
+        while self.bytes > bytes || self.frames.len() > entries {
+            let Some((_, old)) = self.order.pop_first() else { break; };
+            if let Some((mask, frame, _)) = self.frames.remove(&old) {
                 self.bytes -= mask.alpha().len() + frame.pixels().len();
             }
         }
+    }
+
+    fn get(&mut self, key: CompositedGlyphKey) -> Option<RgbaFrame> {
+        let (_, frame, last_used) = self.frames.get_mut(&key)?;
+        if *last_used != self.newest {
+            self.order.remove(last_used);
+            self.newest += 1;
+            *last_used = self.newest;
+            self.order.insert(self.newest, key);
+        }
+        Some(frame.clone())
+    }
+
+    fn insert(&mut self, key: CompositedGlyphKey, glyph: &GlyphMask, frame: &RgbaFrame) {
+        let budget = self.host_budget.unwrap_or(MAX_GLYPH_CACHE_BYTES).min(MAX_GLYPH_CACHE_BYTES);
+        let size = glyph.alpha().len().saturating_add(frame.pixels().len());
+        if size > budget || budget == 0 { return; }
+        self.trim(budget - size, MAX_GLYPH_CACHE_ENTRIES - 1);
         // Retaining the underlying alpha allocation keeps its address unique
         // even after the original font's mask cache has evicted this glyph.
-        self.frames.insert(key, (glyph.clone(), frame.clone()));
-        self.order.push_back(key);
+        self.newest += 1;
+        self.frames.insert(key, (glyph.clone(), frame.clone(), self.newest));
+        self.order.insert(self.newest, key);
         self.bytes += size;
     }
+}
+
+#[test]
+fn composited_glyph_hits_protect_recent_entries_from_eviction() -> anyhow::Result<()> {
+    let glyph = GlyphMask::from_alpha(1, 1, vec![255])?;
+    let frame = RgbaFrame::from_rgba8(1, 1, vec![255; 4])?;
+    let key = |color| CompositedGlyphKey {
+        mask: glyph.alpha().as_ptr() as usize,
+        compact_shadow: false,
+        doubled: false,
+        color,
+        shadow_color: 0,
+        outline: false,
+        shadow: false,
+        shadow_offset: [0; 2],
+    };
+    let mut cache = CompositedGlyphCache::default();
+    for color in 0..1024 { cache.insert(key(color), &glyph, &frame); }
+    assert!(cache.get(key(0)).is_some());
+    cache.insert(key(1024), &glyph, &frame);
+    assert!(cache.get(key(1)).is_none());
+    assert!(cache.get(key(0)).is_some());
+    assert!(cache.get(key(1024)).is_some());
+    assert_eq!(cache.bytes, 1024 * 5);
+    Ok(())
 }
 
 /// Message-specific effect path. Canvas's generic outline uses a maximum;
@@ -3670,7 +3885,7 @@ fn paint_glyph_pixels(
         return Ok(bounds);
     };
     let frame = match cached.and_then(|(cache, key, _)| {
-        cache.borrow().frames.get(&key).map(|(_, frame)| frame.clone())
+        cache.borrow_mut().get(key)
     }) {
         Some(frame) => frame,
         None => {
@@ -3787,12 +4002,10 @@ pub(super) struct MessagePlaneSnapshot {
     pub(super) offset: [i32; 2],
     pub(super) registered_size: [u32; 2],
     pub(super) tint: u32,
-    pub(super) requires_cpu_target: bool,
 }
 
 impl MessagePlaneSnapshot {
     pub(super) fn draw(&self, target: &mut Canvas) -> anyhow::Result<()> {
-        if self.requires_cpu_target { target.try_pixels()?; }
         draw_message_plane_with_tint(target, self.frame.clone(), &self.node,
             self.offset, self.registered_size, self.tint)
     }
@@ -3815,7 +4028,7 @@ mod message_snapshot_tests {
                  9, 8, 7, 0, 111, 57, 3, 211, 71, 81, 91, 255])?;
         let snapshot = MessagePlaneSnapshot {
             frame: frame.clone(), node: node.clone(), offset: [-1, 2],
-            registered_size: [3, 2], tint: 0xc0a0e080, requires_cpu_target: false,
+            registered_size: [3, 2], tint: 0xc0a0e080,
         };
         let mut expected = Canvas::new(11, 8)?;
         draw_message_plane_with_tint(&mut expected, frame, &node, [-1, 2], [3, 2], 0xc0a0e080)?;

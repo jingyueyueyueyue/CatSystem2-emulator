@@ -234,6 +234,7 @@ pub struct PlaneServices {
     sampled_planes: std::cell::RefCell<SampledPlanes>,
     planes: BTreeMap<u32, PlaneState>,
     order: Vec<u32>,
+    order_scratch: Vec<u32>,
     order_depths: BTreeMap<u32, u32>,
     order_index_valid: bool,
     order_dirty: bool,
@@ -310,7 +311,28 @@ impl PlaneServices {
         node.visible = state.display != 0;
         node.initialized = true;
         node.color = state.color;
-        self.register_drawable(node.id);
+    }
+
+    pub(super) fn register_fes_planes(&mut self, ids: &[u32]) {
+        if ids.is_empty() || self.order.ends_with(ids) {
+            return;
+        }
+        if let [id] = ids {
+            self.register_drawable(*id);
+            return;
+        }
+        let registered: std::collections::BTreeSet<_> = ids.iter().copied().collect();
+        self.order.retain(|id| !registered.contains(id));
+        if registered.len() == ids.len() {
+            self.order.extend_from_slice(ids);
+        } else {
+            let mut unique = registered;
+            let start = self.order.len();
+            self.order.extend(ids.iter().rev().filter(|id| unique.remove(id)));
+            self.order[start..].reverse();
+        }
+        self.order_index_valid = false;
+        self.order_dirty = true;
     }
 
     pub(super) fn initialize_list_plane(&mut self, node: &mut SceneNode, size: [u32; 2]) {
@@ -376,17 +398,13 @@ impl PlaneServices {
 
     /// Use instead of a total_cmp/id sort. Keeps the prior order on equal
     /// depths and follows ordinary floating comparisons for NaN in each merge.
-    pub(super) fn draw_order(&mut self, nodes: &BTreeMap<u32, SceneNode>) -> Vec<u32> {
-        self.draw_order_with_depths(nodes, &BTreeMap::new())
-    }
-
     /// Foreign drawable owners supply their actual depth without copying any
     /// of their transform/color state into the ordinary-plane property map.
     pub(super) fn draw_order_with_depths(
         &mut self,
         nodes: &BTreeMap<u32, SceneNode>,
-        depths: &BTreeMap<u32, f32>,
-    ) -> Vec<u32> {
+        mut foreign_depth: impl FnMut(u32) -> Option<f32>,
+    ) {
         self.order
             .retain(|id| nodes.get(id).is_some_and(|node| node.initialized));
         self.order_depths
@@ -400,9 +418,7 @@ impl PlaneServices {
             if !node.initialized {
                 continue;
             }
-            let bits = depths
-                .get(&id)
-                .copied()
+            let bits = foreign_depth(id)
                 .unwrap_or_else(|| plane_depth(node, self))
                 .to_bits();
             let previous = self.order_depths.insert(id, bits);
@@ -421,9 +437,11 @@ impl PlaneServices {
         }
         self.order_index_valid = true;
         if self.order_dirty {
-            let mut source = self.order.clone();
-            let mut destination = source.clone();
+            self.order_scratch.resize(self.order.len(), 0);
+            let mut source = &mut self.order;
+            let mut destination = &mut self.order_scratch;
             let mut width = 1;
+            let mut result_in_scratch = false;
             while width < source.len() {
                 for start in (0..source.len()).step_by(width.saturating_mul(2)) {
                     let middle = start.saturating_add(width).min(source.len());
@@ -449,12 +467,22 @@ impl PlaneServices {
                     }
                 }
                 std::mem::swap(&mut source, &mut destination);
+                result_in_scratch = !result_in_scratch;
                 width = width.saturating_mul(2);
             }
-            self.order = source;
+            if result_in_scratch {
+                std::mem::swap(&mut self.order, &mut self.order_scratch);
+            }
             self.order_dirty = false;
         }
-        self.order.clone()
+    }
+
+    pub(super) fn draw_order(&self) -> &[u32] {
+        &self.order
+    }
+
+    pub(super) fn current_draw_depth(&self, id: u32) -> f32 {
+        f32::from_bits(self.order_depths[&id])
     }
 
     /// Call after a successful existing native. This records raw DWORD state
@@ -3366,8 +3394,8 @@ mod unit_canvas_plane_tests {
             let depths = BTreeMap::from([(1 + step % 96, (step % 13) as f32)]);
             let mut legacy = services.clone();
             let expected = legacy_draw_order(&mut legacy, &nodes, &depths);
-            let actual = services.draw_order_with_depths(&nodes, &depths);
-            assert_eq!(actual, expected, "step {step}");
+            services.draw_order_with_depths(&nodes, |id| depths.get(&id).copied());
+            assert_eq!(services.draw_order(), expected, "step {step}");
             assert_eq!(services.order, legacy.order, "step {step}");
             assert!(services.order_index_valid);
             assert_eq!(services.order.iter().copied().collect::<std::collections::BTreeSet<_>>().len(), services.order.len());
@@ -3382,24 +3410,25 @@ mod unit_canvas_plane_tests {
         let mut legacy = PlaneServices::default();
         let mut current = PlaneServices::default();
         for _ in 0..8 {
+            current.draw_order_with_depths(&nodes, |_| None);
             assert_eq!(legacy_draw_order(&mut legacy, &nodes, &depths),
-                current.draw_order_with_depths(&nodes, &depths));
+                current.draw_order());
         }
         let mut samples = [[0u128; 200], [0u128; 200]];
         for round in 0..200 {
             for index in [round % 2, (round + 1) % 2] {
                 let began = std::time::Instant::now();
-                let order = if index == 0 {
-                    legacy_draw_order(&mut legacy, &nodes, &depths)
+                if index == 0 {
+                    std::hint::black_box(legacy_draw_order(&mut legacy, &nodes, &depths));
                 } else {
-                    current.draw_order_with_depths(&nodes, &depths)
-                };
+                    current.draw_order_with_depths(&nodes, |_| None);
+                    std::hint::black_box(current.draw_order());
+                }
                 samples[index][round] = began.elapsed().as_nanos();
-                std::hint::black_box(order);
             }
         }
-        assert_eq!(legacy_draw_order(&mut legacy, &nodes, &depths),
-            current.draw_order_with_depths(&nodes, &depths));
+        current.draw_order_with_depths(&nodes, |_| None);
+        assert_eq!(legacy_draw_order(&mut legacy, &nodes, &depths), current.draw_order());
         let summarize = |values: &mut [u128; 200]| {
             values.sort_unstable();
             ((values[99] + values[100]) as f64 / 2000., values[189] as f64 / 1000.)

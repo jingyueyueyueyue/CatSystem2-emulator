@@ -1,9 +1,5 @@
 use cs2_script::NativeReturn;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
     #[test]
     #[ignore = "requires the installed Rebellions game and an isolated save root"]
     fn rebellions_registered_ordinary_constants_use_installed_game() -> anyhow::Result<()> {
@@ -170,5 +166,3 @@ mod tests {
         assert!(recover(&overridden, "kcs.int/main.kcs").is_none());
         Ok(())
     }
-
-}

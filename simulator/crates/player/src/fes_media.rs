@@ -469,7 +469,7 @@ impl FesRuntime {
                 let plane_clip =
                     Rect::new(plane.vram[0], plane.vram[1], plane.size[0], plane.size[1]);
                 options.clip = Some(match options.clip {
-                    Some(clip) => intersect(clip, plane_clip)?,
+                    Some(clip) => super::fes_common::intersect_clip(clip, plane_clip),
                     None => plane_clip,
                 });
             }
@@ -1316,53 +1316,16 @@ fn ascii_command(bytes: &[u8]) -> Result<String> {
 }
 
 fn decode(bytes: &[u8], encoding: ScriptTextEncoding) -> Result<String> {
-    let bytes = &bytes[..bytes
-        .iter()
-        .position(|&byte| byte == 0)
-        .unwrap_or(bytes.len())];
-    let codec = match encoding {
-        ScriptTextEncoding::Cp932 => encoding_rs::SHIFT_JIS,
-        ScriptTextEncoding::Gbk => encoding_rs::GBK,
-        ScriptTextEncoding::Utf8 => encoding_rs::UTF_8,
-    };
-    let (text, failed) = codec.decode_without_bom_handling(bytes);
-    if failed {
-        bail!("FES media name is invalid for its explicitly selected script encoding");
-    }
-    Ok(text.into_owned())
+    super::fes_common::decode_name(
+        super::trim_nul(bytes), encoding,
+        "FES media name is invalid for its explicitly selected script encoding",
+    )
 }
 
 pub(super) fn split_target(bytes: &[u8], encoding: ScriptTextEncoding) -> Result<(&[u8], Option<&[u8]>)> {
-    let mut offset = 0;
-    while offset < bytes.len() {
-        let byte = bytes[offset];
-        if byte == b'[' {
-            if bytes.last() != Some(&b']') || offset == 0 {
-                bail!("FES media bank reference is malformed");
-            }
-            return Ok((&bytes[..offset], Some(&bytes[offset + 1..bytes.len() - 1])));
-        }
-        let lead = match encoding {
-            ScriptTextEncoding::Cp932 => matches!(byte, 0x81..=0x9f | 0xe0..=0xfc),
-            ScriptTextEncoding::Gbk => matches!(byte, 0x81..=0xfe),
-            ScriptTextEncoding::Utf8 => false,
-        };
-        offset += if lead { 2 } else { 1 };
+    let (name, bank) = super::fes_common::split_target(bytes, Some(encoding), "FES media bank reference is malformed")?;
+    if name.is_empty() && bank.is_some() {
+        bail!("FES media bank reference is malformed");
     }
-    Ok((bytes, None))
-}
-
-fn intersect(left: Rect, right: Rect) -> Result<Rect> {
-    let x = i64::from(left.x).max(i64::from(right.x));
-    let y = i64::from(left.y).max(i64::from(right.y));
-    let end_x = (i64::from(left.x) + i64::from(left.width))
-        .min(i64::from(right.x) + i64::from(right.width));
-    let end_y = (i64::from(left.y) + i64::from(left.height))
-        .min(i64::from(right.y) + i64::from(right.height));
-    Ok(Rect::new(
-        i32::try_from(x).context("FES clip X exceeds i32")?,
-        i32::try_from(y).context("FES clip Y exceeds i32")?,
-        u32::try_from((end_x - x).max(0)).context("FES clip width exceeds u32")?,
-        u32::try_from((end_y - y).max(0)).context("FES clip height exceeds u32")?,
-    ))
+    Ok((name, bank))
 }

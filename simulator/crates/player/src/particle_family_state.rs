@@ -5,7 +5,7 @@ use cs2_runtime::graph_serde::{Deserialize, Serialize};
 pub(crate) use paths::checkpoint::ModuleEmissionState;
 
 // Admit private codecs for the models exercised by the retained scene inventory.
-fn supports(profile: &profiles::Profile) -> bool {
+pub(in crate::particle_plugin) fn supports(profile: &profiles::Profile) -> bool {
     match profile.model {
         Model::Sprite(_) => true,
         Model::Path(path) => path.kind == profiles::PathKind::Sakura || paths::checkpoint::supports_core(path.kind),

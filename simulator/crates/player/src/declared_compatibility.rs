@@ -16,11 +16,10 @@ impl HeadlessPlayer {
         anyhow::ensure!(bytes.len() <= DeclaredQuirks::MAX_BYTES, "compatibility data exceeds 64 KiB");
         // Hash the full selected script after normal resource routing. A loose
         // replacement therefore cannot inherit the original archive identity.
-        let script = self.scan.resources.read("sscript.kcs").ok();
-        let script_sha = script.as_ref().map(|bytes| particle_plugin_digest::sha256(bytes));
-        let declared = DeclaredQuirks::from_json(&bytes,
+        let declared = DeclaredQuirks::from_json_with_script_digest(&bytes,
             self.scan.engine.primary_executable.as_ref().map(|binary| binary.sha256.as_str()),
-            script_sha.as_deref()).map_err(anyhow::Error::msg)?;
+            || self.scan.resources.read("sscript.kcs").ok().map(|script| particle_plugin_digest::sha256(&script)),
+        ).map_err(anyhow::Error::msg)?;
         self.log.push(format!("compatibility_manifest id={} source={}",
             declared.provenance().id, declared.provenance().source));
         self.data_services.declared_quirks = Some(declared);

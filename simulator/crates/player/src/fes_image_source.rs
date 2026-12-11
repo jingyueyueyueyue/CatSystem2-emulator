@@ -4,10 +4,13 @@ use anyhow::{Context, Result, bail};
 use cs2_renderer::RgbaFrame;
 use cs2_script::ExpressionState;
 use std::cell::RefCell;
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
 
 use super::{FesDriverCommand, FesScriptDriver, decode, split_target};
 use crate::{FesMediaLayer, FesRuntime, LoggingHost, ScriptTextEncoding};
 use crate::fes_tasks::FesTaskView;
+use crate::image_manager::GalleryImageLoad;
 use crate::perf_detail::{ImageSourceStage, ImageSourceStep, ImageSourceTrace, SlowTask};
 
 #[derive(Clone, Debug)]
@@ -20,6 +23,25 @@ struct NameExpansion {
 struct TonedFrame {
     source: RgbaFrame,
     frame: RgbaFrame,
+}
+
+#[derive(Clone, Debug, cs2_runtime::graph_serde::Serialize, cs2_runtime::graph_serde::Deserialize)]
+#[serde(crate = "cs2_runtime::graph_serde")]
+struct ManagedProjection {
+    name: String,
+    candidates: Vec<String>,
+    frame: u32,
+    #[serde(skip)]
+    load: ProjectionWorker,
+}
+
+#[derive(Clone, Default)]
+struct ProjectionWorker(Option<Arc<Mutex<GalleryImageLoad>>>);
+
+impl std::fmt::Debug for ProjectionWorker {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("ProjectionWorker").field("submitted", &self.0.is_some()).finish()
+    }
 }
 
 #[derive(Clone, Debug, Default, cs2_runtime::graph_serde::Serialize)]
@@ -45,6 +67,8 @@ pub(crate) struct ImageSourceState {
     pub(super) tone: Option<[i32; 3]>,
     #[serde(skip)]
     toned_frame: RefCell<Option<TonedFrame>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    managed_projection: Option<ManagedProjection>,
 }
 
 impl<'de> cs2_runtime::graph_serde::Deserialize<'de> for ImageSourceState {
@@ -78,6 +102,7 @@ impl<'de> cs2_runtime::graph_serde::Deserialize<'de> for ImageSourceState {
                     btype: seq.next_element()?.unwrap_or_default(),
                     tone: seq.next_element()?.unwrap_or_default(),
                     toned_frame: RefCell::default(),
+                    managed_projection: seq.next_element()?.unwrap_or_default(),
                 })
             }
         }
@@ -97,13 +122,21 @@ impl ImageSourceState {
             || self.raw_bytes.as_ref().is_some_and(|bytes| bytes.len() > 64 * 1024 * 1024)
             || self.raw_entry.is_some_and(|handle| handle == 0 || self.raw_bytes.is_none())
             || (self.raw_pending && (!self.dirty || self.raw_entry.is_some() || self.raw_bytes.is_none()))
+            || self.managed_projection.as_ref().is_some_and(|projection| !self.dirty || self.raw_pending
+                || projection.frame == u32::MAX || projection.name.is_empty() || projection.name.len() > 8192
+                || projection.name.contains('\0') || projection.candidates.len() > 128
+                || projection.candidates.iter().any(|name| name.is_empty() || name.len() > 8192 || name.contains('\0')))
         {
             bail!("FES IMAGE checkpoint has an invalid source request");
         }
         Ok(())
     }
 
-    pub(crate) fn request_rebuild(&mut self) { self.dirty = true; self.raw_pending = false; }
+    pub(crate) fn request_rebuild(&mut self) {
+        self.dirty = true;
+        self.raw_pending = false;
+        self.managed_projection = None;
+    }
 
     pub(crate) fn has_request(&self) -> bool { self.requested.is_some() }
 
@@ -375,12 +408,12 @@ pub(crate) fn apply_image_source_command(
 
 pub(crate) fn update_image_sources(
     host: &mut LoggingHost<'_>, view: &FesTaskView, runtime: &mut FesRuntime,
-) -> Result<()> {
+) -> Result<bool> {
     let trace = ImageSourceTrace::begin(view.id);
     let mut buttons = None;
     for (ordinal, (key, layer)) in runtime.media.iter_mut().enumerate() {
         if !matches!(layer.kind.as_str(), "IMAGE" | "BUTTON" | "BGTABLE2") { continue; }
-        {
+        if layer.source.managed_projection.is_none() {
             let _detail = SlowTask::new(view.id, || 34, "fes_img_expand_name").named(key.as_bytes(), Some(ordinal));
             let _stage = ImageSourceStep::new(ImageSourceStage::Expand);
             refresh_name(host, layer)?;
@@ -392,7 +425,7 @@ pub(crate) fn update_image_sources(
             layer.source.dirty = false;
             continue;
         };
-        let frame = selected_frame(layer);
+        let frame = layer.source.managed_projection.as_ref().map_or_else(|| selected_frame(layer), |projection| projection.frame);
         let _detail = SlowTask::new(view.id, || 34, "fes_img_source_layer")
             .named(key.as_bytes(), Some(ordinal)).code(frame);
         let scope = |operation| SlowTask::new(view.id, || 34, operation)
@@ -405,26 +438,17 @@ pub(crate) fn update_image_sources(
             if parts.next().is_some() {
                 bail!("FES IMAGE file list requires the zero-alpha color-composition receiver");
             }
-            // An absent image consumes the request and preserves geometry.
-            {
-                let _detail = scope("fes_img_clear_previous");
-                layer.image = None;
-            }
-            let mut image = None;
-            if let Some(first) = first {
-                let candidates = {
-                    let _detail = scope("fes_img_category_route");
-                    let _stage = ImageSourceStep::new(ImageSourceStage::Route);
-                    host.resources.category_names(b"image", first)?
-                };
-                for candidate in candidates {
-                    let _detail = scope("fes_img_load_frame");
-                    if let Some(loaded) = host.load_managed_image_projection(&candidate, frame)? {
-                        image = Some(loaded);
-                        break;
-                    }
+            let first = layer.source.managed_projection.as_ref().map(|projection| projection.name.clone())
+                .or_else(|| first.map(str::to_owned));
+            let image = if let Some(first) = &first {
+                match poll_managed_projection(host, layer, first, frame, &scope) {
+                    Ok(Poll::Pending) => return Ok(false),
+                    Ok(Poll::Ready(image)) => image,
+                    Err(error) => { layer.image = None; return Err(error); }
                 }
-            }
+            } else { None };
+            // An absent image consumes the request and preserves geometry.
+            layer.image = None;
             if let Some(image) = image {
                 let _detail = scope("fes_img_install_frame");
                 if matches!(layer.source.btype, 0 | 1) {
@@ -434,7 +458,7 @@ pub(crate) fn update_image_sources(
                 }
                 if layer.source.btype == 0
                     && layer.kind == "IMAGE"
-                    && matches!(first, Some("title_btn" | "title_btn2"))
+                    && matches!(first.as_deref(), Some("title_btn" | "title_btn2"))
                     && cs2_runtime::engine_identity_quirks::ReviewedEngine::Tsunaban.matches(host.css_task_sha())
                 {
                     // The title POS2 references supply the anchors of these
@@ -461,7 +485,40 @@ pub(crate) fn update_image_sources(
         layer.source.selected_frame = Some(frame);
         layer.source.dirty = false;
     }
-    Ok(())
+    Ok(true)
+}
+
+fn poll_managed_projection(
+    host: &mut LoggingHost<'_>, layer: &mut FesMediaLayer, name: &str, frame: u32,
+    scope: &impl Fn(&'static str) -> SlowTask,
+) -> Result<Poll<Option<RgbaFrame>>> {
+    if layer.source.managed_projection.is_none() {
+        let candidates = {
+            let _detail = scope("fes_img_category_route");
+            let _stage = ImageSourceStep::new(ImageSourceStage::Route);
+            host.resources.category_names(b"image", name)?
+        };
+        if !host.async_gallery_images() {
+            for candidate in candidates {
+                let _detail = scope("fes_img_load_frame");
+                if let Some(image) = host.load_managed_image_projection(&candidate, frame)? {
+                    return Ok(Poll::Ready(Some(image)));
+                }
+            }
+            return Ok(Poll::Ready(None));
+        }
+        layer.source.managed_projection = Some(ManagedProjection { name: name.to_owned(), candidates, frame,
+            load: ProjectionWorker::default() });
+    }
+    let projection = layer.source.managed_projection.as_mut().context("FES image projection was not retained")?;
+    let load = projection.load.0.get_or_insert_with(|| Arc::new(Mutex::new(
+        GalleryImageLoad::projection(projection.candidates.clone(), projection.frame))));
+    let mut load = load.lock().map_err(|_| anyhow::anyhow!("FES image preparation lock is poisoned"))?;
+    let _detail = scope("fes_img_load_frame");
+    let result = host.poll_gallery_image(&mut load);
+    drop(load);
+    if !matches!(result, Ok(Poll::Pending)) { layer.source.managed_projection = None; }
+    result
 }
 
 pub(super) fn install_ordinary_frame(layer: &mut FesMediaLayer, image: RgbaFrame) {

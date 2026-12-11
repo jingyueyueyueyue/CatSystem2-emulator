@@ -111,22 +111,14 @@ impl HeadlessPlayer {
 
 pub(crate) mod story_trace_10 {
 use cs2_runtime::engine_identity_quirks::ReviewedEngine;
-use crate::{ScriptTextEncoding, cst_context_native::{CstBodySource,CstSourceProbe,CstTextOrigins}, particle_plugin_digest::sha256};
-use cs2_script::FesProgram;
+use crate::{ScriptTextEncoding, cst_context_native::{CstBodySource,CstSourceProbe,CstTextOrigins}};
 pub(crate) const PE: &str = ReviewedEngine::Djibril.sha256();
 pub(crate) const CST: &str = "53c269463eb31817ef041755c3f45a52443107353a2b6d919bd231df2fed66dd";
-const MESWND: &str = "d7e196be3192489a0754989f9a9c5ed58588a6aa6a052b0e12d80fe6b2348ba7";
+pub(crate) const MESWND: (usize, &str) =
+    (5116, "d7e196be3192489a0754989f9a9c5ed58588a6aa6a052b0e12d80fe6b2348ba7");
 pub(crate) fn opening_scene(context: &crate::CstContextState) -> bool {
     context.story.is_scene("OP01") && context.encoding == ScriptTextEncoding::Cp932
         && context.localization.is_none()
-}
-pub(crate) fn verified_meswnd(resources: &crate::ResourceIndex, program: &FesProgram) -> bool {
-    const SIZE: usize = 5116;
-    let Ok(names) = resources.category_names(b"fes", "meswnd") else { return false; };
-    let Some(candidate) = names.iter().find_map(|name| resources.find(name)) else { return false; };
-    let Ok(Some(bytes)) = resources.read_candidate_bounded(candidate, SIZE) else { return false; };
-    bytes.len() == SIZE && sha256(&bytes) == MESWND
-        && FesProgram::parse(&bytes).is_ok_and(|actual| &actual == program)
 }
 pub(crate) fn source_read(origins: &CstTextOrigins, source: CstBodySource, since: u64, through: u64) -> bool {
     origins.source_record_observations(source.context_handle).iter().any(|entry| {
@@ -150,8 +142,7 @@ pub(crate) const OP_CST: &str = "2596c7c430dabed8e1e3144c50c4b8672b59b1d452e4b92
 
 pub(crate) mod story_trace_15 {
 use cs2_runtime::engine_identity_quirks::ReviewedEngine;
-use crate::{CstContextState,ResourceIndex,ScriptTextEncoding,cst_context_native::CstBodySource,particle_plugin_digest::sha256};
-use cs2_script::FesProgram;
+use crate::{CstContextState,ScriptTextEncoding,cst_context_native::CstBodySource,particle_plugin_digest::sha256};
 pub(crate) const PE: &str = ReviewedEngine::GrisaiaLabyrinth.sha256();
 pub(crate) const MESWND: (usize, &str) =
     (4282, "df7a762af66600a4a3b88ae8b3ec3a24345a2f6d4522fdd3741f4aad9b428905");
@@ -186,14 +177,6 @@ fn opening_body(context: &CstContextState, source: CstBodySource, group: i32, wa
         && document.records.get(wait as usize).is_some_and(|record| record.kind == 0x02)
         && document.records.get(absolute_record)
             .is_some_and(|record| record.kind == 0x20 && sha256(&record.text) == hash)
-}
-pub(crate) fn verified_meswnd(resources: &ResourceIndex, program: &FesProgram) -> Option<()> {
-    let (size, digest) = MESWND;
-    let names = resources.category_names(b"fes", "meswnd").ok()?;
-    let candidate = names.iter().find_map(|name| resources.find(name))?;
-    let bytes = resources.read_candidate_bounded(candidate, size).ok()??;
-    (bytes.len() == size && sha256(&bytes) == digest
-        && &FesProgram::parse(&bytes).ok()? == program).then_some(())
 }
 }
 
@@ -335,8 +318,7 @@ pub(crate) const SSCRIPT_CODE: &str = "7a068090a8d37c7a446a74e98448458e3d6ed75d9
 
 pub(crate) mod rebellions {
 use cs2_runtime::engine_identity_quirks::ReviewedEngine;
-use cs2_script::{FesProgram,KcsProgram};
-use crate::{particle_plugin_digest::sha256,fes_tasks::REBELLIONS_NOVEL_FES};
+use cs2_script::KcsProgram;
 const SCENE: &str = "A_01_01";
 const SECOND_SCENE: &str = "A_01_02";
 const THIRD_SCENE: &str = "A_01_03";
@@ -373,37 +355,29 @@ const SSCRIPT_DATA: &str = "8440cbf74c6949b050ed0ad39baadb4f43238192d4d50fd924ad
         }
     }
 pub(crate) fn verified_sscript(program: &KcsProgram) -> bool {
-    program.code.len() == 826_331 && program.data.len() == 416_746 && program.stack_size == 10240
-        && sha256(&program.code) == SSCRIPT_CODE && sha256(&program.data) == SSCRIPT_DATA
+    program.code().len() == 826_331 && program.data().len() == 416_746 && program.stack_size == 10240
+        && program.code_sha256() == SSCRIPT_CODE && program.data_sha256() == SSCRIPT_DATA
 }
-    pub(crate) fn verified_novel_fes(
-        resources: &cs2_runtime::ResourceIndex, program: &FesProgram,
-    ) -> Option<&'static str> {
-        REBELLIONS_NOVEL_FES.into_iter().find_map(|(member, size, digest)| {
-            let names = resources.category_names(b"fes", member).ok()?;
-            let candidate = names.iter().find_map(|name| resources.find(name))?;
-            let bytes = resources.read_candidate_bounded(candidate, size).ok()??;
-            (sha256(&bytes) == digest && FesProgram::parse(&bytes).ok()? == *program).then_some(member)
-        })
-    }
 }
 
+pub(crate) fn cst_probe_04_06(
+    pe: Option<&str>, member: &str, bytes: &[u8],
+) -> Option<crate::cst_context_native::CstSourceProbe> {
+    use crate::cst_context_native::CstSourceProbe;
+    use cs2_runtime::engine_identity_quirks::ReviewedEngine;
 
-pub(crate) mod legacy_story_wait {
-use cs2_runtime::engine_identity_quirks::ReviewedEngine;
-    use crate::{cst_context_native::CstSourceProbe,particle_plugin_digest::sha256};
-    pub(crate) fn cst_probe_04_06(pe:Option<&str>,member:&str,bytes:&[u8])->Option<CstSourceProbe>{
-        let (stem,extension)=member.rsplit_once('.')?;
-        if !extension.eq_ignore_ascii_case("cst"){return None;}
-        let (scene,digest,probe)=match ReviewedEngine::from_sha256(pe?)? {
-            ReviewedEngine::Yukikoi =>
-                ("__tar01","7acf10b32a2184fbadd42544b01b8b0eeb0254ad109dd9bb653a80c67102922d",CstSourceProbe::Yukikoi),
-            ReviewedEngine::Kokonatsu if stem.eq_ignore_ascii_case("C02_01") =>
-                ("C02_01","40e66b54ddf95e209a8fca215374ad273cc9ce4a97fe868c8ac99dc09062b04d",CstSourceProbe::KokonatsuC02),
-            ReviewedEngine::Kokonatsu =>
-                ("C01_01","0e65ce910fc3068cd42f0d968bb72d67c3451dfdf1d323e5451b76c334623e8e",CstSourceProbe::Kokonatsu),
-            _=>return None,
-        };
-        (stem.eq_ignore_ascii_case(scene)&&sha256(bytes)==digest).then_some(probe)
+    let (stem, extension) = member.rsplit_once('.')?;
+    if !extension.eq_ignore_ascii_case("cst") {
+        return None;
     }
+    let (scene, digest, probe) = match ReviewedEngine::from_sha256(pe?)? {
+        ReviewedEngine::Yukikoi =>
+            ("__tar01", "7acf10b32a2184fbadd42544b01b8b0eeb0254ad109dd9bb653a80c67102922d", CstSourceProbe::Yukikoi),
+        ReviewedEngine::Kokonatsu if stem.eq_ignore_ascii_case("C02_01") =>
+            ("C02_01", "40e66b54ddf95e209a8fca215374ad273cc9ce4a97fe868c8ac99dc09062b04d", CstSourceProbe::KokonatsuC02),
+        ReviewedEngine::Kokonatsu =>
+            ("C01_01", "0e65ce910fc3068cd42f0d968bb72d67c3451dfdf1d323e5451b76c334623e8e", CstSourceProbe::Kokonatsu),
+        _ => return None,
+    };
+    (stem.eq_ignore_ascii_case(scene) && cs2_script::sha256(bytes) == digest).then_some(probe)
 }

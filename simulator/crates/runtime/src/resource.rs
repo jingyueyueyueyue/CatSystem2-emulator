@@ -4,14 +4,15 @@ use blowfish::{
     cipher::{BlockDecrypt, KeyInit},
 };
 use cs2_formats::{Archive, ArchiveEntry, ConfigXml};
+use cs2_formats::archive::RawEncryptedDirectory;
 use encoding_rs::SHIFT_JIS;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, ser::{SerializeMap, SerializeSeq}};
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use crate::resource_router::{GameLanguage, MAX_ARCHIVE_KEY_BYTES, MAX_PATH_UNITS, ResourceMode, ResourceRouter, RoutedResource, directory_key, encode_wide_name, wide_query_key};
 
 #[path = "resource_labyrinth.rs"]
@@ -23,7 +24,8 @@ const KIF_STANDARD_ENTRY_SIZE: u64 = 72;
 const KIF_LEGACY_ENTRY_SIZE: u64 = 40;
 const MAX_KIF_ENTRIES: u32 = 1_000_000;
 const MAX_RESOURCE_BYTES: u64 = 64 * 1024 * 1024;
-const DEFAULT_CACHE_BYTES: usize = 256 * 1024 * 1024;
+const PARALLEL_KIF_BYTES: usize = 512 * 1024;
+#[cfg(unix)]
 const MAX_IDLE_ARCHIVES: usize = 16;
 const CONFIG_BOOTSTRAP_PREFIXES: [&str; 4] = ["config/", "", "system/config/", "system/"];
 
@@ -101,283 +103,20 @@ pub enum ResourceLocation {
     },
 }
 
+impl ResourceLocation {
+    fn path(&self) -> &Path {
+        match self {
+            Self::File { path } | Self::Archive { path, .. } => path,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ResourceCandidate {
     pub name: String,
     pub location: ResourceLocation,
     pub size: u64,
     pub priority: i32,
-}
-
-pub type ResourceLeaseId = u64;
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ResourceLease {
-    pub id: ResourceLeaseId,
-    pub name: String,
-    pub size: u64,
-}
-
-struct CachedResource {
-    lease: ResourceLease,
-    bytes: Arc<Vec<u8>>,
-    references: u32,
-    source: String,
-    released_at: u64,
-}
-
-pub struct ResourceCache {
-    next_id: ResourceLeaseId,
-    entries: BTreeMap<ResourceLeaseId, CachedResource>,
-    by_source: BTreeMap<String, ResourceLeaseId>,
-    byte_budget: usize,
-    resident_bytes: usize,
-    release_order: u64,
-}
-
-impl Default for ResourceCache {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ResourceCache {
-    pub fn new() -> Self {
-        Self::with_byte_budget(DEFAULT_CACHE_BYTES)
-    }
-
-    pub fn with_byte_budget(byte_budget: usize) -> Self {
-        Self {
-            next_id: 1,
-            entries: BTreeMap::new(),
-            by_source: BTreeMap::new(),
-            byte_budget,
-            resident_bytes: 0,
-            release_order: 0,
-        }
-    }
-
-    pub fn resident_bytes(&self) -> usize {
-        self.resident_bytes
-    }
-
-    pub fn acquire(
-        &mut self,
-        resources: &ResourceIndex,
-        name: impl AsRef<str>,
-    ) -> RuntimeResult<ResourceLease> {
-        let name = name.as_ref();
-        if name.is_empty() {
-            return Err(RuntimeError::InvalidResourceName(name.to_owned()));
-        }
-        let candidate = resources
-            .resolve(name)?
-            .ok_or_else(|| RuntimeError::ResourceNotFound(name.to_owned()))?;
-        self.acquire_candidate(resources, candidate)
-    }
-
-    pub fn acquire_candidate(
-        &mut self,
-        resources: &ResourceIndex,
-        candidate: &ResourceCandidate,
-    ) -> RuntimeResult<ResourceLease> {
-        let key = normalize_name(&candidate.name);
-        if key.is_empty() {
-            return Err(RuntimeError::InvalidResourceName(candidate.name.clone()));
-        }
-        let source = resource_source_key(candidate);
-        if let Some(&id) = self.by_source.get(&source) {
-            let cached = self.entries.get_mut(&id).ok_or_else(|| {
-                RuntimeError::Host("resource cache index is inconsistent".to_string())
-            })?;
-            cached.references = cached.references.checked_add(1).ok_or_else(|| {
-                RuntimeError::Host("resource lease reference count overflowed".to_string())
-            })?;
-            return Ok(cached.lease.clone());
-        }
-        let bytes = resources.read_candidate(candidate)?;
-        self.insert_loaded(key, source, bytes)
-    }
-
-    pub fn acquire_all_candidates(
-        &mut self,
-        resources: &ResourceIndex,
-        name: impl AsRef<str>,
-    ) -> Vec<(ResourceCandidate, RuntimeResult<ResourceLease>)> {
-        resources
-            .candidates(name)
-            .iter()
-            .cloned()
-            .map(|candidate| {
-                let result = self.acquire_candidate(resources, &candidate);
-                (candidate, result)
-            })
-            .collect()
-    }
-
-    fn insert_loaded(
-        &mut self,
-        key: String,
-        source: String,
-        bytes: Vec<u8>,
-    ) -> RuntimeResult<ResourceLease> {
-        if self.next_id == 0 {
-            return Err(RuntimeError::Host("resource lease id is zero".to_string()));
-        }
-        let id = self.next_id;
-        self.next_id = self
-            .next_id
-            .checked_add(1)
-            .ok_or_else(|| RuntimeError::Host("resource lease id space exhausted".to_string()))?;
-        let lease = ResourceLease {
-            id,
-            name: key,
-            size: bytes.len() as u64,
-        };
-        self.resident_bytes += bytes.capacity();
-        self.entries.insert(
-            id,
-            CachedResource {
-                lease: lease.clone(),
-                bytes: Arc::new(bytes),
-                references: 1,
-                source: source.clone(),
-                released_at: 0,
-            },
-        );
-        self.by_source.insert(source, id);
-        self.trim_to_budget();
-        Ok(lease)
-    }
-
-    pub fn bytes(&self, lease: ResourceLeaseId) -> RuntimeResult<Arc<Vec<u8>>> {
-        self.entries
-            .get(&lease)
-            .map(|cached| Arc::clone(&cached.bytes))
-            .ok_or_else(|| RuntimeError::ResourceNotFound(format!("resource lease {lease}")))
-    }
-
-    pub fn lease(&self, lease: ResourceLeaseId) -> Option<&ResourceLease> {
-        self.entries.get(&lease).map(|cached| &cached.lease)
-    }
-
-    pub fn references(&self, lease: ResourceLeaseId) -> Option<u32> {
-        self.entries.get(&lease).map(|cached| cached.references)
-    }
-
-    pub fn release(&mut self, lease: ResourceLeaseId) -> RuntimeResult<bool> {
-        let cached = self
-            .entries
-            .get_mut(&lease)
-            .ok_or_else(|| RuntimeError::ResourceNotFound(format!("resource lease {lease}")))?;
-        if cached.references == 0 {
-            return Err(RuntimeError::Host(format!(
-                "resource lease {lease} has already been released"
-            )));
-        }
-        cached.references -= 1;
-        let released = cached.references == 0;
-        if released {
-            self.release_order = self.release_order.saturating_add(1);
-            cached.released_at = self.release_order;
-            self.trim_to_budget();
-        }
-        Ok(released)
-    }
-
-    fn can_evict(cached: &CachedResource) -> bool {
-        cached.references == 0 && Arc::strong_count(&cached.bytes) == 1
-    }
-
-    fn remove_unused(&mut self, id: ResourceLeaseId) {
-        if let Some(cached) = self.entries.remove(&id) {
-            self.resident_bytes -= cached.bytes.capacity();
-            self.by_source.remove(&cached.source);
-        }
-    }
-
-    /// Demand can exceed the budget while leases or shared byte buffers are pinned.
-    pub fn trim_to_budget(&mut self) -> usize {
-        if self.resident_bytes <= self.byte_budget {
-            return 0;
-        }
-        let mut unused = self.entries.iter().filter_map(|(&id, cached)| {
-            (Self::can_evict(cached) && cached.bytes.capacity() != 0)
-                .then_some((cached.released_at, id))
-        }).collect::<Vec<_>>();
-        unused.sort_unstable();
-        let mut removed = 0;
-        for (_, id) in unused {
-            self.remove_unused(id);
-            removed += 1;
-            if self.resident_bytes <= self.byte_budget {
-                break;
-            }
-        }
-        removed
-    }
-
-    pub fn evict_unused(&mut self) -> usize {
-        let unused = self
-            .entries
-            .iter()
-            .filter_map(|(&id, cached)| Self::can_evict(cached).then_some(id))
-            .collect::<Vec<_>>();
-        for id in &unused {
-            self.remove_unused(*id);
-        }
-        unused.len()
-    }
-
-    pub fn clear(&mut self) -> usize {
-        self.evict_unused()
-    }
-
-    pub fn active_leases(&self) -> impl Iterator<Item = &ResourceLease> {
-        self.entries.values().map(|cached| &cached.lease)
-    }
-
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    pub fn validate(&self) -> RuntimeResult<()> {
-        if self.resident_bytes != self.entries.values().map(|cached| cached.bytes.capacity()).sum::<usize>() {
-            return Err(RuntimeError::Host("resource cache byte accounting is inconsistent".into()));
-        }
-        if self.next_id == 0 {
-            return Err(RuntimeError::Host(
-                "resource cache next lease id is zero".to_string(),
-            ));
-        }
-        for (source, id) in &self.by_source {
-            let cached = self.entries.get(id).ok_or_else(|| {
-                RuntimeError::Host("resource cache source index is inconsistent".to_string())
-            })?;
-            if &cached.source != source || cached.lease.id != *id {
-                return Err(RuntimeError::Host(
-                    "resource cache contains an invalid source entry".to_string(),
-                ));
-            }
-        }
-        for (id, cached) in &self.entries {
-            if *id == 0 || cached.lease.id != *id {
-                return Err(RuntimeError::Host(
-                    "resource cache contains an invalid lease".to_string(),
-                ));
-            }
-            if self.by_source.get(&cached.source) != Some(id) {
-                return Err(RuntimeError::Host(
-                    "resource cache lease is missing from the source index".to_string(),
-                ));
-            }
-        }
-        Ok(())
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -388,13 +127,171 @@ pub enum ScanDiagnosticLevel {
 
 #[derive(Debug)]
 struct ArchiveHandle {
+    #[cfg(unix)]
     path: PathBuf,
     file: File,
     metadata: fs::Metadata,
 }
 
-type IndexedCandidate = (String, usize);
-type ArchiveDirectoryLookup = BTreeMap<Vec<u8>, Option<IndexedCandidate>>;
+type CandidateId = u32;
+type ArchiveDirectoryLookup = BTreeMap<Vec<u8>, Option<CandidateId>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IndexedArchiveRange {
+    offset: u64,
+    size: u64,
+    name_seed: Option<u32>,
+    payload_key: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+struct CandidateRecord {
+    name: String,
+    path: Arc<PathBuf>,
+    archive: Option<IndexedArchiveRange>,
+    size: u64,
+    priority: i32,
+    expanded: OnceLock<Box<ResourceCandidate>>,
+}
+
+impl CandidateRecord {
+    fn new(name: String, path: Arc<PathBuf>, archive: Option<IndexedArchiveRange>, size: u64, priority: i32) -> Self {
+        Self { name, path, archive, size, priority, expanded: OnceLock::new() }
+    }
+
+    fn to_public(&self) -> ResourceCandidate {
+        let path = self.path.as_ref().clone();
+        let location = match self.archive {
+            None => ResourceLocation::File { path },
+            Some(range) => ResourceLocation::Archive {
+                path, offset: range.offset, size: range.size,
+                name_seed: range.name_seed, payload_key: range.payload_key,
+            },
+        };
+        ResourceCandidate { name: self.name.clone(), location, size: self.size, priority: self.priority }
+    }
+
+    fn public(&self) -> &ResourceCandidate {
+        self.expanded.get_or_init(|| Box::new(self.to_public()))
+    }
+
+    fn same_source(&self, candidate: &ResourceCandidate) -> bool {
+        self.size == candidate.size && self.path.as_path() == candidate.location.path()
+            && match (&candidate.location, self.archive) {
+                (ResourceLocation::File { .. }, None) => true,
+                (ResourceLocation::Archive { offset, size, name_seed, payload_key, .. }, Some(range)) =>
+                    range == IndexedArchiveRange {
+                        offset: *offset, size: *size, name_seed: *name_seed, payload_key: *payload_key,
+                    },
+                _ => false,
+            }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct CandidateGroup {
+    ids: Vec<CandidateId>,
+    expanded: OnceLock<Box<[ResourceCandidate]>>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CandidateDirectory {
+    records: Vec<CandidateRecord>,
+    aliases: BTreeMap<String, CandidateGroup>,
+}
+
+impl CandidateDirectory {
+    fn push(&mut self, record: CandidateRecord) -> Option<CandidateId> {
+        let id = CandidateId::try_from(self.records.len()).ok()?;
+        self.records.push(record);
+        Some(id)
+    }
+
+    fn add_alias(&mut self, alias: &str, id: CandidateId) -> RuntimeResult<()> {
+        let key = normalize_name(alias);
+        if key.is_empty() {
+            return Err(RuntimeError::InvalidResourceName(alias.to_string()));
+        }
+        self.aliases.entry(key).or_default().ids.push(id);
+        Ok(())
+    }
+
+    fn record(&self, id: CandidateId) -> &CandidateRecord {
+        &self.records[id as usize]
+    }
+
+    fn ids(&self, key: &str) -> &[CandidateId] {
+        self.aliases.get(key).map_or(&[], |group| group.ids.as_slice())
+    }
+
+    fn group(&self, key: &str) -> &[ResourceCandidate] {
+        let Some(group) = self.aliases.get(key) else { return &[]; };
+        group.expanded.get_or_init(|| group.ids.iter()
+            .map(|id| self.record(*id).to_public()).collect())
+    }
+
+    fn sort(&mut self) {
+        let records = &self.records;
+        for group in self.aliases.values_mut() {
+            group.ids.sort_by(|&left, &right| compare_candidates(&records[left as usize], &records[right as usize]));
+            group.ids.dedup_by(|left, right| {
+                let (left, right) = (&records[*left as usize], &records[*right as usize]);
+                left.name == right.name && left.size == right.size && left.priority == right.priority
+                    && left.path == right.path && left.archive == right.archive
+            });
+        }
+    }
+}
+
+struct SerializedCandidateGroup<'a>(&'a CandidateDirectory, &'a CandidateGroup);
+
+impl Serialize for SerializedCandidateGroup<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut sequence = serializer.serialize_seq(Some(self.1.ids.len()))?;
+        for id in &self.1.ids {
+            sequence.serialize_element(&self.0.record(*id).to_public())?;
+        }
+        sequence.end()
+    }
+}
+
+impl Serialize for CandidateDirectory {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.aliases.len()))?;
+        for (alias, group) in &self.aliases {
+            map.serialize_entry(alias, &SerializedCandidateGroup(self, group))?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for CandidateDirectory {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let legacy = BTreeMap::<String, Vec<ResourceCandidate>>::deserialize(deserializer)?;
+        let mut directory = Self::default();
+        let mut paths = BTreeSet::<Arc<PathBuf>>::new();
+        for (alias, candidates) in legacy {
+            let mut group = CandidateGroup::default();
+            for candidate in candidates {
+                let (path, archive) = match candidate.location {
+                    ResourceLocation::File { path } => (path, None),
+                    ResourceLocation::Archive { path, offset, size, name_seed, payload_key } =>
+                        (path, Some(IndexedArchiveRange { offset, size, name_seed, payload_key })),
+                };
+                let path = if let Some(existing) = paths.get(&path) { Arc::clone(existing) } else {
+                    let path = Arc::new(path);
+                    paths.insert(Arc::clone(&path));
+                    path
+                };
+                let record = CandidateRecord::new(candidate.name, path, archive, candidate.size, candidate.priority);
+                let id = directory.push(record).ok_or_else(|| serde::de::Error::custom("too many resource candidates"))?;
+                group.ids.push(id);
+            }
+            directory.aliases.insert(alias, group);
+        }
+        Ok(directory)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ScanDiagnostic {
@@ -406,9 +303,9 @@ pub struct ScanDiagnostic {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResourceIndex {
     root: PathBuf,
-    files: Vec<DirectoryFile>,
-    archives: Vec<ArchiveIndex>,
-    candidates: BTreeMap<String, Vec<ResourceCandidate>>,
+    files: Arc<Vec<DirectoryFile>>,
+    archives: Arc<Vec<ArchiveIndex>>,
+    candidates: Arc<CandidateDirectory>,
     diagnostics: Vec<ScanDiagnostic>,
     #[serde(default)]
     archive_name_seed: Option<u32>,
@@ -417,7 +314,7 @@ pub struct ResourceIndex {
     #[serde(default)]
     game_language: GameLanguage,
     #[serde(default)]
-    routing: Option<ResourceRouter>,
+    routing: Option<Arc<ResourceRouter>>,
     #[serde(default)]
     routing_base: PathBuf,
     #[serde(default)]
@@ -425,15 +322,68 @@ pub struct ResourceIndex {
     /// The startup document used to prepare the mounts. Category lookup is
     /// based on this startup state, not on a later search for a loose alias.
     #[serde(default)]
-    routing_startup: Option<Vec<u8>>,
+    routing_startup: Option<Arc<Vec<u8>>>,
     #[serde(skip)]
-    routing_document: OnceLock<Result<Arc<ConfigXml>, String>>,
+    routing_document: Arc<OnceLock<Result<Arc<ConfigXml>, String>>>,
     #[serde(skip)]
-    directory_lookups: OnceLock<Vec<OnceLock<ArchiveDirectoryLookup>>>,
+    startup_files: Arc<Mutex<Vec<StartupFile>>>,
     #[serde(skip)]
-    file_lookup: OnceLock<BTreeMap<String, usize>>,
+    category_slots: Arc<OnceLock<CategorySlots>>,
+    #[serde(skip)]
+    directory_lookups: Arc<OnceLock<Vec<OnceLock<ArchiveDirectoryLookup>>>>,
+    #[serde(skip)]
+    file_lookup: Arc<OnceLock<BTreeMap<String, CandidateId>>>,
+    #[cfg(unix)]
     #[serde(skip)]
     archive_handles: Arc<Mutex<Vec<ArchiveHandle>>>,
+    #[serde(skip)]
+    payload_ciphers: Arc<RwLock<BTreeMap<u32, Arc<BlowfishLE>>>>,
+}
+
+#[derive(Debug)]
+struct StartupFile {
+    version: crate::emote::EmoteArchiveVersion,
+    document: Arc<ConfigXml>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CategorySlots {
+    slots: BTreeMap<Vec<u8>, u32>,
+    invalid_name: bool,
+}
+
+impl CategorySlots {
+    fn from_config(config: &ConfigXml) -> Self {
+        let mut categories = Self::default();
+        for slot in 0..128 {
+            let key = format!("int{slot:02}");
+            let path = [b"document".as_slice(), b"INT", key.as_bytes(), b"name"];
+            let name = config.text(&path).unwrap_or_default();
+            if name.len() >= 32 {
+                // The original lookup stops at the first malformed name.
+                // Earlier matching slots remain usable.
+                categories.invalid_name = true;
+                break;
+            }
+            categories.slots.entry(name.to_ascii_lowercase()).or_insert(slot);
+        }
+        categories
+    }
+
+    fn get(&self, category: &[u8]) -> RuntimeResult<Option<u32>> {
+        let mut folded = [0; 31];
+        if let Some(folded) = folded.get_mut(..category.len()) {
+            folded.copy_from_slice(category);
+            folded.make_ascii_lowercase();
+            if let Some(&slot) = self.slots.get(&*folded) {
+                return Ok(Some(slot));
+            }
+        }
+        if self.invalid_name {
+            return Err(RuntimeError::Host("INT name exceeds original capacity".into()));
+        }
+        Ok(None)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -484,14 +434,14 @@ const MEDIA_BLOCK_BYTES: usize = 8;
 const MEDIA_BUFFER_BYTES: usize = 64 * 1024;
 
 struct EncryptedMedia {
-    cipher: BlowfishLE,
+    cipher: Arc<BlowfishLE>,
     buffer: Vec<u8>,
     buffered: std::ops::Range<u64>,
     position: u64,
 }
 
 impl MediaResourceReader {
-    fn new(source: BoundedReader, cipher: Option<BlowfishLE>) -> Self {
+    fn new(source: BoundedReader, cipher: Option<Arc<BlowfishLE>>) -> Self {
         Self {
             source,
             encrypted: cipher.map(|cipher| EncryptedMedia {
@@ -511,44 +461,49 @@ impl ResourceIndex {
         &self, name: impl AsRef<str>, max_bytes: u64,
     ) -> RuntimeResult<MediaResourceReader> {
         let name = name.as_ref();
-        let candidate = self.resolve(name)?
-            .ok_or_else(|| RuntimeError::ResourceNotFound(name.to_owned()))?;
-        self.open_media_candidate(candidate, max_bytes)
+        self.open_routed_media(name, None, max_bytes)?
+            .ok_or_else(|| RuntimeError::ResourceNotFound(name.to_owned()))?
+    }
+
+    /// Route and open media using a single file handle. The optional mode
+    /// overrides default filename routing. Errors in the selected source's
+    /// range or cipher are returned separately from routing errors.
+    pub fn open_routed_media(
+        &self, name: &str, mode: Option<ResourceMode>, max_bytes: u64,
+    ) -> RuntimeResult<Option<RuntimeResult<MediaResourceReader>>> {
+        let mut scratch = [0; MAX_PATH_UNITS];
+        let wide = encode_wide_name(name, &mut scratch)?;
+        let mode = match mode { Some(mode) => mode, None => self.default_resource_mode(wide)? };
+        Ok(self.open_routed_resource(wide, mode)?.map(|(candidate, file, length)| {
+            let archive = candidate.archive.map(|range| (range.offset, range.size, range.payload_key));
+            let range = media_range(candidate.size, archive, max_bytes)?;
+            self.media_reader(file, length, range)
+        }))
     }
 
     pub fn open_media_candidate(
         &self, candidate: &ResourceCandidate, max_bytes: u64,
     ) -> RuntimeResult<MediaResourceReader> {
         self.ensure_indexed_candidate(candidate)?;
-        if max_bytes == 0 || candidate.size > max_bytes {
-            return Err(RuntimeError::Archive(format!(
-                "encoded media size {} exceeds caller limit {max_bytes}", candidate.size,
-            )));
-        }
-        let (path, start, length, key) = match &candidate.location {
-            ResourceLocation::File { path } => (path, 0, candidate.size, None),
-            ResourceLocation::Archive { path, offset, size, payload_key, .. } => {
-                if *size != candidate.size {
-                    return Err(RuntimeError::Archive("media entry size differs from its index".into()));
-                }
-                (path, *offset, *size, *payload_key)
-            }
+        let archive = match &candidate.location {
+            ResourceLocation::File { .. } => None,
+            ResourceLocation::Archive { offset, size, payload_key, .. } => Some((*offset, *size, *payload_key)),
         };
-        let mut file = File::open(path).map_err(|source| RuntimeError::Io {
-            path: path.clone(), source,
-        })?;
-        let file_length = file.metadata().map_err(|source| RuntimeError::Io {
-            path: path.clone(), source,
-        })?.len();
+        let range = media_range(candidate.size, archive, max_bytes)?;
+        let path = candidate.location.path();
+        let io = |source| RuntimeError::Io { path: path.to_path_buf(), source };
+        let file = File::open(path).map_err(io)?;
+        let length = file.metadata().map_err(io)?.len();
+        self.media_reader(file, length, range)
+    }
+
+    fn media_reader(
+        &self, file: File, file_length: u64, (start, length, key): (u64, u64, Option<u32>),
+    ) -> RuntimeResult<MediaResourceReader> {
         if start.checked_add(length).is_none_or(|end| end > file_length) {
             return Err(RuntimeError::Archive("media entry points outside its current file".into()));
         }
-        file.seek(SeekFrom::Start(start)).map_err(|source| RuntimeError::Io {
-            path: path.clone(), source,
-        })?;
-        let cipher = key.map(|key| BlowfishLE::new_from_slice(&key.to_le_bytes()))
-            .transpose()
-            .map_err(|_| RuntimeError::Archive("invalid media payload key".into()))?;
+        let cipher = key.map(|key| self.payload_cipher(key)).transpose()?;
         Ok(MediaResourceReader::new(
             BoundedReader { file, start, length, position: 0 }, cipher,
         ))
@@ -567,7 +522,7 @@ impl ResourceIndex {
         collect_files(&root, &mut paths)?;
         paths.sort_by_key(|path| path_sort_key(path));
         let name_seeds = find_archive_name_seeds(&root, &paths);
-        Self::scan_internal(root, &name_seeds, language)
+        Self::scan_inventory(root, paths, &name_seeds, language)
     }
 
     pub fn scan_with_name_seed(
@@ -583,14 +538,17 @@ impl ResourceIndex {
     /// produces a valid directory; this supports coexisting localized/runtime
     /// executable variants without changing the explicit single-seed API.
     pub fn scan_with_name_seeds(root: impl AsRef<Path>, name_seeds: &[u32]) -> RuntimeResult<Self> {
-        Self::scan_internal(root, name_seeds, GameLanguage::Automatic)
-    }
-
-    fn scan_internal(root: impl AsRef<Path>, name_seeds: &[u32], game_language: GameLanguage) -> RuntimeResult<Self> {
         let root = root.as_ref().to_path_buf();
         if !root.is_dir() {
             return Err(RuntimeError::MissingGameDirectory(root));
         }
+        let mut paths = Vec::new();
+        collect_files(&root, &mut paths)?;
+        paths.sort_by_key(|path| path_sort_key(path));
+        Self::scan_inventory(root, paths, name_seeds, GameLanguage::Automatic)
+    }
+
+    fn scan_inventory(root: PathBuf, paths: Vec<PathBuf>, name_seeds: &[u32], game_language: GameLanguage) -> RuntimeResult<Self> {
         let name_seeds = name_seeds
             .iter()
             .copied()
@@ -601,15 +559,11 @@ impl ResourceIndex {
                 seeds
             });
 
-        let mut paths = Vec::new();
-        collect_files(&root, &mut paths)?;
-        paths.sort_by_key(|path| path_sort_key(path));
-
         let mut index = Self {
             root,
-            files: Vec::new(),
-            archives: Vec::new(),
-            candidates: BTreeMap::new(),
+            files: Arc::default(),
+            archives: Arc::default(),
+            candidates: Arc::default(),
             diagnostics: Vec::new(),
             archive_name_seed: name_seeds.first().copied(),
             archive_name_seeds: name_seeds.clone(),
@@ -617,11 +571,15 @@ impl ResourceIndex {
             routing: None,
             routing_base: PathBuf::new(),
             routing_startup: None,
-            routing_document: OnceLock::new(),
+            routing_document: Arc::default(),
+            startup_files: Arc::default(),
+            category_slots: Arc::default(),
             routing_error: None,
-            directory_lookups: OnceLock::new(),
-            file_lookup: OnceLock::new(),
+            directory_lookups: Arc::default(),
+            file_lookup: Arc::default(),
+            #[cfg(unix)]
             archive_handles: Arc::default(),
+            payload_ciphers: Arc::default(),
         };
 
         for path in paths {
@@ -634,33 +592,26 @@ impl ResourceIndex {
                 .map_err(|_| RuntimeError::InvalidResourceName(path.display().to_string()))?
                 .to_path_buf();
             let size = metadata.len();
-            index.files.push(DirectoryFile {
+            Arc::make_mut(&mut index.files).push(DirectoryFile {
                 relative_path: relative_path.clone(),
                 size,
             });
 
             let priority = directory_priority(&relative_path);
-            index.add_candidate(
-                relative_path.to_string_lossy().as_ref(),
-                ResourceCandidate {
-                    name: relative_path.to_string_lossy().to_string(),
-                    location: ResourceLocation::File { path: path.clone() },
-                    size,
-                    priority,
-                },
-            )?;
+            let shared_path = Arc::new(path.clone());
+            let name = relative_path.to_string_lossy();
+            let candidates = Arc::make_mut(&mut index.candidates);
+            let id = candidates.push(CandidateRecord::new(
+                name.to_string(), Arc::clone(&shared_path), None, size, priority,
+            )).ok_or_else(candidate_limit_error)?;
+            candidates.add_alias(&name, id)?;
 
             if let Some(file_name) = relative_path.file_name().and_then(|name| name.to_str()) {
                 if relative_path.components().count() > 1 {
-                    index.add_candidate(
-                        file_name,
-                        ResourceCandidate {
-                            name: relative_path.to_string_lossy().to_string(),
-                            location: ResourceLocation::File { path: path.clone() },
-                            size,
-                            priority: priority - 1,
-                        },
-                    )?;
+                    let id = candidates.push(CandidateRecord::new(
+                        name.to_string(), Arc::clone(&shared_path), None, size, priority - 1,
+                    )).ok_or_else(candidate_limit_error)?;
+                    candidates.add_alias(file_name, id)?;
                 }
             }
 
@@ -676,32 +627,24 @@ impl ResourceIndex {
                 None
             };
             if let Some(archive) = archive {
+                let priority = archive_priority(&archive.path);
+                let qualified_path = archive.path.to_string_lossy().replace('\\', "/");
+                let basename = archive.path.file_name().and_then(|value| value.to_str())
+                    .filter(|name| !qualified_path.eq_ignore_ascii_case(name));
                 for entry in &archive.entries {
-                    let archive_priority = archive_priority(&archive.path);
-                    let candidate = ResourceCandidate {
-                            name: entry.name.clone(),
-                            location: ResourceLocation::Archive {
-                                path: path.clone(),
-                                offset: entry.offset,
-                                size: entry.size,
-                                name_seed: archive.name_seed,
-                                payload_key: archive.payload_key,
-                            },
-                            size: entry.size,
-                            priority: archive_priority,
-                        };
-                    index.add_candidate(&entry.name, candidate.clone())?;
+                    let range = IndexedArchiveRange { offset: entry.offset, size: entry.size,
+                        name_seed: archive.name_seed, payload_key: archive.payload_key };
+                    let id = candidates.push(CandidateRecord::new(
+                        entry.name.clone(), Arc::clone(&shared_path), Some(range), entry.size, priority,
+                    )).ok_or_else(candidate_limit_error)?;
+                    candidates.add_alias(&entry.name, id)?;
                     // A virtual resource contains the archive identity. Keeping
                     // it avoids taking a same-named entry from another mount.
-                    let qualified = format!(
-                        "{}/{}",
-                        archive.path.to_string_lossy().replace('\\', "/"),
-                        entry.name
-                    );
-                    index.add_candidate(&qualified, candidate.clone())?;
-                    if let Some(file_name) = archive.path.file_name().and_then(|value| value.to_str()) {
-                        let qualified = format!("{file_name}/{}", entry.name);
-                        index.add_candidate(&qualified, candidate)?;
+                    let qualified = format!("{qualified_path}/{}", entry.name);
+                    candidates.add_alias(&qualified, id)?;
+                    if let Some(file_name) = basename {
+                        let alias = format!("{file_name}/{}", entry.name);
+                        candidates.add_alias(&alias, id)?;
                     }
                 }
                 let diagnostic = match &archive.status {
@@ -718,14 +661,13 @@ impl ResourceIndex {
                         message,
                     });
                 }
-                index.archives.push(archive);
+                Arc::make_mut(&mut index.archives).push(archive);
             }
         }
 
-        for candidates in index.candidates.values_mut() {
-            candidates.sort_by(compare_candidates);
-            candidates.dedup();
-        }
+        Arc::make_mut(&mut index.candidates).sort();
+
+        index.prepare_archive_lookups();
 
         // Keep inventory usable when startup data is corrupt, but never let
         // production reads silently fall back to the inventory's global sort.
@@ -774,20 +716,18 @@ impl ResourceIndex {
     }
 
     pub fn candidates(&self, name: impl AsRef<str>) -> &[ResourceCandidate] {
-        let key = normalize_name(name.as_ref());
-        self.candidates
-            .get(&key)
-            .map(Vec::as_slice)
-            .unwrap_or_default()
+        self.candidates.group(&normalize_name(name.as_ref()))
     }
 
     pub fn archive_candidates(
         &self,
         name: impl AsRef<str>,
     ) -> impl Iterator<Item = &ResourceCandidate> {
-        self.candidates(name)
+        self.candidates.ids(&normalize_name(name.as_ref()))
             .iter()
-            .filter(|candidate| matches!(&candidate.location, ResourceLocation::Archive { .. }))
+            .map(|id| self.candidates.record(*id))
+            .filter(|record| record.archive.is_some())
+            .map(CandidateRecord::public)
     }
 
     pub fn archive_index(&self, path: impl AsRef<Path>) -> Option<&ArchiveIndex> {
@@ -803,7 +743,7 @@ impl ResourceIndex {
         self.resolve(name.as_ref()).ok().flatten()
     }
 
-    pub fn resource_router(&self) -> Option<&ResourceRouter> { self.routing.as_ref() }
+    pub fn resource_router(&self) -> Option<&ResourceRouter> { self.routing.as_deref() }
 
     /// Explicit hosts can install their actual dynamic registration state.
     pub fn set_resource_router(&mut self, router: ResourceRouter) -> RuntimeResult<()> {
@@ -812,7 +752,7 @@ impl ResourceIndex {
             .any(|mount| mount.archive >= self.archives.len()) {
             return Err(RuntimeError::Host("resource mount refers to an absent archive".into()));
         }
-        self.routing = Some(router);
+        self.routing = Some(Arc::new(router));
         self.routing_error = None;
         Ok(())
     }
@@ -823,6 +763,10 @@ impl ResourceIndex {
     pub fn resolve(&self, name: &str) -> RuntimeResult<Option<&ResourceCandidate>> {
         let mut scratch = [0; MAX_PATH_UNITS];
         let wide = encode_wide_name(name, &mut scratch)?;
+        self.resolve_mode_candidate_utf16(wide, self.default_resource_mode(wide)?)
+    }
+
+    fn default_resource_mode(&self, wide: &[u16]) -> RuntimeResult<ResourceMode> {
         let (prefix, _) = crate::resource_router::split_name(wide);
         let mut virtual_name = prefix.is_empty() || crate::resource_router::list_prefix(prefix);
         if !virtual_name {
@@ -835,7 +779,7 @@ impl ResourceIndex {
                 }
             }
         }
-        self.resolve_mode_candidate_utf16(wide, if virtual_name { ResourceMode::LooseFirst } else { ResourceMode::File })
+        Ok(if virtual_name { ResourceMode::LooseFirst } else { ResourceMode::File })
     }
 
     pub fn resolve_mode_candidate(&self, name: &str, mode: ResourceMode)
@@ -863,6 +807,23 @@ impl ResourceIndex {
                 .and_then(|candidate| read.borrow_mut()(candidate))))
     }
 
+    /// Try each routed candidate through its already opened handle. A
+    /// callback can reject a candidate after inspecting its metadata or bytes.
+    pub fn read_mode_with_open<T>(
+        &self, name: &str, mode: ResourceMode,
+        visit: impl FnMut(&ResourceCandidate, &fs::Metadata,
+            &mut dyn FnMut(usize) -> RuntimeResult<Option<Vec<u8>>>) -> Option<T>,
+    ) -> RuntimeResult<Option<T>> {
+        let mut scratch = [0; MAX_PATH_UNITS];
+        let name = encode_wide_name(name, &mut scratch)?;
+        let visit = std::cell::RefCell::new(visit);
+        self.route_open_resource(name, mode, |candidate, file, metadata| {
+            Ok(self.visit_open_resource(candidate, file, metadata, |source, metadata, read| {
+                visit.borrow_mut()(source, metadata, read)
+            }))
+        })
+    }
+
     pub fn resolve_mode_utf16(&self, name: &[u16], mode: ResourceMode)
         -> RuntimeResult<Option<RoutedResource<&ResourceCandidate>>> {
         self.router_for_lookup()?.route_utf16(name, mode,
@@ -872,15 +833,143 @@ impl ResourceIndex {
 
     fn router_for_lookup(&self) -> RuntimeResult<&ResourceRouter> {
         if let Some(cause) = &self.routing_error { return Err(RuntimeError::Host(cause.clone())); }
-        self.routing.as_ref().ok_or_else(|| RuntimeError::Host("resource routing has not been initialized".into()))
+        self.routing.as_deref().ok_or_else(|| RuntimeError::Host("resource routing has not been initialized".into()))
     }
 
     pub fn read_mode(&self, name: &str, mode: ResourceMode) -> RuntimeResult<Option<Vec<u8>>> {
-        self.resolve_mode_candidate(name, mode)?.map(|candidate| self.read_candidate(candidate)).transpose()
+        self.read_mode_utf16(encode_wide_name(name, &mut [0; MAX_PATH_UNITS])?, mode)
     }
 
     pub fn read_mode_utf16(&self, name: &[u16], mode: ResourceMode) -> RuntimeResult<Option<Vec<u8>>> {
-        self.resolve_mode_candidate_utf16(name, mode)?.map(|candidate| self.read_candidate(candidate)).transpose()
+        self.with_routed_resource(name, mode, |candidate, file, metadata| {
+            self.read_routed_bounded(candidate, file, metadata.len(), MAX_RESOURCE_BYTES)?
+                .ok_or_else(resource_size_error)
+        })
+    }
+
+    /// Observe and read the selected source through the same open file. A
+    /// rejected observation leaves the selected source unread. The inner
+    /// result carries read failures independently of routing failures.
+    pub fn read_mode_bounded_observed<T>(
+        &self, name: &str, mode: ResourceMode, max_bytes: usize,
+        observe: impl Fn(&ResourceCandidate, &fs::Metadata) -> Option<T>,
+    ) -> RuntimeResult<Option<(T, RuntimeResult<Option<Vec<u8>>>)>> {
+        self.with_open_resource(name, mode, |candidate, metadata, read| {
+            observe(candidate, metadata).map(|observation| (observation, read(max_bytes)))
+        }).map(Option::flatten)
+    }
+
+    /// Read the selected source under a caller-supplied byte ceiling. A
+    /// selected source that exceeds the ceiling does not trigger fallback.
+    pub fn read_mode_bounded(&self, name: &str, mode: ResourceMode, max_bytes: usize)
+        -> RuntimeResult<Option<RuntimeResult<Option<Vec<u8>>>>> {
+        self.with_open_resource(name, mode, |_, _, read| read(max_bytes))
+    }
+
+    /// Route once and lend the selected candidate and its metadata. The
+    /// callback may read the already opened resource once with a byte limit,
+    /// or return its own cached result without reading the payload.
+    pub fn with_open_resource<T>(
+        &self, name: &str, mode: ResourceMode,
+        visit: impl Fn(&ResourceCandidate, &fs::Metadata,
+            &mut dyn FnMut(usize) -> RuntimeResult<Option<Vec<u8>>>) -> T,
+    ) -> RuntimeResult<Option<T>> {
+        let mut scratch = [0; MAX_PATH_UNITS];
+        let name = encode_wide_name(name, &mut scratch)?;
+        self.with_routed_resource(name, mode, |candidate, file, metadata| {
+            Ok(self.visit_open_resource(candidate, file, metadata, &visit))
+        })
+    }
+
+    fn visit_open_resource<T>(
+        &self, candidate: &CandidateRecord, file: &mut File, metadata: &fs::Metadata,
+        visit: impl FnOnce(&ResourceCandidate, &fs::Metadata,
+            &mut dyn FnMut(usize) -> RuntimeResult<Option<Vec<u8>>>) -> T,
+    ) -> T {
+        let mut unread = Some(file);
+        let mut read = |max_bytes: usize| {
+            let file = unread.take().ok_or_else(|| RuntimeError::Host("routed resource was already read".into()))?;
+            let limit = (max_bytes as u64).min(MAX_RESOURCE_BYTES);
+            self.read_routed_bounded(candidate, file, metadata.len(), limit)
+        };
+        visit(candidate.public(), metadata, &mut read)
+    }
+
+    fn read_routed_bounded(
+        &self, candidate: &CandidateRecord, file: &mut File, length: u64, limit: u64,
+    ) -> RuntimeResult<Option<Vec<u8>>> {
+        match candidate.archive {
+            None => read_loose_bounded(file, length, &candidate.path, limit),
+            Some(range) if range.size <= limit && candidate.size <= limit => self.read_open_archive_range(
+                file, length, &candidate.path, range.offset, range.size, range.payload_key,
+            ).map(Some),
+            Some(_) => Ok(None),
+        }
+    }
+
+    /// Read only a routed asset's indexed prefix. Encrypted entries fetch at
+    /// most one partial block beyond the prefix, including a clear KIF tail.
+    pub fn read_mode_prefix(
+        &self, name: &str, mode: ResourceMode, prefix_bytes: usize, max_bytes: u64,
+    ) -> RuntimeResult<Option<Vec<u8>>> {
+        let mut scratch = [0; MAX_PATH_UNITS];
+        let name = encode_wide_name(name, &mut scratch)?;
+        self.with_routed_resource(name, mode, |candidate, file, metadata| {
+            let file_length = metadata.len();
+            let archive = candidate.archive.map(|range| (range.offset, range.size, range.payload_key));
+            let (offset, length, key) = media_range(candidate.size, archive, max_bytes)?;
+            if offset.checked_add(length).is_none_or(|end| end > file_length) {
+                return Err(RuntimeError::Archive("media entry points outside its current file".into()));
+            }
+            let prefix = length.min(prefix_bytes as u64);
+            if prefix > MAX_RESOURCE_BYTES { return Err(resource_size_error()); }
+            let block = MEDIA_BLOCK_BYTES as u64;
+            let length = if key.is_some() { prefix.div_ceil(block).saturating_mul(block).min(length) } else { prefix };
+            let mut bytes = self.read_open_archive_range(file, file_length, &candidate.path, offset, length, key)?;
+            bytes.truncate(prefix as usize);
+            Ok(bytes)
+        })
+    }
+
+    fn with_routed_resource<T>(
+        &self, name: &[u16], mode: ResourceMode,
+        read: impl Fn(&CandidateRecord, &mut File, &fs::Metadata) -> RuntimeResult<T>,
+    ) -> RuntimeResult<Option<T>> {
+        self.route_open_resource(name, mode, |candidate, file, metadata| {
+            read(candidate, file, metadata).map(Some)
+        })
+    }
+
+    fn route_open_resource<T>(
+        &self, name: &[u16], mode: ResourceMode,
+        read: impl Fn(&CandidateRecord, &mut File, &fs::Metadata) -> RuntimeResult<Option<T>>,
+    ) -> RuntimeResult<Option<T>> {
+        self.router_for_lookup()?.route_value_utf16(name, mode,
+            |path| {
+                let Some(candidate) = self.indexed_file_candidate(path)? else { return Ok(None); };
+                let Some((mut file, metadata)) = probe_file(&candidate.path)? else { return Ok(None); };
+                read(candidate, &mut file, &metadata)
+            },
+            |archive, name| {
+                let Some(candidate) = self.indexed_archive_candidate(archive, name)? else { return Ok(None); };
+                self.with_routed_archive(&candidate.path, |handle| {
+                    read(candidate, &mut handle.file, &handle.metadata)
+                }).map(Option::flatten)
+            })
+    }
+
+    fn open_routed_resource<'a>(
+        &'a self, name: &[u16], mode: ResourceMode,
+    ) -> RuntimeResult<Option<(&'a CandidateRecord, File, u64)>> {
+        let open = |candidate: Option<&'a CandidateRecord>|
+            -> RuntimeResult<Option<(&'a CandidateRecord, File, u64)>> {
+            let Some(candidate) = candidate else { return Ok(None); };
+            Ok(probe_file(&candidate.path)?
+                .map(|(file, metadata)| (candidate, file, metadata.len())))
+        };
+        self.router_for_lookup()?.route_value_utf16(name, mode,
+            |path| open(self.indexed_file_candidate(path)?),
+            |archive, name| open(self.indexed_archive_candidate(archive, name)?))
     }
 
     /// A literal file opened by an engine file object, independently of the
@@ -894,6 +983,11 @@ impl ResourceIndex {
     }
 
     fn routed_file_candidate(&self, name: &[u16]) -> RuntimeResult<Option<&ResourceCandidate>> {
+        let Some(candidate) = self.indexed_file_candidate(name)? else { return Ok(None); };
+        Ok(probe_file(&candidate.path)?.map(|_| candidate.public()))
+    }
+
+    fn indexed_file_candidate(&self, name: &[u16]) -> RuntimeResult<Option<&CandidateRecord>> {
         let mut scratch = [0; 3 * MAX_PATH_UNITS];
         let mut len = 0;
         for character in char::decode_utf16(name.iter().copied()) {
@@ -909,14 +1003,14 @@ impl ResourceIndex {
             return Ok(None);
         }
         let lookup = self.file_lookup.get_or_init(|| {
-            self.candidates.iter().filter_map(|(key, candidates)| {
-                candidates.iter().position(|candidate| {
-                    matches!(candidate.location, ResourceLocation::File { .. })
-                        && normalize_name(&candidate.name) == *key
-                }).map(|slot| (key.clone(), slot))
+            self.candidates.aliases.iter().filter_map(|(key, group)| {
+                group.ids.iter().copied().find(|id| {
+                    let record = self.candidates.record(*id);
+                    record.archive.is_none() && normalize_name(&record.name) == *key
+                }).map(|id| (key.clone(), id))
             }).collect()
         });
-        let candidate_at = |key: &str| lookup.get(key).map(|&slot| &self.candidates[key][slot]);
+        let candidate_at = |key: &str| lookup.get(key).map(|&id| self.candidates.record(id));
         let candidate = if self.routing_base.as_os_str().is_empty() || relative.starts_with(&self.routing_base) {
             scratch[..len].make_ascii_lowercase();
             let key = std::str::from_utf8(&scratch[..len]).expect("encoded UTF-8");
@@ -924,44 +1018,66 @@ impl ResourceIndex {
         } else {
             candidate_at(&normalize_name(&self.routing_base.join(relative).to_string_lossy()))
         };
-        candidate.map(probe_candidate).transpose().map(Option::flatten)
+        Ok(candidate)
     }
 
     fn routed_archive_candidate(&self, index: usize, name: &[u16]) -> RuntimeResult<Option<&ResourceCandidate>> {
+        let Some(candidate) = self.indexed_archive_candidate(index, name)? else { return Ok(None); };
+        self.with_routed_archive(&candidate.path, |_| Ok(candidate.public()))
+    }
+
+    fn indexed_archive_candidate(&self, index: usize, name: &[u16]) -> RuntimeResult<Option<&CandidateRecord>> {
         let archive = self.archives.get(index).ok_or_else(|| RuntimeError::Host("resource mount index is outside archive inventory".into()))?;
         if !archive.is_readable() { return Ok(None); }
         let lookups = self.directory_lookups.get_or_init(|| {
             (0..self.archives.len()).map(|_| OnceLock::new()).collect()
         });
-        let lookup = lookups[index].get_or_init(|| {
-            let mut lookup = BTreeMap::new();
-            let path = self.root.join(&archive.path);
-            for entry in &archive.entries {
-                lookup.entry(directory_key(&entry.raw_name)).or_insert_with(|| {
-                    let key = normalize_name(&entry.name);
-                    let slot = self.candidates.get(&key)?.iter().position(|candidate| {
-                        matches!(&candidate.location, ResourceLocation::Archive { path: stored, offset, size, .. }
-                            if stored == &path && *offset == entry.offset && *size == entry.size)
-                    })?;
-                    Some((key, slot))
-                });
-            }
-            lookup
-        });
+        let lookup = lookups[index].get_or_init(|| self.archive_lookup(archive));
         let mut scratch = [0; MAX_ARCHIVE_KEY_BYTES];
         let Some(entry) = lookup.get(wide_query_key(name, &mut scratch)?) else { return Ok(None); };
-        let (key, slot) = entry.as_ref().ok_or_else(|| RuntimeError::Archive("archive directory has no matching indexed payload".into()))?;
-        let candidate = &self.candidates[key][*slot];
-        if candidate.size == 0 && self.routing.as_ref().is_some_and(|router|
-            router.ignores_empty_archive_entry(index, &candidate.name))
+        let id = entry.ok_or_else(|| RuntimeError::Archive("archive directory has no matching indexed payload".into()))?;
+        let record = self.candidates.record(id);
+        if record.size == 0 && self.routing.as_ref().is_some_and(|router|
+            router.ignores_empty_archive_entry(index, &record.name))
         {
             return Ok(None);
         }
-        let ResourceLocation::Archive { path, .. } = &candidate.location else { unreachable!() };
-        match self.with_archive_file(path, |handle| Ok(handle.metadata.is_file())) {
-            Ok(is_file) => Ok(is_file.then_some(candidate)),
-            Err(RuntimeError::Io { source, .. }) if is_absent(&source) => Ok(None),
-            Err(error) => Err(error),
+        Ok(Some(record))
+    }
+
+    fn archive_lookup(&self, archive: &ArchiveIndex) -> ArchiveDirectoryLookup {
+        let mut lookup = BTreeMap::new();
+        let path = self.root.join(&archive.path);
+        for entry in &archive.entries {
+            lookup.entry(directory_key(&entry.raw_name)).or_insert_with(|| {
+                self.candidates.ids(&normalize_name(&entry.name)).iter().copied().find(|id| {
+                    let record = self.candidates.record(*id);
+                    *record.path == path && record.archive.is_some_and(|range|
+                        range.offset == entry.offset && range.size == entry.size)
+                })
+            });
+        }
+        lookup
+    }
+
+    fn prepare_archive_lookups(&self) {
+        let lookups = self.directory_lookups.get_or_init(|| {
+            (0..self.archives.len()).map(|_| OnceLock::new()).collect()
+        });
+        let build = |start: usize, stride: usize| {
+            for (slot, archive) in lookups.iter().zip(self.archives.iter()).skip(start).step_by(stride) {
+                if archive.is_readable() { slot.get_or_init(|| self.archive_lookup(archive)); }
+            }
+        };
+        let parallel = self.archives.len() > 1 && std::thread::available_parallelism().is_ok_and(|count| count.get() > 1);
+        if parallel {
+            std::thread::scope(|scope| {
+                let worker = std::thread::Builder::new().name("cs2-archive-lookup".into())
+                    .spawn_scoped(scope, || build(1, 2));
+                if worker.is_ok() { build(0, 2); } else { build(0, 1); }
+            });
+        } else {
+            build(0, 1);
         }
     }
 
@@ -969,7 +1085,9 @@ impl ResourceIndex {
         self.diagnostics.retain(|diagnostic| !diagnostic.message.starts_with(
             crate::resource_router::ARCHIVE_LIST_WARNING_PREFIX));
         self.routing_startup = None;
-        self.routing_document.take();
+        self.routing_document = Arc::default();
+        self.startup_files = Arc::default();
+        self.category_slots = Arc::default();
         let mut startup = None;
         for prefix in CONFIG_BOOTSTRAP_PREFIXES {
             if let Some(candidate) = self.candidates(format!("{prefix}startup.xml")).first() {
@@ -977,12 +1095,19 @@ impl ResourceIndex {
                 break;
             }
         }
-        let (config, base) = if let Some(candidate) = startup {
+        let base = if let Some(candidate) = startup {
+            let version = crate::emote::EmoteArchiveVersion::observe(&candidate);
             let bytes = self.read_candidate(&candidate)?;
             let config = Arc::new(ConfigXml::parse_runtime(&bytes)
                 .map_err(|cause| RuntimeError::Host(format!("startup runtime XML: {cause}")))?);
-            self.routing_document.get_or_init(|| Ok(Arc::clone(&config)));
-            self.routing_startup = Some(bytes);
+            if let Some(version) = version
+                && crate::emote::EmoteArchiveVersion::observe(&candidate).as_ref() == Some(&version)
+            {
+                let mut cache = self.startup_files.lock().unwrap_or_else(|poison| poison.into_inner());
+                cache.push(StartupFile { version, document: Arc::clone(&config) });
+            }
+            self.routing_document.get_or_init(|| Ok(config));
+            self.routing_startup = Some(Arc::new(bytes));
             let parent = match &candidate.location {
                 ResourceLocation::File { path } => {
                     let parent = path.parent().unwrap_or(&self.root);
@@ -992,10 +1117,11 @@ impl ResourceIndex {
                 },
                 ResourceLocation::Archive { path, .. } => path.parent().unwrap_or(&self.root),
             };
-            (Some(config), parent.strip_prefix(&self.root).unwrap_or(Path::new("")).to_path_buf())
-        } else { (None, PathBuf::new()) };
+            parent.strip_prefix(&self.root).unwrap_or(Path::new("")).to_path_buf()
+        } else { PathBuf::new() };
+        let config = self.routing_document.get().and_then(|document| document.as_ref().ok()).map(Arc::as_ref);
         let mut diagnostics = Vec::new();
-        let router = ResourceRouter::from_index(self, config.as_deref(), &base, &mut diagnostics);
+        let router = ResourceRouter::from_index(self, config, &base, &mut diagnostics);
         self.diagnostics.extend(diagnostics);
         let router = router?;
         self.routing_base = base;
@@ -1006,12 +1132,40 @@ impl ResourceIndex {
         Ok(self.startup_configuration_ref()?.cloned())
     }
 
+    /// Discover a specific startup file through ordinary resource routing.
+    /// Discovery callers may fall back to a different path for each field.
+    /// Reuse the parsed document only for the same current physical source.
+    pub fn discover_startup_file(&self, name: &str) -> Option<Arc<ConfigXml>> {
+        if !CONFIG_BOOTSTRAP_PREFIXES.iter().any(|prefix| name.strip_prefix(prefix) == Some("startup.xml")) {
+            return None;
+        }
+        let candidate = self.resolve(name).ok().flatten()?;
+        let version = crate::emote::EmoteArchiveVersion::observe(candidate);
+        {
+            let cache = self.startup_files.lock().unwrap_or_else(|poison| poison.into_inner());
+            if let Some(entry) = cache.iter().find(|entry| Some(&entry.version) == version.as_ref()) {
+                return Some(Arc::clone(&entry.document));
+            }
+        }
+        let bytes = self.read_candidate(candidate).ok()?;
+        let document = Arc::new(ConfigXml::parse_runtime(&bytes).ok()?);
+        if let Some(version) = version
+            && crate::emote::EmoteArchiveVersion::observe(candidate).as_ref() == Some(&version)
+        {
+            let mut cache = self.startup_files.lock().unwrap_or_else(|poison| poison.into_inner());
+            if cache.len() == CONFIG_BOOTSTRAP_PREFIXES.len() { cache.remove(0); }
+            cache.push(StartupFile { version, document: Arc::clone(&document) });
+        }
+        Some(document)
+    }
+
     /// The declaration in the same startup XML selected for resource routing.
     pub fn startup_declared_encoding(&self) -> Option<&[u8]> {
         ConfigXml::runtime_declared_encoding(self.routing_startup.as_deref()?).ok()
     }
 
-    fn startup_configuration_ref(&self) -> RuntimeResult<Option<&ConfigXml>> {
+    /// Borrow the parsed startup snapshot already used for category routing.
+    pub fn startup_configuration_ref(&self) -> RuntimeResult<Option<&ConfigXml>> {
         if let Some(cause) = &self.routing_error { return Err(RuntimeError::Host(cause.clone())); }
         let Some(bytes) = self.routing_startup.as_deref() else { return Ok(None); };
         // Deserialize preserves the startup bytes. Its first lookup rebuilds
@@ -1070,12 +1224,8 @@ impl ResourceIndex {
             return Ok(Some(vec![source]));
         }
         if let Some(config) = self.startup_configuration_ref()? {
-            for slot in 0..128 {
-                let key = format!("int{slot:02}");
-                let path = [b"document".as_slice(), b"INT", key.as_bytes(), b"name"];
-                let name = config.text(&path).unwrap_or_default();
-                if name.len() >= 32 { return Err(RuntimeError::Host("INT name exceeds original capacity".into())); }
-                if !name.eq_ignore_ascii_case(category) { continue; }
+            let categories = self.category_slots.get_or_init(|| CategorySlots::from_config(config));
+            if let Some(slot) = categories.get(category)? {
                 return crate::resource_router::complete_category(config, slot, &source)
                     .map(|name| Some(vec![name]));
             }
@@ -1135,23 +1285,7 @@ impl ResourceIndex {
                 let io = |source| RuntimeError::Io { path: path.clone(), source };
                 let mut file = File::open(path).map_err(io)?;
                 let size = file.metadata().map_err(io)?.len();
-                if size > limit { return Ok(None); }
-                let mut bytes = vec![0; size as usize];
-                let mut written = 0;
-                while written < bytes.len() {
-                    match file.read(&mut bytes[written..]) {
-                        Ok(0) => { bytes.truncate(written); return Ok(Some(bytes)); }
-                        Ok(count) => written += count,
-                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(error) => return Err(io(error)),
-                    }
-                }
-                let mut extra = [0];
-                if file.read(&mut extra).map_err(io)? != 0 {
-                    if file.metadata().map_err(io)?.len() > limit { return Ok(None); }
-                    return Err(RuntimeError::Archive("loose resource grew during the read".into()));
-                }
-                Ok(Some(bytes))
+                read_loose_bounded(&mut file, size, path, limit)
             }
             ResourceLocation::Archive { path, offset, size, payload_key, .. } => {
                 if *size > limit || candidate.size > limit { return Ok(None); }
@@ -1163,27 +1297,9 @@ impl ResourceIndex {
     fn with_archive_file<T>(
         &self, path: &Path, use_file: impl FnOnce(&mut ArchiveHandle) -> RuntimeResult<T>,
     ) -> RuntimeResult<T> {
-        let io = |source| RuntimeError::Io { path: path.to_path_buf(), source };
-        let cached = {
-            let mut handles = self.archive_handles.lock().unwrap_or_else(|poison| poison.into_inner());
-            handles.iter().position(|handle| handle.path == path).map(|slot| handles.remove(slot))
-        };
-        let cached = if let Some(handle) = cached {
-            let current = fs::metadata(path).map_err(io)?;
-            if current.is_file() && current.len() == handle.metadata.len()
-                && current.modified().ok().zip(handle.metadata.modified().ok())
-                    .is_some_and(|(current, cached)| current == cached)
-            { Some(handle) } else { None }
-        } else { None };
-        let mut handle = match cached {
-            Some(handle) => handle,
-            None => {
-                let file = File::open(path).map_err(io)?;
-                let metadata = file.metadata().map_err(io)?;
-                ArchiveHandle { path: path.to_path_buf(), file, metadata }
-            }
-        };
+        let mut handle = self.open_archive_file(path)?;
         let value = use_file(&mut handle)?;
+        #[cfg(unix)]
         if handle.metadata.is_file() {
             let mut handles = self.archive_handles.lock().unwrap_or_else(|poison| poison.into_inner());
             if !handles.iter().any(|idle| idle.path == handle.path) {
@@ -1194,30 +1310,83 @@ impl ResourceIndex {
         Ok(value)
     }
 
+    fn open_archive_file(&self, path: &Path) -> RuntimeResult<ArchiveHandle> {
+        let io = |source| RuntimeError::Io { path: path.to_path_buf(), source };
+        #[cfg(unix)]
+        let cached = {
+            let mut handles = self.archive_handles.lock().unwrap_or_else(|poison| poison.into_inner());
+            handles.iter().position(|handle| handle.path == path).map(|slot| handles.remove(slot))
+        };
+        #[cfg(unix)]
+        if let Some(handle) = cached {
+            let current = fs::metadata(path).map_err(io)?;
+            if same_archive_version(&current, &handle.metadata) { return Ok(handle); }
+        }
+        // Windows only exposes reliable filesystem identity on the file handle.
+        // Read from that observed handle to see replacements preserving size and time.
+        let file = File::open(path).map_err(io)?;
+        let metadata = file.metadata().map_err(io)?;
+        Ok(ArchiveHandle {
+            #[cfg(unix)]
+            path: path.to_path_buf(),
+            file,
+            metadata,
+        })
+    }
+
+    fn with_routed_archive<T>(
+        &self, path: &Path, use_file: impl FnOnce(&mut ArchiveHandle) -> RuntimeResult<T>,
+    ) -> RuntimeResult<Option<T>> {
+        match self.with_archive_file(path, |handle| Ok(handle.metadata.is_file().then(|| use_file(handle)))) {
+            Ok(value) => value.transpose(),
+            Err(RuntimeError::Io { source, .. }) if is_absent(&source) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     fn read_indexed_archive_range(&self, path: &Path, offset: u64, size: u64, key: Option<u32>)
         -> RuntimeResult<Vec<u8>> {
-        let mut bytes = self.with_archive_file(path, |handle| {
-            read_file_range(&mut handle.file, path, offset, size)
-        })?;
-        decrypt_payload_with_key(&mut bytes, key)?;
+        self.with_archive_file(path, |handle| {
+            self.read_open_archive_range(&mut handle.file, handle.metadata.len(), path, offset, size, key)
+        })
+    }
+
+    fn read_open_archive_range(&self, file: &mut File, file_length: u64, path: &Path, offset: u64, size: u64, key: Option<u32>)
+        -> RuntimeResult<Vec<u8>> {
+        let mut bytes = read_file_range(file, file_length, path, offset, size)?;
+        if let Some(key) = key {
+            let cipher = self.payload_cipher(key)?;
+            decrypt_kif_payload(&mut bytes, &cipher);
+        }
         Ok(bytes)
     }
 
+    fn payload_cipher(&self, key: u32) -> RuntimeResult<Arc<BlowfishLE>> {
+        let ciphers = self.payload_ciphers.read().unwrap_or_else(|poison| poison.into_inner());
+        if let Some(cipher) = ciphers.get(&key) {
+            return Ok(Arc::clone(cipher));
+        }
+        drop(ciphers);
+        let mut ciphers = self.payload_ciphers.write().unwrap_or_else(|poison| poison.into_inner());
+        if let Some(cipher) = ciphers.get(&key) {
+            return Ok(Arc::clone(cipher));
+        }
+        let cipher = Arc::new(BlowfishLE::new_from_slice(&key.to_le_bytes())
+            .map_err(|_| RuntimeError::Archive("invalid KIF payload key".to_string()))?);
+        ciphers.insert(key, Arc::clone(&cipher));
+        Ok(cipher)
+    }
+
     fn ensure_indexed_candidate(&self, candidate: &ResourceCandidate) -> RuntimeResult<()> {
-        let same_source = |indexed: &ResourceCandidate| {
-            indexed.location == candidate.location && indexed.size == candidate.size
-        };
+        let same_source = |record: &CandidateRecord| record.same_source(candidate);
         // Candidate.name retains the original archive entry or loose path even
         // when it was found through a virtual alias. Avoid a full archive scan
         // for each image/audio packet lookup.
-        if self.candidates(&candidate.name).iter().any(same_source) {
+        if self.candidates.ids(&normalize_name(&candidate.name)).iter()
+            .any(|id| same_source(self.candidates.record(*id))) {
             return Ok(());
         }
-        let indexed = self.candidates.values().any(|candidates| {
-            candidates.iter().any(|indexed| {
-                indexed.location == candidate.location && indexed.size == candidate.size
-            })
-        });
+        let indexed = self.candidates.records.iter().any(same_source);
         if indexed {
             return Ok(());
         }
@@ -1267,18 +1436,27 @@ impl ResourceIndex {
 
     pub fn open(&self, name: impl AsRef<str>) -> RuntimeResult<ResourceReader> {
         let name = name.as_ref();
-        let candidate = self
-            .resolve(name)?
+        let mut scratch = [0; MAX_PATH_UNITS];
+        let wide = encode_wide_name(name, &mut scratch)?;
+        let (candidate, mut file, length) = self.open_routed_resource(wide, self.default_resource_mode(wide)?)?
             .ok_or_else(|| RuntimeError::ResourceNotFound(name.to_string()))?;
-        self.open_candidate(candidate)
+        if candidate.size > MAX_RESOURCE_BYTES { return Err(resource_size_error()); }
+        match candidate.archive {
+            None => Ok(ResourceReader::File(file)),
+            Some(range) => {
+                if range.size > MAX_RESOURCE_BYTES { return Err(resource_size_error()); }
+                let bytes = self.read_open_archive_range(&mut file, length, &candidate.path, range.offset, range.size, range.payload_key)?;
+                Ok(ResourceReader::Archive(Cursor::new(bytes)))
+            }
+        }
     }
 
     pub fn read(&self, name: impl AsRef<str>) -> RuntimeResult<Vec<u8>> {
         let name = name.as_ref();
-        let candidate = self
-            .resolve(name)?
-            .ok_or_else(|| RuntimeError::ResourceNotFound(name.to_owned()))?;
-        self.read_candidate(candidate)
+        let mut scratch = [0; MAX_PATH_UNITS];
+        let wide = encode_wide_name(name, &mut scratch)?;
+        self.read_mode_utf16(wide, self.default_resource_mode(wide)?)?
+            .ok_or_else(|| RuntimeError::ResourceNotFound(name.to_owned()))
     }
 
     /// Reads an entry from an encrypted KIF archive using the seed supplied by
@@ -1310,15 +1488,18 @@ impl ResourceIndex {
                 source,
             })?
             .len();
-        let (directory, entry_count, layout) =
-            read_archive_directory(&mut file, &path, archive_length)?;
-        let directory = normalize_kif_table(&directory, entry_count, layout)?;
-        let parsed = Archive::parse_directory(&directory, archive_length, Some(name_seed))
-            .map_err(|error| RuntimeError::Archive(error.to_string()))?;
+        let mut header = [0; KIF_HEADER_SIZE as usize];
+        file.read_exact(&mut header).map_err(|source| RuntimeError::Io { path: path.clone(), source })?;
+        let directory = read_archive_directory(&mut file, &path, archive_length, header)?;
+        let parsed = match directory.entries {
+            KifEntries::Plain(parsed) => parsed,
+            KifEntries::Encrypted(directory) => directory.prepare(archive_length)
+                .map_err(|error| RuntimeError::Archive(error.to_string()))?.decode(name_seed),
+        };
         let entry = parsed.find(entry_name.as_ref()).ok_or_else(|| {
             RuntimeError::ResourceNotFound(String::from_utf8_lossy(entry_name.as_ref()).to_string())
         })?;
-        read_archive_entry(&mut file, &path, &parsed, entry)
+        self.read_open_archive_range(&mut file, archive_length, &path, entry.offset, entry.size, parsed.payload_key())
     }
 
     /// Read one entry from a specific indexed archive using the seed selected
@@ -1433,14 +1614,6 @@ impl ResourceIndex {
         result
     }
 
-    fn add_candidate(&mut self, name: &str, candidate: ResourceCandidate) -> RuntimeResult<()> {
-        let key = normalize_name(name);
-        if key.is_empty() {
-            return Err(RuntimeError::InvalidResourceName(name.to_string()));
-        }
-        self.candidates.entry(key).or_default().push(candidate);
-        Ok(())
-    }
 }
 
 impl Read for ResourceReader {
@@ -1470,7 +1643,7 @@ impl Read for BoundedReader {
         let count = buffer
             .len()
             .min(usize::try_from(remaining).unwrap_or(usize::MAX));
-        let read = self.file.read(&mut buffer[..count])?;
+        let read = read_file_at(&mut self.file, self.start + self.position, &mut buffer[..count])?;
         if read == 0 && remaining != 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof, "indexed resource was truncated",
@@ -1498,9 +1671,7 @@ impl Read for MediaResourceReader {
             encrypted.buffered = 0..0;
             encrypted.buffer.resize(count, 0);
             self.source.read_exact(&mut encrypted.buffer)?;
-            for block in encrypted.buffer.as_chunks_mut::<MEDIA_BLOCK_BYTES>().0 {
-                encrypted.cipher.decrypt_block(block.into());
-            }
+            decrypt_kif_blocks(&mut encrypted.buffer, &encrypted.cipher);
             encrypted.buffered = start..start + count as u64;
         }
         let offset = (encrypted.position - encrypted.buffered.start) as usize;
@@ -1524,7 +1695,6 @@ impl Seek for MediaResourceReader {
 impl Seek for BoundedReader {
     fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
         let next = bounded_seek_position(self.length, self.position, position)?;
-        self.file.seek(SeekFrom::Start(self.start + next))?;
         self.position = next;
         Ok(next)
     }
@@ -1539,6 +1709,20 @@ fn bounded_seek_position(length: u64, current: u64, position: SeekFrom) -> std::
     next.filter(|&next| next <= length).ok_or_else(|| std::io::Error::new(
         std::io::ErrorKind::InvalidInput, "resource seek outside bounded archive entry",
     ))
+}
+
+fn media_range(
+    size: u64, archive: Option<(u64, u64, Option<u32>)>, max_bytes: u64,
+) -> RuntimeResult<(u64, u64, Option<u32>)> {
+    if let Some((_, length, _)) = archive && length != size {
+        return Err(RuntimeError::Archive("media entry size differs from its index".into()));
+    }
+    if max_bytes == 0 || size > max_bytes {
+        return Err(RuntimeError::Archive(format!(
+            "encoded media size {size} exceeds caller limit {max_bytes}",
+        )));
+    }
+    Ok(archive.unwrap_or((0, size, None)))
 }
 
 fn collect_files(directory: &Path, output: &mut Vec<PathBuf>) -> RuntimeResult<()> {
@@ -1582,18 +1766,46 @@ fn is_ignored_directory(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn probe_candidate(candidate: &ResourceCandidate) -> RuntimeResult<Option<&ResourceCandidate>> {
-    let path = match &candidate.location {
-        ResourceLocation::File { path } | ResourceLocation::Archive { path, .. } => path,
-    };
+fn probe_file(path: &Path) -> RuntimeResult<Option<(File, fs::Metadata)>> {
+    let io = |source| RuntimeError::Io { path: path.to_path_buf(), source };
     match File::open(path) {
         Ok(file) => {
-            let metadata = file.metadata().map_err(|source| RuntimeError::Io { path: path.clone(), source })?;
-            Ok(metadata.is_file().then_some(candidate))
+            let metadata = file.metadata().map_err(io)?;
+            Ok(metadata.is_file().then_some((file, metadata)))
         }
         Err(source) if is_absent(&source) => Ok(None),
-        Err(source) => Err(RuntimeError::Io { path: path.clone(), source }),
+        Err(source) => Err(io(source)),
     }
+}
+
+fn read_loose_bounded(file: &mut File, size: u64, path: &Path, limit: u64) -> RuntimeResult<Option<Vec<u8>>> {
+    let io = |source| RuntimeError::Io { path: path.to_path_buf(), source };
+    if size > limit { return Ok(None); }
+    let mut bytes = vec![0; size as usize];
+    let mut written = 0;
+    while written < bytes.len() {
+        match file.read(&mut bytes[written..]) {
+            Ok(0) => { bytes.truncate(written); return Ok(Some(bytes)); }
+            Ok(count) => written += count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(io(error)),
+        }
+    }
+    let mut extra = [0];
+    if file.read(&mut extra).map_err(io)? != 0 {
+        if file.metadata().map_err(io)?.len() > limit { return Ok(None); }
+        return Err(RuntimeError::Archive("loose resource grew during the read".into()));
+    }
+    Ok(Some(bytes))
+}
+
+#[cfg(unix)]
+fn same_archive_version(current: &fs::Metadata, cached: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    current.is_file() && current.dev() == cached.dev() && current.ino() == cached.ino()
+        && current.len() == cached.len()
+        && (current.mtime(), current.mtime_nsec()) == (cached.mtime(), cached.mtime_nsec())
+        && (current.ctime(), current.ctime_nsec()) == (cached.ctime(), cached.ctime_nsec())
 }
 
 fn is_absent(error: &std::io::Error) -> bool {
@@ -1606,6 +1818,10 @@ fn resource_size_error() -> RuntimeError {
     ))
 }
 
+fn candidate_limit_error() -> RuntimeError {
+    RuntimeError::Archive("resource inventory exceeds the candidate count limit".into())
+}
+
 fn path_sort_key(path: &Path) -> String {
     path.to_string_lossy().to_ascii_lowercase()
 }
@@ -1615,24 +1831,6 @@ fn normalize_name(name: &str) -> String {
         .trim_start_matches("./")
         .trim_start_matches('/')
         .to_ascii_lowercase()
-}
-
-fn resource_source_key(candidate: &ResourceCandidate) -> String {
-    match &candidate.location {
-        ResourceLocation::File { path } => {
-            format!("file:{}", path.to_string_lossy().to_ascii_lowercase())
-        }
-        ResourceLocation::Archive {
-            path,
-            offset,
-            size,
-            name_seed,
-            payload_key,
-        } => format!(
-            "archive:{}:{offset}:{size}:{name_seed:?}:{payload_key:?}",
-            path.to_string_lossy().to_ascii_lowercase()
-        ),
-    }
 }
 
 fn directory_priority(path: &Path) -> i32 {
@@ -1749,7 +1947,7 @@ fn executable_seed_rank(path: &Path) -> (u8, usize, String) {
     (rank, path.components().count(), name)
 }
 
-fn compare_candidates(left: &ResourceCandidate, right: &ResourceCandidate) -> Ordering {
+fn compare_candidates(left: &CandidateRecord, right: &CandidateRecord) -> Ordering {
     right
         .priority
         .cmp(&left.priority)
@@ -1782,7 +1980,7 @@ fn parse_archive(
     if &signature == cs2_formats::archive::fuyin::SIGNATURE {
         return parse_fuyin_archive(&mut file, path, relative_path, file_length);
     }
-    let (table, entry_count, layout) = match read_archive_directory(&mut file, path, file_length) {
+    let KifDirectory { entries: directory, count: entry_count, layout } = match read_archive_directory(&mut file, path, file_length, signature) {
         Ok(value) => value,
         Err(RuntimeError::Archive(reason)) if reason == "invalid KIF signature" => {
             return Ok(ArchiveIndex {
@@ -1801,78 +1999,37 @@ fn parse_archive(
         }
         Err(error) => return Err(error),
     };
-    let parse_table = match normalize_kif_table(&table, entry_count, layout) {
-        Ok(table) => table,
-        Err(error) => {
-            return Ok(malformed_archive(
-                relative_path,
-                entry_count,
-                error.to_string(),
-            ));
-        }
-    };
-    let encrypted = kif_table_is_encrypted(&table);
-    let (parsed, selected_name_seed, selected_seed_score) = if encrypted {
-        let mut last_error = None;
-        let mut selected = None;
-        for &name_seed in name_seeds {
-            match Archive::parse_directory(&parse_table, file_length, Some(name_seed)) {
-                Ok(archive) => {
-                    let score = archive_name_score(&archive.entries);
-                    if selected
-                        .as_ref()
-                        .is_none_or(|(_, _, selected_score)| score > *selected_score)
-                    {
-                        selected = Some((archive, name_seed, score));
-                    }
-                }
-                Err(error) => last_error = Some(error),
-            }
-        }
-        match selected {
-            Some((archive, name_seed, score)) => (archive, Some(name_seed), Some(score)),
-            None if name_seeds.is_empty() => {
+    let (parsed, selected_name_seed, selected_seed_score) = match directory {
+        KifEntries::Plain(archive) => (archive, None, None),
+        KifEntries::Encrypted(directory) => {
+            let Some((&last_seed, earlier_seeds)) = name_seeds.split_last() else {
                 return Ok(ArchiveIndex {
-                    path: relative_path,
-                    entry_count,
-                    entries: Vec::new(),
-                    status: ArchiveStatus::Encrypted {
-                        raw_entry_count: entry_count,
-                    },
-                    layout: Some(layout),
-                    payload_key: None,
-                    name_seed: None,
-                    name_seed_score: None,
+                    path: relative_path, entry_count, entries: Vec::new(),
+                    status: ArchiveStatus::Encrypted { raw_entry_count: entry_count },
+                    layout: Some(layout), payload_key: None, name_seed: None, name_seed_score: None,
                 });
+            };
+            let prepared = match directory.prepare(file_length) {
+                Ok(prepared) => prepared,
+                Err(error) => return Ok(malformed_archive(relative_path, entry_count, error.to_string())),
+            };
+            let mut selected = None;
+            for &seed in earlier_seeds {
+                let archive = prepared.clone().decode(seed);
+                let score = archive_name_score(&archive.entries);
+                if selected.as_ref().is_none_or(|(_, _, best)| score > *best) {
+                    selected = Some((archive, seed, score));
+                }
             }
-            None => {
-                return Ok(malformed_archive(
-                    relative_path,
-                    entry_count,
-                    last_error
-                        .map(|error| error.to_string())
-                        .unwrap_or_else(|| {
-                            "no candidate archive name seed decoded the directory".to_string()
-                        }),
-                ));
-            }
-        }
-    } else {
-        match Archive::parse_directory(&parse_table, file_length, None) {
-            Ok(archive) => (archive, None, None),
-            Err(error) => {
-                return Ok(malformed_archive(
-                    relative_path,
-                    entry_count,
-                    error.to_string(),
-                ));
-            }
+            let archive = prepared.decode(last_seed);
+            let score = archive_name_score(&archive.entries);
+            let (archive, seed, score) = selected.filter(|(_, _, best)| *best >= score)
+                .unwrap_or((archive, last_seed, score));
+            (archive, Some(seed), Some(score))
         }
     };
-    let entries = parsed
-        .entries
-        .iter()
-        .cloned()
+    let payload_key = parsed.payload_key();
+    let entries = parsed.entries.into_iter()
         .map(|entry| {
             let name = decode_archive_name(&entry.name);
             ArchiveResourceEntry {
@@ -1889,7 +2046,7 @@ fn parse_archive(
         entries,
         status: ArchiveStatus::Indexed,
         layout: Some(layout),
-        payload_key: parsed.payload_key(),
+        payload_key,
         name_seed: selected_name_seed,
         name_seed_score: selected_seed_score,
     })
@@ -2031,18 +2188,23 @@ fn malformed_archive(path: PathBuf, entry_count: u32, reason: impl Into<String>)
     }
 }
 
+struct KifDirectory {
+    entries: KifEntries,
+    count: u32,
+    layout: ArchiveLayout,
+}
+
+enum KifEntries {
+    Plain(Archive),
+    Encrypted(RawEncryptedDirectory),
+}
+
 fn read_archive_directory(
     file: &mut File,
     path: &Path,
     archive_length: u64,
-) -> RuntimeResult<(Vec<u8>, u32, ArchiveLayout)> {
-    let mut header = [0_u8; KIF_HEADER_SIZE as usize];
-    file.seek(SeekFrom::Start(0))
-        .and_then(|_| file.read_exact(&mut header))
-        .map_err(|source| RuntimeError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+    header: [u8; KIF_HEADER_SIZE as usize],
+) -> RuntimeResult<KifDirectory> {
     if &header[..4] != b"KIF\0" {
         return Err(RuntimeError::Archive("invalid KIF signature".to_string()));
     }
@@ -2058,22 +2220,22 @@ fn read_archive_directory(
             .min(KIF_STANDARD_ENTRY_SIZE),
     )
     .map_err(|_| RuntimeError::Archive("KIF header probe is too large".to_string()))?;
-    let mut probe = vec![0_u8; KIF_HEADER_SIZE as usize + probe_length];
-    probe[..header.len()].copy_from_slice(&header);
-    file.read_exact(&mut probe[header.len()..])
+    let mut bytes = vec![0_u8; KIF_HEADER_SIZE as usize + probe_length];
+    bytes[..header.len()].copy_from_slice(&header);
+    file.read_exact(&mut bytes[header.len()..])
         .map_err(|source| RuntimeError::Io {
             path: path.to_path_buf(),
             source,
         })?;
-    let legacy_hint = probe
+    let legacy_hint = bytes
         .get(KIF_HEADER_SIZE as usize..KIF_HEADER_SIZE as usize + 32)
         .is_some_and(|name| {
             name.iter().position(|byte| *byte == 0).is_some()
-                && probe
+                && bytes
                     .get(40..48)
                     .is_some_and(|metadata| metadata.iter().any(|&byte| byte != 0))
         });
-    let encrypted = kif_table_is_encrypted(&probe);
+    let encrypted = kif_table_is_encrypted(&bytes);
     let layouts = if legacy_hint {
         [
             (KIF_LEGACY_ENTRY_SIZE, ArchiveLayout::Legacy32),
@@ -2086,7 +2248,7 @@ fn read_archive_directory(
         ]
     };
 
-    let mut candidates = Vec::new();
+    let mut selected = None;
     let mut last_error = None;
     for (layout_index, (entry_size, layout)) in layouts.into_iter().enumerate() {
         if encrypted && layout_index != 0 {
@@ -2107,14 +2269,29 @@ fn read_archive_directory(
         }
         let table_length = usize::try_from(table_length)
             .map_err(|_| RuntimeError::Archive("entry table is too large".to_string()))?;
-        let mut table = vec![0_u8; table_length];
-        file.seek(SeekFrom::Start(0))
-            .and_then(|_| file.read_exact(&mut table))
-            .map_err(|source| RuntimeError::Io {
-                path: path.to_path_buf(),
-                source,
+        if table_length > bytes.len() {
+            let offset = bytes.len();
+            bytes.resize(table_length, 0);
+            file.read_exact(&mut bytes[offset..]).map_err(|source| RuntimeError::Io {
+                path: path.to_path_buf(), source,
             })?;
-        let parsed = parse_kif_layout(&table, archive_length, layout);
+        }
+        let table = &bytes[..table_length];
+        let expanded;
+        let normalized = if layout == ArchiveLayout::Legacy32 {
+            expanded = expand_legacy_kif_table_with_count(table, entry_count)?;
+            expanded.as_slice()
+        } else {
+            table
+        };
+        if kif_table_is_encrypted(table) {
+            match Archive::parse_raw_encrypted_directory(normalized) {
+                Ok(directory) => return Ok(KifDirectory { count: entry_count, layout,
+                    entries: KifEntries::Encrypted(directory) }),
+                Err(error) => { last_error = Some(error.to_string()); continue; }
+            }
+        }
+        let parsed = Archive::parse_directory(normalized, archive_length, None);
         match parsed {
             Ok(archive) => {
                 if !encrypted
@@ -2131,76 +2308,20 @@ fn read_archive_directory(
                 } else {
                     archive_name_score(&archive.entries)
                 };
-                candidates.push((score, table, layout));
+                if selected.as_ref().is_none_or(|(previous, _)| score > *previous) {
+                    selected = Some((score, KifDirectory { count: entry_count, layout, entries: KifEntries::Plain(archive) }));
+                }
             }
             Err(error) => last_error = Some(error.to_string()),
         }
     }
 
-    if encrypted {
-        return candidates
-            .pop()
-            .map(|(_, table, layout)| (table, entry_count, layout))
-            .ok_or_else(|| {
-                RuntimeError::Archive(
-                    last_error
-                        .unwrap_or_else(|| "hinted encrypted KIF layout is invalid".to_string()),
-                )
-            });
-    }
-
-    candidates.sort_by(|left, right| right.0.cmp(&left.0));
-    candidates
-        .into_iter()
-        .next()
-        .map(|(_, table, layout)| (table, entry_count, layout))
-        .ok_or_else(|| {
-            RuntimeError::Archive(
-                last_error.unwrap_or_else(|| "KIF entry table is invalid".to_string()),
-            )
-        })
-}
-
-fn parse_kif_layout(
-    table: &[u8],
-    archive_length: u64,
-    layout: ArchiveLayout,
-) -> Result<Archive, cs2_formats::ArchiveError> {
-    let encrypted = kif_table_is_encrypted(table);
-    let table = match layout {
-        ArchiveLayout::Standard64 => table.to_vec(),
-        ArchiveLayout::Legacy32 => expand_legacy_kif_table(table)?,
-    };
-    if encrypted {
-        return Archive::parse_raw(&table);
-    }
-    match layout {
-        ArchiveLayout::Standard64 => Archive::parse_directory(&table, archive_length, None),
-        ArchiveLayout::Legacy32 => Archive::parse_directory(&table, archive_length, None),
-    }
-}
-
-fn normalize_kif_table(
-    table: &[u8],
-    entry_count: u32,
-    layout: ArchiveLayout,
-) -> RuntimeResult<Vec<u8>> {
-    match layout {
-        ArchiveLayout::Standard64 => Ok(table.to_vec()),
-        ArchiveLayout::Legacy32 => expand_legacy_kif_table_with_count(table, entry_count),
-    }
-}
-
-fn expand_legacy_kif_table(table: &[u8]) -> Result<Vec<u8>, cs2_formats::ArchiveError> {
-    let entry_count = u32::from_le_bytes(
-        table
-            .get(4..8)
-            .ok_or(cs2_formats::ArchiveError::Truncated)?
-            .try_into()
-            .map_err(|_| cs2_formats::ArchiveError::Truncated)?,
-    );
-    expand_legacy_kif_table_with_count(table, entry_count)
-        .map_err(|_| cs2_formats::ArchiveError::InvalidTable)
+    selected.map(|(_, directory)| directory).ok_or_else(|| RuntimeError::Archive(
+        last_error.unwrap_or_else(|| if encrypted {
+            "hinted encrypted KIF layout is invalid".to_string()
+        } else {
+            "KIF entry table is invalid".to_string()
+        })))
 }
 
 fn expand_legacy_kif_table_with_count(table: &[u8], entry_count: u32) -> RuntimeResult<Vec<u8>> {
@@ -2229,55 +2350,7 @@ fn expand_legacy_kif_table_with_count(table: &[u8], entry_count: u32) -> Runtime
     Ok(expanded)
 }
 
-fn read_archive_entry(
-    file: &mut File,
-    path: &Path,
-    archive: &Archive,
-    entry: &ArchiveEntry,
-) -> RuntimeResult<Vec<u8>> {
-    let file_length = file
-        .metadata()
-        .map_err(|source| RuntimeError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?
-        .len();
-    let end = entry
-        .offset
-        .checked_add(entry.size)
-        .ok_or_else(|| RuntimeError::Archive("resource range overflows".to_string()))?;
-    if end > file_length {
-        return Err(RuntimeError::Archive(
-            "resource points outside the archive".to_string(),
-        ));
-    }
-    let size = usize::try_from(entry.size)
-        .map_err(|_| RuntimeError::Archive("resource is too large".to_string()))?;
-    if entry.size > MAX_RESOURCE_BYTES {
-        return Err(RuntimeError::Archive(format!(
-            "resource exceeds the supported {} MiB limit",
-            MAX_RESOURCE_BYTES / (1024 * 1024)
-        )));
-    }
-    let mut payload = vec![0_u8; size];
-    file.seek(SeekFrom::Start(entry.offset))
-        .and_then(|_| file.read_exact(&mut payload))
-        .map_err(|source| RuntimeError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    archive.decrypt_payload(&mut payload);
-    Ok(payload)
-}
-
-fn read_file_range(file: &mut File, path: &Path, offset: u64, size: u64) -> RuntimeResult<Vec<u8>> {
-    let file_length = file
-        .metadata()
-        .map_err(|source| RuntimeError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?
-        .len();
+fn read_file_range(file: &mut File, file_length: u64, path: &Path, offset: u64, size: u64) -> RuntimeResult<Vec<u8>> {
     let end = offset
         .checked_add(size)
         .ok_or_else(|| RuntimeError::Archive("resource range overflows".to_string()))?;
@@ -2295,56 +2368,107 @@ fn read_file_range(file: &mut File, path: &Path, offset: u64, size: u64) -> Runt
         )));
     }
     let mut payload = vec![0_u8; size];
-    file.seek(SeekFrom::Start(offset))
-        .and_then(|_| file.read_exact(&mut payload))
-        .map_err(|source| RuntimeError::Io {
+    #[cfg(unix)]
+    let read = std::os::unix::fs::FileExt::read_exact_at(file, &mut payload, offset);
+    #[cfg(windows)]
+    let read = read_archive_at_windows(file, offset, &mut payload);
+    #[cfg(not(any(unix, windows)))]
+    let read = file.seek(SeekFrom::Start(offset)).and_then(|_| file.read_exact(&mut payload));
+    read.map_err(|source| RuntimeError::Io {
             path: path.to_path_buf(),
             source,
         })?;
     Ok(payload)
 }
 
-fn decrypt_payload_with_key(bytes: &mut [u8], key: Option<u32>) -> RuntimeResult<()> {
-    let Some(key) = key else {
-        return Ok(());
-    };
-    let cipher = BlowfishLE::new_from_slice(&key.to_le_bytes())
-        .map_err(|_| RuntimeError::Archive("invalid KIF payload key".to_string()))?;
-    let workers = if bytes.len() >= 512 * 1024 {
-        std::thread::available_parallelism().map_or(1, |count| count.get().min(3))
-    } else {
-        1
-    };
-    decrypt_kif_blocks(bytes, &cipher, workers);
+#[cfg(windows)]
+fn read_archive_at_windows(file: &mut File, mut offset: u64, mut output: &mut [u8]) -> std::io::Result<()> {
+    while !output.is_empty() {
+        match read_file_at(file, offset, output) {
+            Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            Ok(read) => {
+                offset += read as u64;
+                output = &mut output[read..];
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
     Ok(())
 }
 
-fn decrypt_kif_blocks(bytes: &mut [u8], cipher: &BlowfishLE, workers: usize) {
-    let decrypt = |bytes: &mut [u8]| {
-        for block in bytes.chunks_exact_mut(8) {
-            cipher.decrypt_block(block.into());
-        }
-    };
-    if workers == 1 {
-        decrypt(bytes);
-        return;
+fn read_file_at(file: &mut File, offset: u64, output: &mut [u8]) -> std::io::Result<usize> {
+    #[cfg(unix)]
+    return std::os::unix::fs::FileExt::read_at(file, output, offset);
+    #[cfg(windows)]
+    return std::os::windows::fs::FileExt::seek_read(file, output, offset);
+    #[cfg(not(any(unix, windows)))]
+    {
+        file.seek(SeekFrom::Start(offset))?;
+        file.read(output)
     }
-    // Blocks are independent. Give each worker complete blocks and leave
-    // the final partial block intact. The caller drains unclaimed chunks if
-    // the OS cannot start extra threads.
-    let chunk_size = (bytes.len() / 8).div_ceil(workers * 4) * 8;
-    let chunks = Mutex::new(bytes.chunks_mut(chunk_size));
-    let decrypt_next = || loop {
-        let chunk = chunks.lock().unwrap_or_else(|poison| poison.into_inner()).next();
-        let Some(chunk) = chunk else { break };
-        decrypt(chunk);
-    };
-    std::thread::scope(|scope| {
-        for _ in 1..workers {
-            let _ = std::thread::Builder::new().spawn_scoped(scope, &decrypt_next);
+}
+
+fn decrypt_kif_blocks(bytes: &mut [u8], cipher: &BlowfishLE) {
+    for block in bytes.as_chunks_mut::<MEDIA_BLOCK_BYTES>().0 {
+        cipher.decrypt_block(block.into());
+    }
+}
+
+struct KifDecryptPool {
+    threads: rayon_core::ThreadPool,
+    admission: Mutex<()>,
+}
+
+impl KifDecryptPool {
+    fn new(helpers: usize) -> Option<Self> {
+        if helpers == 0 {
+            return None;
         }
-        decrypt_next();
-    });
+        let threads = rayon_core::ThreadPoolBuilder::new()
+            .num_threads(helpers)
+            .thread_name(|index| format!("cs2-kif-decrypt-{index}"))
+            .build()
+            .ok()?;
+        Some(Self { threads, admission: Mutex::new(()) })
+    }
+
+    fn decrypt(&self, bytes: &mut [u8], cipher: &BlowfishLE) {
+        // Allow one packet to use the helper threads. Concurrent callers do
+        // their own work and cannot queue behind an active packet.
+        let Ok(_admission) = self.admission.try_lock() else {
+            decrypt_kif_blocks(bytes, cipher);
+            return;
+        };
+        let lanes = self.threads.current_num_threads() + 1;
+        let blocks = bytes.len() / MEDIA_BLOCK_BYTES;
+        let stride = blocks.div_ceil(lanes).max(1) * MEDIA_BLOCK_BYTES;
+        let mut chunks = bytes[..blocks * MEDIA_BLOCK_BYTES].chunks_mut(stride);
+        let Some(first) = chunks.next() else { return; };
+        // Only aligned, disjoint slices go to helpers. Scoping waits for all
+        // blocks before the caller receives the buffer, including its tail.
+        self.threads.in_place_scope(|scope| {
+            for chunk in chunks {
+                scope.spawn(move |_| decrypt_kif_blocks(chunk, cipher));
+            }
+            decrypt_kif_blocks(first, cipher);
+        });
+    }
+}
+
+fn decrypt_kif_payload(bytes: &mut [u8], cipher: &BlowfishLE) {
+    static POOL: OnceLock<Option<KifDecryptPool>> = OnceLock::new();
+    if bytes.len() >= PARALLEL_KIF_BYTES {
+        let pool = POOL.get_or_init(|| {
+            let cores = std::thread::available_parallelism().map_or(1, |count| count.get());
+            KifDecryptPool::new(cores.saturating_sub(1).min(2))
+        });
+        if let Some(pool) = pool {
+            pool.decrypt(bytes, cipher);
+            return;
+        }
+    }
+    decrypt_kif_blocks(bytes, cipher);
 }
 
 fn names_equal(left: &[u8], right: &[u8]) -> bool {
@@ -2401,6 +2525,40 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
+    fn kif_decode_pool_matches_scalar_with_partial_tail_and_nested_contention() {
+        use blowfish::cipher::BlockEncrypt;
+
+        fn check_cipher_traits<T: Clone + Send + Sync>() {}
+        check_cipher_traits::<BlowfishLE>();
+
+        let pool = KifDecryptPool::new(2).expect("start KIF test helpers");
+        let cipher = BlowfishLE::new_from_slice(&0x1234_5678_u32.to_le_bytes()).unwrap();
+        let length = (PARALLEL_KIF_BYTES / (3 * MEDIA_BLOCK_BYTES) + 1) * 3 * MEDIA_BLOCK_BYTES;
+        let clear: Vec<_> = (0..length + 7)
+            .map(|index| (index.wrapping_mul(37) ^ (index >> 9)) as u8)
+            .collect();
+        let mut encrypted = clear.clone();
+        for block in encrypted.as_chunks_mut::<MEDIA_BLOCK_BYTES>().0 {
+            cipher.encrypt_block(block.into());
+        }
+
+        // All three lanes have equally many blocks. The seven trailing
+        // bytes are outside the cipher even when the buffer crosses a lane.
+        let mut pooled = encrypted.clone();
+        pool.decrypt(&mut pooled, &cipher);
+        assert_eq!(pooled, clear);
+        let mut regular = encrypted.clone();
+        decrypt_kif_payload(&mut regular, &cipher);
+        assert_eq!(regular, clear);
+
+        // A call from a helper during active admission still finishes. A
+        // blocking lock or a second scope would stall this call.
+        let _active = pool.admission.lock().unwrap();
+        pool.threads.install(|| pool.decrypt(&mut encrypted, &cipher));
+        assert_eq!(encrypted, clear);
+    }
+
+    #[test]
     fn archive_seed_adapter_reads_an_entry_without_launching_a_host() {
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2417,7 +2575,9 @@ mod tests {
         bytes[8 + 64..8 + 68].copy_from_slice(&(table_size as u32).to_le_bytes());
         bytes[8 + 68..8 + 72].copy_from_slice(&4_u32.to_le_bytes());
         bytes[table_size..].copy_from_slice(b"test");
-        fs::write(&archive_path, bytes).unwrap();
+        fs::write(&archive_path, &bytes).unwrap();
+        fs::create_dir(root.join("modules")).unwrap();
+        fs::write(root.join("modules/side.int"), bytes).unwrap();
 
         let index = ResourceIndex::scan(&root).unwrap();
         assert_eq!(index.read("start.cst").unwrap(), b"test");
@@ -2427,6 +2587,16 @@ mod tests {
                 .unwrap(),
             b"test"
         );
+        let nested = index.candidates.ids("modules/side.int/start.cst");
+        assert_eq!(nested.len(), 1);
+        assert_eq!(index.candidates.ids("side.int/start.cst"), nested);
+        assert!(index.candidates.ids("start.cst").contains(&nested[0]));
+        assert!(index.candidates.record(nested[0]).expanded.get().is_none());
+        let serialized = serde_json::to_value(&index.candidates).unwrap();
+        let legacy: BTreeMap<String, Vec<ResourceCandidate>> = serde_json::from_value(serialized.clone()).unwrap();
+        assert_eq!(legacy["modules/side.int/start.cst"], legacy["side.int/start.cst"]);
+        let restored: CandidateDirectory = serde_json::from_value(serialized).unwrap();
+        assert_eq!(restored.group("start.cst"), index.candidates("start.cst"));
         let _ = fs::remove_dir_all(root);
     }
 
@@ -2484,21 +2654,82 @@ mod tests {
         fs::write(root.join("legacy.int"), archive).unwrap();
         fs::write(root.join("scene.kcs"), b"loose payload").unwrap();
 
-        let index = ResourceIndex::scan(&root).unwrap();
+        let mut index = ResourceIndex::scan(&root).unwrap();
         assert_eq!(index.archives()[0].layout, Some(ArchiveLayout::Legacy32));
+        assert!(index.directory_lookups.get().unwrap()[0].get().is_some());
+        assert_eq!(index.candidates("legacy.int/scene.kcs").len(), 1);
         assert_eq!(index.read("scene.kcs").unwrap(), b"loose payload");
         let archive_results = index.read_all_archive_candidates("scene.kcs");
         assert_eq!(archive_results.len(), 1);
         assert_eq!(archive_results[0].1.as_ref().unwrap(), payload);
         assert_eq!(index.archive_index("legacy.int").unwrap().entry_count, 1);
         let archive_path = root.join("legacy.int");
-        assert_eq!(index.archive_handles.lock().unwrap().len(), 1);
-        index.with_archive_file(&archive_path, |_| {
-            assert!(index.archive_handles.lock().unwrap().is_empty());
-            assert_eq!(index.read_archive_entry_at(0, 0)?, payload);
-            Ok(())
-        }).unwrap();
-        assert_eq!(index.archive_handles.lock().unwrap().len(), 1);
+        #[cfg(unix)]
+        {
+            assert_eq!(index.archive_handles.lock().unwrap().len(), 1);
+            index.with_archive_file(&archive_path, |_| {
+                assert!(index.archive_handles.lock().unwrap().is_empty());
+                assert_eq!(index.read_archive_entry_at(0, 0)?, payload);
+                Ok(())
+            }).unwrap();
+            assert_eq!(index.archive_handles.lock().unwrap().len(), 1);
+        }
+
+        let mut observed = Vec::new();
+        let routed = index.read_mode_with_open("scene.kcs", ResourceMode::LooseFirst, |candidate, _, read| {
+            let bytes = read(64).unwrap().unwrap();
+            observed.push(bytes.clone());
+            match &candidate.location {
+                ResourceLocation::File { .. } => None,
+                ResourceLocation::Archive { .. } => Some(bytes),
+            }
+        }).unwrap().unwrap();
+        assert_eq!(observed, [b"loose payload".to_vec(), payload.to_vec()]);
+        assert_eq!(routed, payload);
+
+        let modified = fs::metadata(&archive_path).unwrap().modified().unwrap();
+        let mut archive = fs::read(&archive_path).unwrap();
+        let replacement = b"second payload";
+        assert_eq!(replacement.len(), payload.len());
+        archive[table_size..].copy_from_slice(replacement);
+        crate::write_private_file_with_modified_time(&archive_path, &archive, modified).unwrap();
+        assert_eq!(fs::metadata(&archive_path).unwrap().modified().unwrap(), modified);
+        assert_eq!(index.read_archive_entry_at(0, 0).unwrap(), replacement);
+        assert_eq!(index.read_mode_prefix("scene.kcs", ResourceMode::LooseFirst, 5, 64).unwrap().unwrap(), b"loose");
+
+        use blowfish::cipher::BlockEncrypt;
+        let key = 0x1234_5678u32;
+        let cipher = BlowfishLE::new_from_slice(&key.to_le_bytes()).unwrap();
+        cipher.encrypt_block((&mut archive[table_size..table_size + 8]).into());
+        crate::write_private_file_with_modified_time(&archive_path, &archive, modified).unwrap();
+        let directory = Arc::make_mut(&mut index.candidates);
+        for record in &mut directory.records {
+            if let Some(range) = &mut record.archive {
+                range.payload_key = Some(key);
+                record.expanded.take();
+            }
+        }
+        fs::remove_file(root.join("scene.kcs")).unwrap();
+        for prefix in [0, 3, 8, 9, 14, 20] {
+            let actual = index.read_mode_prefix("scene.kcs", ResourceMode::LooseFirst, prefix, 64).unwrap().unwrap();
+            assert_eq!(actual, replacement[..prefix.min(replacement.len())]);
+        }
+        assert_eq!(index.read("scene.kcs").unwrap(), replacement);
+        {
+            let mut opened = index.open("scene.kcs").unwrap();
+            let mut bytes = Vec::new();
+            opened.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, replacement);
+            let mut media = index.open_media("scene.kcs", 64).unwrap();
+            media.seek(SeekFrom::Start(7)).unwrap();
+            bytes.clear();
+            media.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, replacement[7..]);
+            media.seek(SeekFrom::Start(2)).unwrap();
+            let mut prefix = [0; 5];
+            media.read_exact(&mut prefix).unwrap();
+            assert_eq!(prefix, replacement[2..7]);
+        }
         fs::remove_file(&archive_path).unwrap();
         assert!(index.read_archive_entry_at(0, 0).is_err());
         let _ = fs::remove_dir_all(root);
@@ -2524,62 +2755,6 @@ mod tests {
     }
 
     #[test]
-    fn resource_cache_tracks_leases_and_evicts_only_unused_entries() {
-        let suffix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("cs2-runtime-cache-{suffix}"));
-        fs::create_dir_all(&root).unwrap();
-        fs::write(root.join("scene.cst"), b"scene").unwrap();
-        let index = ResourceIndex::scan(&root).unwrap();
-        let mut cache = ResourceCache::new();
-
-        let first = cache.acquire(&index, "scene.cst").unwrap();
-        let second = cache.acquire(&index, "SCENE.CST").unwrap();
-        assert_eq!(first.id, second.id);
-        assert_eq!(cache.references(first.id), Some(2));
-        assert_eq!(cache.bytes(first.id).unwrap().as_slice(), b"scene");
-
-        assert!(!cache.release(first.id).unwrap());
-        assert_eq!(cache.evict_unused(), 0);
-        assert!(cache.release(second.id).unwrap());
-        assert_eq!(cache.evict_unused(), 1);
-        assert!(cache.bytes(first.id).is_err());
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn resource_cache_budget_tracks_live_allocations_and_evicts_oldest_unused() {
-        let mut cache = ResourceCache::with_byte_budget(12);
-        let first = cache.insert_loaded("first".into(), "first".into(), Vec::with_capacity(4)).unwrap();
-        let second = cache.insert_loaded("second".into(), "second".into(), vec![1; 4]).unwrap();
-        assert_eq!(cache.resident_bytes(), 8);
-        assert_eq!(cache.clear(), 0);
-        cache.release(first.id).unwrap();
-        cache.release(second.id).unwrap();
-
-        let demand = cache.insert_loaded("demand".into(), "demand".into(), vec![7; 8]).unwrap();
-        assert!(cache.lease(first.id).is_none());
-        assert!(cache.lease(second.id).is_some());
-        assert_eq!(cache.resident_bytes(), 12);
-
-        let pinned = cache.bytes(demand.id).unwrap();
-        cache.release(demand.id).unwrap();
-        let oversized = cache.insert_loaded("oversized".into(), "oversized".into(), vec![9; 16]).unwrap();
-        assert!(cache.lease(second.id).is_none());
-        assert_eq!(pinned.as_slice(), &[7; 8]);
-        assert_eq!(cache.resident_bytes(), 24);
-        cache.release(oversized.id).unwrap();
-        assert_eq!(cache.resident_bytes(), 8);
-        assert_eq!(cache.evict_unused(), 0);
-        drop(pinned);
-        assert_eq!(cache.evict_unused(), 1);
-        assert_eq!(cache.resident_bytes(), 0);
-        cache.validate().unwrap();
-    }
-
-    #[test]
     fn resource_lookup_uses_exact_loose_path_and_current_file_size() {
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let root = std::env::temp_dir().join(format!("cs2-resource-lookup-{stamp}"));
@@ -2596,6 +2771,23 @@ mod tests {
         assert_eq!(bytes.capacity(), 5);
         assert_eq!(bytes, b"grown");
         assert_eq!(index.read_candidate(candidate).unwrap(), b"grown");
+
+        let path = root.join("nested/same.bin");
+        let displaced = path.with_extension("old");
+        let replacement = path.with_extension("new");
+        fs::write(&replacement, b"replacement").unwrap();
+        let observed_bytes = index.with_open_resource("nested/same.bin", ResourceMode::File,
+            |source, metadata, read| {
+                assert_eq!(source, candidate);
+                assert_eq!(metadata.len(), 5);
+                // Renaming the open source to a vacant name works on Windows
+                // and Unix. MoveFileEx cannot overwrite an open destination.
+                fs::rename(&path, &displaced).unwrap();
+                fs::rename(&replacement, &path).unwrap();
+                read(5).unwrap().unwrap()
+            }).unwrap().unwrap();
+        assert_eq!(observed_bytes, b"grown");
+        assert_eq!(index.read_mode("nested/same.bin", ResourceMode::File).unwrap().unwrap(), b"replacement");
         fs::remove_dir_all(root).unwrap();
     }
 

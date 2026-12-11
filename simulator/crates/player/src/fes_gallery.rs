@@ -47,7 +47,7 @@ impl<'de> cs2_runtime::graph_serde::Deserialize<'de> for Gallery {
 }
 
 pub(super) fn apply_effect(
-    host: &LoggingHost<'_>, driver: &mut FesScriptDriver,
+    host: &mut LoggingHost<'_>, driver: &mut FesScriptDriver,
     effect: &FesDriverEffect, shared: &mut ExpressionState,
 ) -> Result<bool> {
     let FesDriverEffect::Command(command) = effect else { return Ok(false); };
@@ -62,7 +62,7 @@ pub(super) fn apply_effect(
             let table = host.execution.text_encoding.decode(table);
             let record = driver.evaluate_parameter(record, current, shared)? as u32;
             let save = host.read_fes_css_save(&save)?;
-            let registrations = save.as_ref().and_then(|file| file.record(record)).unwrap_or_default();
+            let registrations = save.as_ref().map(|file| file.try_record(record)).transpose()?.flatten().unwrap_or_default();
             let data = host.resources.read_mode(&table, ResourceMode::LooseFirst)?.unwrap_or_default();
             driver.gallery = Gallery::new(data, registrations)
                 .with_context(|| format!("FES gallery table {table:?}"))?;

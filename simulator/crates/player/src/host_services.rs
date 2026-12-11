@@ -22,7 +22,7 @@ pub(super) struct ExecutionBorrow<'a> {
     pub(super) fullscreen: u32,
     pub(super) fullscreen_mw_pos: u32,
     pub(super) next_task_id: &'a mut u32,
-    pub(super) task_parents: &'a mut BTreeMap<u32, u32>,
+    pub(super) task_parents: &'a mut native_tasks::TaskParentLinks,
     pub(super) input_task: &'a mut DesktopInputTask,
     pub(super) task_vms: &'a mut BTreeMap<u32, Vm>,
     pub(super) message_wait_address: &'a mut Option<u32>,

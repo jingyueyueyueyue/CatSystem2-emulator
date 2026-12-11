@@ -444,7 +444,6 @@ pub struct Manager {
     plays: BTreeMap<u32, Playback>,
     next: u32,
     projection_scale: [f32; 3],
-    pub submitted_pixels: u64,
     pub draw_updates: u64,
 }
 impl Default for Manager {
@@ -454,7 +453,6 @@ impl Default for Manager {
             plays: BTreeMap::new(),
             next: 0,
             projection_scale: [1.0; 3],
-            submitted_pixels: 0,
             draw_updates: 0,
         }
     }

@@ -92,7 +92,7 @@ struct Plane {
 #[derive(Serialize, Deserialize)]
 #[serde(crate = "cs2_runtime::graph_serde")]
 struct Runtime {
-    driver: Option<FesScriptDriver>, document: FesDocument, cursor: (usize, usize, u32),
+    driver: Option<FesScriptDriver>, document: std::sync::Arc<FesDocument>, cursor: (usize, usize, u32),
     exit_code: Option<i32>, values: BTreeMap<i32, i32>, named: BTreeMap<String, i32>,
     input: (bool, bool), media: BTreeMap<String, Media>, planes: BTreeMap<String, Plane>,
     random: u32, focus: Option<String>, event_return: Option<(usize, usize, u32)>,
@@ -539,11 +539,12 @@ impl HeadlessPlayer {
                     let island_source = super::is_island_gbk_fes_source(resources, candidate);
                     if (island_source || candidate.size == super::REBELLIONS_MESSAGE_FES_SIZE as u64)
                         && let Ok(bytes) = resources.read_candidate(candidate)
-                        && super::parse_document(&bytes).is_ok_and(|document| document == runtime.document)
+                        && super::parse_document(&bytes).is_ok_and(|document| document == *runtime.document)
                     {
                         driver.set_island_gbk_fes_source(island_source);
                         driver.set_rebellions_message_fes_source(
-                            super::is_rebellions_message_fes_source(resources, &bytes),
+                            super::is_rebellions_message_fes_source(&super::FesPatchSource::new(&bytes),
+                                || self.data_services.compatibility_digests.matches_rebellions_executable(resources)),
                         );
                     }
                 }
@@ -657,6 +658,9 @@ impl HeadlessPlayer {
         // Lists were already prepared/committed by the independent type15
         // component. Preserve its restored objects rather than its old state.
         store.platform.adopt_checkpoint_lists(&mut self.data_services.tasks.fes.platform);
+        if let Some(policy) = self.data_services.resource_cache_policy {
+            store.platform.set_gallery_cache_budget(policy.gallery_budget());
+        }
         self.data_services.tasks.fes = store;
         self.data_services.messages.input_buttons = buttons;
         self.data_services.messages.fes_button_controllers = controllers;

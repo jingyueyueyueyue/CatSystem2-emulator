@@ -3,6 +3,9 @@ use std::{cell::RefCell, collections::BTreeMap, fmt::Write, sync::{Arc, atomic::
 
 #[path = "audio_profile.rs"]
 pub(super) mod audio;
+#[cfg(feature = "perf-allocations")]
+#[path = "perf_allocations.rs"]
+mod allocations;
 
 const SLOW_US: u64 = 5_000;
 const MAX_TASKS: usize = 12;
@@ -34,6 +37,8 @@ pub struct HostPerfDetails {
     gpu_output: GpuOutputSample,
     gpu_commands: Arc<GpuCommandCounters>,
     canvas_memory: cs2_renderer::CanvasMemorySample,
+    #[cfg(feature = "perf-allocations")]
+    allocation_sample: allocations::Sample,
     worker_detail: Option<(u64, Box<HostPerfDetails>)>,
     scene_render: Option<SceneRenderSample>,
     emote_gpu: EmoteGpuSample,
@@ -104,9 +109,15 @@ impl HostPerfDetails {
     pub fn capture<T>(sample_lists: bool, operation: impl FnOnce() -> T) -> (T, Self) {
         let previous = DETAIL.with(|slot| slot.replace(Some(Self { sample_lists, ..Self::default() })));
         let _restore = Capture(previous);
-        let (result, canvas_memory) = cs2_renderer::CanvasMemorySample::capture(operation);
+        let operation = || cs2_renderer::CanvasMemorySample::capture(operation);
+        #[cfg(feature = "perf-allocations")]
+        let ((result, canvas_memory), allocation_sample) = allocations::capture(operation);
+        #[cfg(not(feature = "perf-allocations"))]
+        let (result, canvas_memory) = operation();
         let mut detail = DETAIL.with(|slot| slot.take().unwrap_or_default());
         detail.canvas_memory = canvas_memory;
+        #[cfg(feature = "perf-allocations")]
+        { detail.allocation_sample = allocation_sample; }
         (result, detail)
     }
 
@@ -145,6 +156,13 @@ impl HostPerfDetails {
         if memory.compared_bytes + memory.copied_bytes + memory.allocations != 0 {
             let row = format!("canvas_memory session={session} frame={frame} call={call} compare_input_bytes={} copied_bytes={} allocation_bytes={} allocations={}",
                 memory.compared_bytes, memory.copied_bytes, memory.allocated_bytes, memory.allocations);
+            append_row_reserving(&mut rows, &row, text_reserve);
+        }
+        #[cfg(feature = "perf-allocations")]
+        if self.allocation_sample.bytes != 0 {
+            let sample = self.allocation_sample;
+            let row = format!("host_allocations session={session} frame={frame} call={call} allocations={} reallocations={} bytes={}",
+                sample.allocations, sample.reallocations, sample.bytes);
             append_row_reserving(&mut rows, &row, text_reserve);
         }
         if let Some((source_frame, worker)) = self.worker_detail.take() {
@@ -1234,8 +1252,8 @@ mod gpu_command_tests {
             gpu_command(GpuCommand::Binding, 1);
         });
         assert!(gpu_command_context().is_none());
-        assert_eq!(detail.rows(4, 5, 6),
-            "gpu_commands session=4 frame=5 call=6 bindings=3 native_groups=3 encoders=1 submits=1 belt_bytes=256 lazy_packs=1 textures=0 render_passes=0 texture_upload_bytes=0 texture_copy_bytes=0 raster_busy=0 raster_hold_us=0 seeds=0 target_hits=0 target_allocations=0 target_evictions=0 list_compute_passes=0 list_seed_bytes_avoided=0\n");
+        assert_eq!(detail.rows(4, 5, 6).lines().find(|row| row.starts_with("gpu_commands ")),
+            Some("gpu_commands session=4 frame=5 call=6 bindings=3 native_groups=3 encoders=1 submits=1 belt_bytes=256 lazy_packs=1 textures=0 render_passes=0 texture_upload_bytes=0 texture_copy_bytes=0 raster_busy=0 raster_hold_us=0 seeds=0 target_hits=0 target_allocations=0 target_evictions=0 list_compute_passes=0 list_seed_bytes_avoided=0"));
         let (_, empty) = HostPerfDetails::capture(false, || {});
         assert!(empty.rows(4, 5, 6).is_empty());
     }

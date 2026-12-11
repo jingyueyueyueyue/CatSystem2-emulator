@@ -3,6 +3,9 @@ use blowfish::{
     cipher::{BlockDecrypt, KeyInit},
 };
 use cs2_formats::discover_archive_name_seed;
+use std::borrow::Cow;
+use std::fs::File;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::{RuntimeError, RuntimeResult};
@@ -60,25 +63,34 @@ struct ResourceDirectoryEntry {
 }
 
 pub fn archive_name_seed(path: &Path) -> RuntimeResult<Option<u32>> {
-    let bytes = std::fs::read(path).map_err(|source| RuntimeError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    archive_name_seed_from_pe(&bytes)
+    let io = |source| RuntimeError::Io { path: path.to_path_buf(), source };
+    let file = File::open(path).map_err(io)?;
+    let length = file.metadata().map_err(io)?.len();
+    archive_name_seed_from_source(PeSource::File { reader: BufReader::new(file), path, length, position: 0 })
 }
 
 pub(crate) fn archive_name_seed_from_pe(bytes: &[u8]) -> RuntimeResult<Option<u32>> {
-    let key = resource_bytes(bytes, b"KEY_CODE", b"KEY")?
-        .map(|bytes| bytes.into_iter().map(|byte| byte ^ 0xcd).collect())
-        .unwrap_or_else(|| b"windmill".to_vec());
-    let (encrypted_vcode, legacy) = match resource_bytes(bytes, b"V_CODE2", b"DATA")? {
+    archive_name_seed_from_source(PeSource::Bytes(bytes))
+}
+
+fn archive_name_seed_from_source(mut source: PeSource<'_>) -> RuntimeResult<Option<u32>> {
+    let Some(directory) = ResourceDirectory::read(&mut source)? else { return Ok(None); };
+    let key = match directory.bytes(&mut source, b"KEY_CODE", b"KEY")? {
+        Some(key) => {
+            let mut key = key.into_owned();
+            key.iter_mut().for_each(|byte| *byte ^= 0xcd);
+            key
+        }
+        None => b"windmill".to_vec(),
+    };
+    let (encrypted_vcode, legacy) = match directory.bytes(&mut source, b"V_CODE2", b"DATA")? {
         Some(code) => (code, false),
-        None => match resource_bytes(bytes, b"V_CODE", b"DATA")? {
+        None => match directory.bytes(&mut source, b"V_CODE", b"DATA")? {
             Some(code) => (code, true),
             None => return Ok(None),
         },
     };
-    let vcode = decrypt_vcode(&encrypted_vcode, &key)?;
+    let vcode = decrypt_vcode(encrypted_vcode.into_owned(), &key)?;
     let seed = discover_archive_name_seed(
         (!legacy).then_some(vcode.as_slice()),
         legacy.then_some(vcode.as_slice()),
@@ -88,10 +100,9 @@ pub(crate) fn archive_name_seed_from_pe(bytes: &[u8]) -> RuntimeResult<Option<u3
     Ok(Some(seed.value))
 }
 
-fn decrypt_vcode(bytes: &[u8], key: &[u8]) -> RuntimeResult<Vec<u8>> {
+fn decrypt_vcode(mut output: Vec<u8>, key: &[u8]) -> RuntimeResult<Vec<u8>> {
     let cipher = BlowfishLE::new_from_slice(key)
         .map_err(|error| RuntimeError::Archive(format!("invalid PE resource key: {error}")))?;
-    let mut output = bytes.to_vec();
     if output.len() % 8 != 0 {
         return Err(RuntimeError::Archive(
             "V_CODE resource is not block aligned".to_string(),
@@ -106,49 +117,101 @@ fn decrypt_vcode(bytes: &[u8], key: &[u8]) -> RuntimeResult<Vec<u8>> {
     Ok(output)
 }
 
-fn resource_bytes(
-    data: &[u8],
-    type_name: &[u8],
-    item_name: &[u8],
-) -> RuntimeResult<Option<Vec<u8>>> {
-    let sections = parse_sections(data)?;
-    let resource_rva = resource_directory_rva(data)?;
-    let Some(resource_offset) = rva_to_offset(&sections, resource_rva) else {
-        return Ok(None);
-    };
-    let Some(type_directory) =
-        find_named_directory(data, resource_offset, resource_offset, type_name)?
-    else {
-        return Ok(None);
-    };
-    let Some(item_directory) =
-        find_named_directory(data, type_directory, resource_offset, item_name)?
-    else {
-        return Ok(None);
-    };
-    let Some(language_entry) = first_entry(data, item_directory, resource_offset)? else {
-        return Ok(None);
-    };
-    let data_entry = data
-        .get(language_entry..language_entry + 16)
-        .ok_or_else(|| RuntimeError::Archive("PE resource data entry is truncated".to_string()))?;
-    let data_rva = u32_at(data_entry, 0)?;
-    let length = usize::try_from(u32_at(data_entry, 4)?)
-        .map_err(|_| RuntimeError::Archive("PE resource length is too large".to_string()))?;
-    let Some(offset) = rva_to_offset(&sections, data_rva) else {
-        return Err(RuntimeError::Archive(
-            "PE resource points outside file sections".to_string(),
-        ));
-    };
-    let bytes = data
-        .get(
-            offset
-                ..offset.checked_add(length).ok_or_else(|| {
-                    RuntimeError::Archive("PE resource range overflows".to_string())
-                })?,
-        )
-        .ok_or_else(|| RuntimeError::Archive("PE resource payload is truncated".to_string()))?;
-    Ok(Some(bytes.to_vec()))
+enum PeSource<'a> {
+    Bytes(&'a [u8]),
+    File { reader: BufReader<File>, path: &'a Path, length: u64, position: u64 },
+}
+
+impl<'a> PeSource<'a> {
+    fn read(&mut self, offset: usize, length: usize, truncated: &'static str) -> RuntimeResult<Cow<'a, [u8]>> {
+        let truncated = || RuntimeError::Archive(truncated.into());
+        let end = offset.checked_add(length).ok_or_else(truncated)?;
+        match self {
+            Self::Bytes(bytes) => bytes.get(offset..end).map(Cow::Borrowed).ok_or_else(truncated),
+            Self::File { reader, path, length: file_length, position } => {
+                if end as u64 > *file_length { return Err(truncated()); }
+                let offset = offset as u64;
+                let io = |source| RuntimeError::Io { path: path.to_path_buf(), source };
+                match (i64::try_from(offset), i64::try_from(*position)) {
+                    (Ok(target), Ok(current)) => reader.seek_relative(target - current).map_err(io)?,
+                    _ => { reader.seek(SeekFrom::Start(offset)).map_err(io)?; }
+                }
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(length)
+                    .map_err(|_| RuntimeError::Archive("PE resource allocation failed".into()))?;
+                bytes.resize(length, 0);
+                reader.read_exact(&mut bytes).map_err(io)?;
+                *position = end as u64;
+                Ok(Cow::Owned(bytes))
+            }
+        }
+    }
+}
+
+struct ResourceDirectory {
+    sections: Vec<Section>,
+    base: usize,
+    types: Vec<ResourceDirectoryEntry>,
+}
+
+impl ResourceDirectory {
+    fn read(source: &mut PeSource<'_>) -> RuntimeResult<Option<Self>> {
+        if source.read(0, 2, "PE DOS signature is invalid")?.as_ref() != b"MZ" {
+            return Err(RuntimeError::Archive("PE DOS signature is invalid".into()));
+        }
+        let dos_offset = source.read(0x3c, 4, "PE header offset is truncated")?;
+        let pe_offset = u32_at(&dos_offset, 0)? as usize;
+        let coff_offset = pe_offset.checked_add(4)
+            .ok_or_else(|| RuntimeError::Archive("PE header offset is too large".into()))?;
+        if source.read(pe_offset, 4, "PE signature is invalid")?.as_ref() != b"PE\0\0" {
+            return Err(RuntimeError::Archive("PE signature is invalid".into()));
+        }
+        let coff = source.read(coff_offset, 20, "PE COFF header is truncated")?;
+        let optional = coff_offset.checked_add(20)
+            .ok_or_else(|| RuntimeError::Archive("PE COFF header offset overflows".into()))?;
+        let section_count = usize::from(u16_at(&coff, 2)?);
+        let section_offset = optional.checked_add(usize::from(u16_at(&coff, 16)?))
+            .ok_or_else(|| RuntimeError::Archive("PE section table is truncated".into()))?;
+        let sections = parse_section_table(&source.read(section_offset, section_count * 40, "PE section table is truncated")?)?;
+        let magic = source.read(optional, 2, "PE field is truncated")?;
+        let directory_offset = match u16_at(&magic, 0)? {
+            0x10b => 96,
+            0x20b => 112,
+            _ => return Err(RuntimeError::Archive("unsupported PE optional header".into())),
+        };
+        let resource_entry = optional.checked_add(directory_offset + 8 * 2)
+            .ok_or_else(|| RuntimeError::Archive("PE field is truncated".into()))?;
+        let rva = u32_at(&source.read(resource_entry, 4, "PE field is truncated")?, 0)?;
+        let Some(base) = rva_to_offset(&sections, rva) else { return Ok(None); };
+        let types = directory_entries(source, base)?;
+        Ok(Some(Self { sections, base, types }))
+    }
+
+    fn bytes<'a>(
+        &self, source: &mut PeSource<'a>, type_name: &[u8], item_name: &[u8],
+    ) -> RuntimeResult<Option<Cow<'a, [u8]>>> {
+        let Some(type_directory) = find_named_directory(source, &self.types, self.base, type_name)?
+            else { return Ok(None); };
+        let items = directory_entries(source, type_directory)?;
+        let Some(item_directory) = find_named_directory(source, &items, self.base, item_name)?
+            else { return Ok(None); };
+        let languages = directory_entries(source, item_directory)?;
+        let Some(entry) = languages.first() else { return Ok(None); };
+        if entry.offset & 0x8000_0000 != 0 {
+            return Err(RuntimeError::Archive("PE language resource unexpectedly references a directory".into()));
+        }
+        let entry_offset = self.base.checked_add(entry.offset as usize)
+            .ok_or_else(|| RuntimeError::Archive("PE resource data entry is truncated".into()))?;
+        let entry = source.read(entry_offset, 16, "PE resource data entry is truncated")?;
+        let data_rva = u32_at(&entry, 0)?;
+        let length = u32_at(&entry, 4)? as usize;
+        let offset = rva_to_offset(&self.sections, data_rva)
+            .ok_or_else(|| RuntimeError::Archive("PE resource points outside file sections".into()))?;
+        if offset.checked_add(length).is_none() {
+            return Err(RuntimeError::Archive("PE resource range overflows".into()));
+        }
+        source.read(offset, length, "PE resource payload is truncated").map(Some)
+    }
 }
 
 fn coff_header_offset(data: &[u8]) -> RuntimeResult<usize> {
@@ -213,7 +276,11 @@ pub(crate) fn parse_sections(data: &[u8]) -> RuntimeResult<Vec<Section>> {
         .checked_add(optional_length)
         .and_then(|start| data.get(start..start.checked_add(section_count * 40)?))
         .ok_or_else(|| RuntimeError::Archive("PE section table is truncated".to_string()))?;
-    section_table.chunks_exact(40).map(|section| {
+    parse_section_table(section_table)
+}
+
+fn parse_section_table(table: &[u8]) -> RuntimeResult<Vec<Section>> {
+    table.chunks_exact(40).map(|section| {
         Ok(Section {
             name: section[..8].try_into().unwrap(),
             virtual_size: u32_at(section, 8)?,
@@ -223,27 +290,6 @@ pub(crate) fn parse_sections(data: &[u8]) -> RuntimeResult<Vec<Section>> {
             characteristics: u32_at(section, 36)?,
         })
     }).collect()
-}
-
-fn resource_directory_rva(data: &[u8]) -> RuntimeResult<u32> {
-    let pe_offset = usize::try_from(u32_at(
-        data.get(0x3c..0x40)
-            .ok_or_else(|| RuntimeError::Archive("PE header offset is truncated".to_string()))?,
-        0,
-    )?)
-    .map_err(|_| RuntimeError::Archive("PE header offset is too large".to_string()))?;
-    let optional = pe_offset + 4 + 20;
-    let magic = u16_at(data, optional)?;
-    let directory_offset = match magic {
-        0x10b => 96,
-        0x20b => 112,
-        _ => {
-            return Err(RuntimeError::Archive(
-                "unsupported PE optional header".to_string(),
-            ));
-        }
-    };
-    u32_at(data, optional + directory_offset + 8 * 2)
 }
 
 fn rva_to_offset(sections: &[Section], rva: u32) -> Option<usize> {
@@ -260,90 +306,43 @@ fn rva_to_offset(sections: &[Section], rva: u32) -> Option<usize> {
 }
 
 fn find_named_directory(
-    data: &[u8],
-    directory: usize,
+    source: &mut PeSource<'_>,
+    entries: &[ResourceDirectoryEntry],
     resource_base: usize,
     wanted: &[u8],
 ) -> RuntimeResult<Option<usize>> {
-    for entry in directory_entries(data, directory)? {
-        if entry.name & 0x8000_0000 == 0 {
-            continue;
-        }
-        let name_offset = entry.name & 0x7fff_ffff;
-        let name = resource_base
-            .checked_add(name_offset as usize)
-            .ok_or_else(|| RuntimeError::Archive("PE resource name overflows".to_string()))?;
-        let length = usize::from(u16_at(data, name)?);
-        let bytes = data
-            .get(name + 2..name + 2 + length * 2)
-            .ok_or_else(|| RuntimeError::Archive("PE resource name is truncated".to_string()))?;
-        let mut decoded = Vec::with_capacity(length);
-        for pair in bytes.chunks_exact(2) {
-            let unit = u16::from_le_bytes([pair[0], pair[1]]);
-            if unit > 0x7f {
-                decoded.clear();
-                break;
-            }
-            decoded.push(unit as u8);
-        }
-        if decoded == wanted {
+    for entry in entries {
+        if entry.name & 0x8000_0000 == 0 { continue; }
+        let name_offset = (entry.name & 0x7fff_ffff) as usize;
+        let name = resource_base.checked_add(name_offset)
+            .ok_or_else(|| RuntimeError::Archive("PE resource name overflows".into()))?;
+        let length = usize::from(u16_at(&source.read(name, 2, "PE field is truncated")?, 0)?);
+        let start = name.checked_add(2)
+            .ok_or_else(|| RuntimeError::Archive("PE resource name is truncated".into()))?;
+        let bytes = source.read(start, length * 2, "PE resource name is truncated")?;
+        if length == wanted.len() && bytes.chunks_exact(2).zip(wanted)
+            .all(|(pair, &ascii)| pair == [ascii, 0])
+        {
             if entry.offset & 0x8000_0000 == 0 {
-                return Err(RuntimeError::Archive(
-                    "PE named resource does not reference a directory".to_string(),
-                ));
+                return Err(RuntimeError::Archive("PE named resource does not reference a directory".into()));
             }
-            let child = resource_base
-                .checked_add((entry.offset & 0x7fff_ffff) as usize)
-                .ok_or_else(|| {
-                    RuntimeError::Archive("PE resource directory overflows".to_string())
-                })?;
-            return Ok(Some(child));
+            return resource_base.checked_add((entry.offset & 0x7fff_ffff) as usize).map(Some)
+                .ok_or_else(|| RuntimeError::Archive("PE resource directory overflows".into()));
         }
     }
     Ok(None)
 }
 
-fn first_entry(
-    data: &[u8],
-    directory: usize,
-    resource_base: usize,
-) -> RuntimeResult<Option<usize>> {
-    let Some(entry) = directory_entries(data, directory)?.into_iter().next() else {
-        return Ok(None);
-    };
-    if entry.offset & 0x8000_0000 != 0 {
-        return Err(RuntimeError::Archive(
-            "PE language resource unexpectedly references a directory".to_string(),
-        ));
-    }
-    Ok(Some(resource_base + (entry.offset & 0x7fff_ffff) as usize))
-}
-
-fn directory_entries(data: &[u8], directory: usize) -> RuntimeResult<Vec<ResourceDirectoryEntry>> {
-    let header = data
-        .get(directory..directory + 16)
-        .ok_or_else(|| RuntimeError::Archive("PE resource directory is truncated".to_string()))?;
-    let named = usize::from(u16_at(header, 12)?);
-    let ids = usize::from(u16_at(header, 14)?);
-    let count = named
-        .checked_add(ids)
-        .ok_or_else(|| RuntimeError::Archive("PE resource entry count overflows".to_string()))?;
-    let entries = data
-        .get(directory + 16..directory + 16 + count * 8)
-        .ok_or_else(|| RuntimeError::Archive("PE resource entries are truncated".to_string()))?;
-    entries
-        .chunks_exact(8)
-        .map(|entry| {
-            Ok(ResourceDirectoryEntry {
-                name: u32::from_le_bytes(entry[..4].try_into().map_err(|_| {
-                    RuntimeError::Archive("PE resource name field is invalid".to_string())
-                })?),
-                offset: u32::from_le_bytes(entry[4..8].try_into().map_err(|_| {
-                    RuntimeError::Archive("PE resource offset field is invalid".to_string())
-                })?),
-            })
-        })
-        .collect()
+fn directory_entries(source: &mut PeSource<'_>, directory: usize) -> RuntimeResult<Vec<ResourceDirectoryEntry>> {
+    let header = source.read(directory, 16, "PE resource directory is truncated")?;
+    let count = usize::from(u16_at(&header, 12)?) + usize::from(u16_at(&header, 14)?);
+    let start = directory.checked_add(16)
+        .ok_or_else(|| RuntimeError::Archive("PE resource entries are truncated".into()))?;
+    let entries = source.read(start, count * 8, "PE resource entries are truncated")?;
+    entries.chunks_exact(8).map(|entry| Ok(ResourceDirectoryEntry {
+        name: u32_at(entry, 0)?,
+        offset: u32_at(entry, 4)?,
+    })).collect()
 }
 
 fn u16_at(data: &[u8], offset: usize) -> RuntimeResult<u16> {
@@ -363,6 +362,67 @@ fn u32_at(data: &[u8], offset: usize) -> RuntimeResult<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blowfish::cipher::BlockEncrypt;
+
+    #[test]
+    fn bounded_archive_seed_reads_match_pe_bytes() {
+        fn dword(data: &mut [u8], offset: usize, value: u32) {
+            data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+
+        const OPTIONAL: usize = 0x58;
+        const RESOURCE: usize = 0x400;
+        const RAW_DATA: usize = 0x800;
+        let mut bytes = vec![0; RAW_DATA + 16];
+        bytes[..2].copy_from_slice(b"MZ");
+        dword(&mut bytes, 0x3c, 0x40);
+        bytes[0x40..0x44].copy_from_slice(b"PE\0\0");
+        bytes[0x46] = 2;
+        bytes[0x54] = 0xe0;
+        bytes[OPTIONAL..OPTIONAL + 2].copy_from_slice(&0x10b_u16.to_le_bytes());
+        dword(&mut bytes, OPTIONAL + 112, 0x1000);
+        let mut section = OPTIONAL + 0xe0;
+        for (raw, rva) in [(RESOURCE, 0x1000), (RAW_DATA, 0x2000)] {
+            dword(&mut bytes, section + 8, 0x200);
+            dword(&mut bytes, section + 12, rva);
+            dword(&mut bytes, section + 16, 0x200);
+            dword(&mut bytes, section + 20, raw as u32);
+            section += 40;
+        }
+        let resource = &mut bytes[RESOURCE..RAW_DATA];
+        resource[12] = 1;
+        dword(resource, 16, 0x8000_0080);
+        dword(resource, 20, 0x8000_0020);
+        resource[0x20 + 12] = 1;
+        dword(resource, 0x30, 0x8000_00a0);
+        dword(resource, 0x34, 0x8000_0040);
+        resource[0x40 + 14] = 1;
+        dword(resource, 0x50, 0x411);
+        dword(resource, 0x54, 0x60);
+        dword(resource, 0x60, 0x2000);
+        dword(resource, 0x64, 16);
+        for (offset, name) in [(0x80, b"V_CODE2".as_slice()), (0xa0, b"DATA".as_slice())] {
+            resource[offset] = name.len() as u8;
+            for (index, &byte) in name.iter().enumerate() {
+                resource[offset + 2 + index * 2] = byte;
+            }
+        }
+        let clear = b"cs2 V_CODE";
+        bytes[RAW_DATA..RAW_DATA + clear.len()].copy_from_slice(clear);
+        let cipher = BlowfishLE::new_from_slice(b"windmill").unwrap();
+        for block in bytes[RAW_DATA..].chunks_exact_mut(8) {
+            cipher.encrypt_block(block.into());
+        }
+        let expected = discover_archive_name_seed(Some(clear), None, None).unwrap().value;
+        assert_eq!(archive_name_seed_from_pe(&bytes).unwrap(), Some(expected));
+
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("cs2-pe-seed-{}-{stamp}.exe", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        let result = archive_name_seed(&path);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(result.unwrap(), Some(expected));
+    }
 
     #[test]
     fn decrypts_archive_name_seeds_from_local_runtime_resources() {
@@ -394,6 +454,7 @@ mod tests {
             let path = root.join(relative);
             if path.is_file() {
                 assert_eq!(archive_name_seed(&path).unwrap(), Some(expected));
+                assert_eq!(archive_name_seed_from_pe(&std::fs::read(path).unwrap()).unwrap(), Some(expected));
             }
         }
     }

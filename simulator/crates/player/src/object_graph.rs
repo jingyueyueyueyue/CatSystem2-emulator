@@ -3,6 +3,7 @@
 //! the portable receiver; no task is fabricated and no original null factory
 //! profile changes. Preparation constructs an independent replacement graph.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 use anyhow::Context;
 use cs2_runtime::graph_serde::{Deserialize, Serialize};
 use cs2_renderer::{Canvas, RgbaFrame};
@@ -49,6 +50,8 @@ struct HostContinuation {
     loaded: Option<(String, String, usize, String)>, sequence_mode: u32,
     #[serde(default)]
     compatibility: Option<wire::GraphCompatibilityIdentity>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    image_loads: BTreeMap<u32, crate::image_manager::PendingImageSnapshot>,
 }
 
 struct PreparedGraph {
@@ -57,6 +60,7 @@ struct PreparedGraph {
     values: Vec<u32>, nodes: BTreeMap<u32, SceneNode>,
     images: BTreeMap<u32, RgbaFrame>, resources: BTreeMap<u32, DesktopImageResource>,
     resource_layers: crate::image_manager::PreparedResourceLayers,
+    image_loads: crate::image_manager::PreparedImageLoads,
     image_lists: crate::list_native::PreparedImageLists,
     canvas: Canvas, graphics: Canvas,
     data: crate::cst_state::PreparedScriptDataObjects,
@@ -99,8 +103,11 @@ impl HeadlessPlayer {
         if self.data_services.emote.has_pending_loads() {
             anyhow::bail!("host graph is waiting for asynchronous E-mote material preparation");
         }
-        if self.data_services.image_manager.has_pending_image_loads() {
-            anyhow::bail!("cannot capture an object graph while image material preparation is pending");
+        if self.data_services.save_writes.has_pending() {
+            anyhow::bail!("cannot capture an object graph while a native save write is pending");
+        }
+        if !self.data_services.backlog_imports.is_empty() {
+            anyhow::bail!("cannot capture an object graph while native history import is pending");
         }
         let unsupported = self.object_graph_unsupported_task_families();
         if !unsupported.is_empty() {
@@ -131,7 +138,7 @@ impl HeadlessPlayer {
         if opaque != 0 {
             anyhow::bail!("host graph has {opaque} unsupported standalone objects (file/preload/Effekseer/model/model-state-tree)");
         }
-        if self.fes.is_some() || self.cst.is_some() || !self.cst_images.is_empty()
+        if self.cst.is_some() || !self.cst_images.is_empty()
             || self.image_frame.is_some()
             || !self.motion_controllers.is_empty() || !self.motion_snapshots.is_empty()
             || !self.movie_playbacks.is_empty() || !self.movie_resources.is_empty()
@@ -190,7 +197,7 @@ impl HeadlessPlayer {
         let records = tasks.records.iter().map(|(&id, r)| Ok((id, TaskRecordSnapshot {
             kind: r.kind, clock: r.clock.clone(), deletion: r.deletion,
             ordinary: r.ordinary.as_ref().map(|task| task.execution_snapshot()).transpose()?,
-            queued: r.queued.iter().copied().collect(), context: r.context.clone(), had_vm: r.had_vm,
+            queued: r.queued.iter().copied().collect(), context: r.context.to_vec(), had_vm: r.had_vm,
             property: r.property, external: r.external.as_ref().map(&mut reference).transpose()?,
             language: r.language_notifications.clone(), shared_area: r.shared_area, registered: r.registered,
         }))).collect::<anyhow::Result<BTreeMap<_, _>>>()?;
@@ -208,6 +215,7 @@ impl HeadlessPlayer {
             loaded: self.loaded.as_ref().map(|entry| (entry.name.clone(), entry.kind.clone(), entry.byte_length, entry.detail.clone())),
             sequence_mode: self.data_services.ordinary.sequence_name_mode,
             compatibility: self.graph_compatibility_identity()?,
+            image_loads: self.data_services.image_manager.pending_image_snapshots(&programs, &self.data_services.ordinary)?,
         };
         let saved = ObjectGraphSnapshot {
             version: 4, pe_sha256: self.graph_pe_sha().to_owned(), root: self.current_task_id,
@@ -229,12 +237,12 @@ impl HeadlessPlayer {
             wrapper_owners: self.data_services.image_wrapper_owners.clone(),
             image_control: self.data_services.image_control_values.clone(),
             image_export: self.image_export_state_snapshot()?,
-            image_resources: self.image_resources.iter().map(|(&id, r)| (id, ImageResourceSnapshot {
+            image_resources: self.image_resources.iter().map(|(&id, r)| Ok((id, ImageResourceSnapshot {
                 image: capture_frame(&r.image), owner: r.owner, references: r.references,
                 has_source_layer: r.has_source_layer, updated: r.updated, uses_alpha: r.uses_alpha,
                 auxiliary: r.auxiliary, attributes: r.attributes.clone(),
-                source_layers: self.data_services.image_manager.resource_layers_snapshot(id),
-            })).collect(),
+                source_layers: self.data_services.image_manager.resource_layers_snapshot(id)?,
+            }))).collect::<anyhow::Result<_>>()?,
             message_defaults: self.data_services.messages.defaults.clone(),
             image_lists: self.image_list_state_snapshot()?,
             back_buffer: capture_canvas(&self.canvas)?, graphics_canvas: capture_canvas(&self.graphics_canvas)?,
@@ -298,7 +306,7 @@ impl HeadlessPlayer {
         { anyhow::bail!("host graph has invalid external/configuration sizes"); }
         let (host_bytes, fes_bytes) = Self::decode_fes_graph_host(&saved.host_continuation)
             .context("decode host graph envelope")?;
-        let host: HostContinuation = wire::decode_component(&host_bytes)
+        let mut host: HostContinuation = wire::decode_component(&host_bytes)
             .context("decode host graph continuation")?;
         validate_host(&host, &saved)?;
         if saved.pe_sha256.is_empty() || saved.pe_sha256 != self.graph_pe_sha() {
@@ -336,7 +344,7 @@ impl HeadlessPlayer {
             tasks.records.insert(id, Record {
                 kind: r.kind, clock: r.clock.clone(), deletion: r.deletion,
                 ordinary: r.ordinary.as_ref().map(|metadata| metadata.restore(ordinary_vm)).transpose()?,
-                active: false, queued: r.queued.clone().into(), context: r.context.clone(), had_vm: r.had_vm,
+                active: false, queued: r.queued.clone().into(), context: Arc::from(r.context.as_slice()), had_vm: r.had_vm,
                 property: r.property, external: external[&id].clone(), language_notifications: r.language.clone(),
                 loading: None, shared_area: r.shared_area, message_owner: None, registered: r.registered,
             });
@@ -398,6 +406,17 @@ impl HeadlessPlayer {
             .chain(image_lists.object_handles());
         let allocator = Self::prepare_object_allocator_restore(saved.allocator, &saved.programs, identities, &saved.data.raw_blocks)?;
         let data = Self::prepare_script_data_objects_restore(&saved.data)?;
+        let image_loads = self.data_services.image_manager.prepare_pending_image_restore(
+            std::mem::take(&mut host.image_loads),
+            |owner, native, pc| {
+                let vm = if owner == saved.root && root_vm.is_some() {
+                    root_vm.as_ref()
+                } else {
+                    programs.get(&owner).or_else(|| tasks.records.get(&owner)?.ordinary.as_ref()?.vm.as_ref())
+                };
+                vm.and_then(|vm| vm.retry_native_position(native)) == Some(pc)
+            }, &data, &self.save_root,
+        )?;
         let backlogs = Self::prepare_backlog_restore(&saved.backlogs)?;
         let input = Self::prepare_input_sampling_state_restore(&saved.input, saved.state.clock.frame,
             &saved.records.iter().map(|(&id, record)| (id, record.kind)).collect())?;
@@ -414,7 +433,7 @@ impl HeadlessPlayer {
         fes_tasks.validate_projection_links(image_lists.checkpoint_lists(), &tasks.checkpoint_task_kinds())?;
         fes_tasks.validate_image_source_links(&image_lists)?;
         Ok(PreparedGraph { saved, host, tasks, root_vm, attached_vms: programs, values, nodes,
-            images, resources, resource_layers, image_lists, canvas, graphics, data, backlogs, input, allocator, export, fes_tasks })
+            images, resources, resource_layers, image_loads, image_lists, canvas, graphics, data, backlogs, input, allocator, export, fes_tasks })
     }
 
     /// No resource reads, VM execution, fallible validation, callbacks or new
@@ -423,12 +442,14 @@ impl HeadlessPlayer {
         // All restore entry points invalidate only after successful preparation.
         self.invalidate_host_scene_render_jobs();
         let PreparedGraph { saved, host, tasks, root_vm, attached_vms, values, nodes,
-            images, resources, resource_layers, image_lists, canvas, graphics, data, backlogs, input, allocator, export, fes_tasks } = prepared;
+            images, resources, resource_layers, image_loads, image_lists, canvas, graphics, data, backlogs, input, allocator, export, fes_tasks } = prepared;
         self.commit_object_allocator_restore(allocator);
         self.data_services.tasks = tasks;
         self.vm = root_vm; self.task_vms = attached_vms;
         self.current_task_id = saved.root; self.next_task_id = saved.next_task_id;
-        self.task_parents = saved.parents; self.scene_nodes = nodes; self.shared_values = values;
+        self.task_parents = super::TaskParentLinks::from_parents(saved.parents);
+        self.scene_nodes = nodes;
+        self.shared_values = values;
         self.external_size = saved.external_size; self.configured_shared_slots = saved.configured_shared_slots;
         self.state = saved.state;
         self.data_services.top_clock.requested = saved.top_clock[0];
@@ -438,6 +459,7 @@ impl HeadlessPlayer {
         self.data_services.ordinary.sequence_name_mode = host.sequence_mode;
         self.image_handles = images; self.image_resources = resources;
         self.data_services.image_manager.install_resource_layers_restore(resource_layers);
+        self.data_services.image_manager.install_pending_image_restore(image_loads);
         self.install_image_list_state_restore(image_lists);
         let physical_fes = self.commit_fes_task_state(fes_tasks);
         self.data_services.image_wrapper_pixels = saved.wrapper_pixels;
@@ -594,6 +616,56 @@ mod tests {
         }
         bytes[0x200] = 0xc3;
         bytes
+    }
+
+    #[test]
+    fn graph_resumes_pending_static_image_with_the_original_evaluated_name() -> anyhow::Result<()> {
+        let scratch = TempDir::new();
+        std::fs::write(scratch.0.join("cs2_open.exe"), synthetic_graph_pe())?;
+        std::fs::create_dir(scratch.0.join("image"))?;
+        std::fs::write(scratch.0.join("startup.xml"), b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><document><INT><int00><name>image</name><int>image.int</int><ext>hg2</ext><dir>image</dir></int00></INT></document>")?;
+        let pixels = RgbaFrame::from_rgba8(1, 1, vec![20, 50, 80, 255])?;
+        std::fs::write(scratch.0.join("image/sample.hg2"), pixels.encode_hg2()?)?;
+        let mut player = synthetic_graph_player(&scratch.0)?;
+        player.enable_host_async_images();
+        let mut code = Vec::new();
+        for (opcode, operands) in [(0x25, &[0u32][..]), (0x2b, &[460, 4][..])] {
+            code.push(opcode);
+            for &value in operands {
+                let operand = cs2_script::Operand::immediate(value);
+                code.push(operand.flags.bits());
+                code.extend_from_slice(&operand.payload.to_le_bytes());
+            }
+        }
+        code.push(0x3b);
+        let data = b"sample.hg2\0\0\0".to_vec();
+        let vm = Vm::from_program(KcsProgram::from_code(&code, data, 64)?)?;
+        let owner = player.current_task_id;
+        player.data_services.tasks.set_factory_external(vm.external_binding());
+        player.data_services.tasks.register_external_task(owner, 0, &player.data_services.language.languages)?;
+        player.vm = Some(vm);
+        assert!(!player.advance_host_frame_with_retries(1000)?);
+        assert!(player.image_handles.is_empty());
+        player.vm.as_mut().expect("suspended root VM").write(0, b"missing.hg2\0")?;
+        let snapshot = player.capture_object_graph()?;
+        let (host_bytes, _) = HeadlessPlayer::decode_fes_graph_host(&snapshot.host_continuation)?;
+        let host: HostContinuation = wire::decode_component(&host_bytes)?;
+        assert!(host.image_loads.contains_key(&owner));
+
+        let mut restored = synthetic_graph_player(&scratch.0)?;
+        restored.restore_object_graph_bytes(&snapshot.encode()?)?;
+        let frame = restored.state.clock.frame;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !restored.advance_host_frame_with_retries(1000)? {
+            assert!(std::time::Instant::now() < deadline, "restored image request did not complete");
+            assert_eq!(restored.state.clock.frame, frame);
+            assert!(restored.image_handles.is_empty());
+            std::thread::yield_now();
+        }
+        let mut images = restored.image_handles.values();
+        assert_eq!(images.next().expect("restored native wrapper").pixels(), pixels.pixels());
+        assert!(images.next().is_none());
+        Ok(())
     }
 
     #[test]
@@ -829,7 +901,7 @@ fn restore_node(n: &SceneNodeSnapshot) -> anyhow::Result<SceneNode> {
         size: n.size_bits.map(f32::from_bits), position: n.position_bits.map(f32::from_bits), scale: n.scale_bits.map(f32::from_bits),
         color: n.color, overlay_color: n.overlay_color, visible: n.visible, initialized: n.initialized,
         fes_block_name: n.fes_block_name.clone(), fes_object_prefix: n.fes_object_prefix.clone(),
-        fes_bank: n.fes_bank, fes_parameters: n.fes_parameters.as_slice().try_into()? })
+        fes_bank: n.fes_bank, fes_parameters: Arc::new(n.fes_parameters.as_slice().try_into()?) })
 }
 fn capture_frame(frame: &RgbaFrame) -> ImageFrameSnapshot {
     crate::image_manager::capture_frame(frame)

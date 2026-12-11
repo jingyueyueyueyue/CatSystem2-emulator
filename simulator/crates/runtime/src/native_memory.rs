@@ -29,18 +29,17 @@ pub fn native_copy_memory(
     let block = match mode {
         NativeMemoryCopyMode::Mmx if length % 8 == 0 => 8,
         NativeMemoryCopyMode::Mmx | NativeMemoryCopyMode::Dword if length % 4 == 0 => 4,
-        _ => {
-            let bytes = vm.read(source, length)?;
-            return vm.write(destination, &bytes);
-        }
+        _ => return vm.copy_snapshot(destination, source, length),
     };
+    let mut scratch = [0; 8];
+    let bytes = &mut scratch[..block];
     for offset in (0..length).step_by(block) {
         let source = offset_address(source, offset)?;
         let destination = offset_address(destination, offset)?;
         // Snapshot one block, not the whole source. Forward overlap may
         // change bytes subsequently read by the next block.
-        let bytes = vm.read(source, block)?;
-        vm.write(destination, &bytes)?;
+        vm.read_into(source, bytes)?;
+        vm.write(destination, bytes)?;
     }
     Ok(())
 }
@@ -71,14 +70,13 @@ pub fn native_copy_between_vms(
     let block = match mode {
         NativeMemoryCopyMode::Mmx if shared && length % 8 == 0 => 8,
         NativeMemoryCopyMode::Mmx | NativeMemoryCopyMode::Dword if shared && length % 4 == 0 => 4,
-        _ => {
-            let bytes = source_vm.read(source, length)?;
-            return destination_vm.write(destination, &bytes);
-        }
+        _ => return destination_vm.copy_snapshot_from(destination, source_vm, source, length),
     };
+    let mut scratch = [0; 8];
+    let bytes = &mut scratch[..block];
     for offset in (0..length).step_by(block) {
-        let bytes = source_vm.read(offset_address(source, offset)?, block)?;
-        destination_vm.write(offset_address(destination, offset)?, &bytes)?;
+        source_vm.read_into(offset_address(source, offset)?, bytes)?;
+        destination_vm.write(offset_address(destination, offset)?, bytes)?;
     }
     Ok(())
 }
@@ -154,5 +152,19 @@ mod tests {
             source.read(0x8000_0004, 16).unwrap(),
             [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3]
         );
+        let original: Vec<_> = (0u8..24).collect();
+        for mode in [NativeMemoryCopyMode::Crt, NativeMemoryCopyMode::Dword, NativeMemoryCopyMode::Mmx] {
+            destination.write(0x8000_0000, &original).unwrap();
+            // A partial native word uses the whole-source snapshot fallback.
+            native_copy_between_vms(&mut destination, 0x8000_0004, &source, 0x8000_0000, 11, mode).unwrap();
+            assert_eq!(source.read(0x8000_0004, 11).unwrap(), original[..11]);
+        }
+        destination.write(0x8000_0000, &original).unwrap();
+        assert_eq!(native_copy_between_vms(&mut destination, 0x8000_0014, &source, 0x8000_0000, 8,
+            NativeMemoryCopyMode::Crt), Err(ScriptError::MemoryOutOfBounds { address: 0x8000_0014, length: 8 }));
+        assert_eq!(source.read(0x8000_0000, original.len()).unwrap(), original);
+        assert!(native_copy_between_vms(&mut destination, 0x8000_0014, &source, 0x8000_0000, 8,
+            NativeMemoryCopyMode::Dword).is_err());
+        assert_eq!(source.read(0x8000_0014, 4).unwrap(), [0, 1, 2, 3]);
     }
 }

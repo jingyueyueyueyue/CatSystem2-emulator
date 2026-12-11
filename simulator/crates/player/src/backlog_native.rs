@@ -1,14 +1,118 @@
 //! Typed backlog natives and ordered CST history import. This module owns no
 //! CST registrations or shared strings; it borrows those existing services.
-use cs2_runtime::{resource_router::ResourceMode, backlog::{Backlog, SegmentEncoding, Settings}};
+use std::sync::{Arc, Mutex, Weak};
+use cs2_runtime::{ResourceCandidate, ResourceIndex, resource_router::{GameLanguage, ResourceMode},
+    backlog::{Backlog, SegmentEncoding, Settings}};
 use cs2_script::{CstDocument, NativeReturn, Result, Vm};
 use super::{LoggingHost, LogicEvent, ScriptTextEncoding, cp932_to_utf8,
     expand_kcs_format, native_state_error, read_u32, trim_nul};
 use super::cst_context_native::{decode_cst_dialogue, repair_routed_scene_text};
+use super::resource_preload::{ResourceStamp, SourcedResource};
+use super::resource_workers::{self, Priority};
 use super::string_native::expand_shared_strings;
 
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ITEMS: usize = 1_000_000;
+const HISTORY_BATCH: usize = 4;
+const MAX_PREPARED_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PREPARED_PAYLOAD: usize = 4 * 1024 * 1024;
+
+pub(super) struct BacklogImport {
+    index: u32,
+    arguments: Vec<u8>,
+    handle: u32,
+    history: Vec<(Vec<u8>, u32)>,
+    cursor: usize,
+    sound: Vec<u8>,
+    continuous: Vec<u8>,
+    language: Option<Vec<u8>>,
+    is_continuous: i32,
+    imported: usize,
+    batch: Option<Arc<PreparedBatch>>,
+}
+
+type PreparedBatch = Mutex<Option<Vec<Option<PreparedScene>>>>;
+
+struct PrepareBatch {
+    resources: ResourceIndex,
+    names: Vec<Vec<u8>>,
+    result: Weak<PreparedBatch>,
+}
+
+pub(super) struct PreparedScene {
+    resource: SourcedResource,
+    stamp: ResourceStamp,
+    document: Option<CstDocument>,
+}
+
+impl PreparedScene {
+    pub(super) fn take(
+        batch: &mut [Option<Self>], candidate: &ResourceCandidate, cached: Option<&SourcedResource>,
+        metadata: Option<&std::fs::Metadata>,
+    ) -> Option<(SourcedResource, Option<CstDocument>)> {
+        let selected = batch.iter_mut().find(|scene| {
+            scene.as_ref().is_some_and(|scene| &scene.resource.source == candidate)
+        })?.take()?;
+        let current = match metadata {
+            Some(metadata) => ResourceStamp::observe_metadata(candidate, metadata),
+            None => ResourceStamp::observe(candidate),
+        };
+        if current.as_ref() != Some(&selected.stamp)
+            || cached.is_some_and(|cached| cached.bytes != selected.resource.bytes)
+        {
+            return None;
+        }
+        Some((selected.resource, selected.document))
+    }
+}
+
+fn prepare_history_batch(work: PrepareBatch) {
+    if work.result.strong_count() == 0 { return; }
+    let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut remaining = MAX_PREPARED_BYTES;
+        work.names.iter().filter_map(|name| {
+            if work.result.strong_count() == 0 { return None; }
+            let resources = &work.resources;
+            let name = ScriptTextEncoding::Cp932.decode(name);
+            let preferred = if resources.game_language() == GameLanguage::Japanese {
+                ResourceMode::ArchiveFirst
+            } else { ResourceMode::LooseFirst };
+            for name in resources.category_names(b"scene", &name).ok()? {
+                let obtain = |mode| resources.with_open_resource(&name, mode, |candidate, metadata, read| {
+                    if candidate.size > MAX_BYTES as u64 { return None; }
+                    let stamp = ResourceStamp::observe_metadata(candidate, metadata)?;
+                    let bytes = read(MAX_PREPARED_PAYLOAD).ok()??;
+                    Some((candidate.clone(), stamp, bytes))
+                });
+                let fetched = match obtain(preferred).ok()? {
+                    None if preferred != ResourceMode::LooseFirst => obtain(ResourceMode::LooseFirst).ok().flatten(),
+                    fetched => fetched,
+                };
+                let Some(fetched) = fetched else { continue; };
+                let (candidate, stamp, bytes) = fetched?;
+                if ResourceStamp::observe(&candidate).as_ref() != Some(&stamp) { return None; }
+                let expanded = bytes.get(12..16).and_then(|bytes| bytes.try_into().ok())
+                    .map(|bytes| u32::from_le_bytes(bytes) as usize);
+                let document = (expanded.is_some_and(|size| size <= MAX_PREPARED_PAYLOAD)
+                    && bytes.starts_with(b"CatScene")
+                    && super::cst_context_native::cst_outer_length_valid(&bytes))
+                    .then(|| CstDocument::parse(&bytes).ok()).flatten();
+                let resource = SourcedResource { source: candidate, bytes: Arc::new(bytes) };
+                let parsed_bytes = document.as_ref().map_or(0, |document| {
+                    document.records.capacity() * std::mem::size_of::<cs2_script::CstRecord>()
+                        + document.inputs.capacity() * std::mem::size_of::<std::ops::Range<usize>>()
+                        + document.records.iter().map(|record| record.text.capacity()).sum::<usize>()
+                });
+                remaining = remaining.checked_sub(resource.bytes.capacity() + parsed_bytes)?;
+                return Some(Some(PreparedScene { resource, stamp, document }));
+            }
+            None
+        }).collect()
+    })).unwrap_or_default();
+    if let Some(result) = work.result.upgrade() && let Ok(mut slot) = result.lock() {
+        *slot = Some(prepared);
+    }
+}
 
 impl LoggingHost<'_> {
     pub(super) fn backlog_native(&mut self, index: u32, args: &[u8], vm: &mut Vm) -> Result<NativeReturn> {
@@ -61,8 +165,19 @@ impl LoggingHost<'_> {
             return Ok(NativeReturn::Continue);
         }
         if matches!(index, 699 | 1034) {
+            let caller = self.execution.current_task_id;
+            if let Some(import) = self.data_services.backlog_imports.remove(&caller) {
+                if import.index != index || import.arguments != args {
+                    self.data_services.backlog_imports.insert(caller, import);
+                    return Err(native_state_error("backlog import continuation changed its invocation"));
+                }
+                return self.advance_backlog_import(caller, import);
+            }
             let context = read_u32(args, 4)?;
             if context == 0 { return Ok(NativeReturn::Continue); }
+            if self.data_services.backlog_imports.values().any(|import| import.handle == handle) {
+                return Ok(NativeReturn::Retry);
+            }
             self.storage.backlogs.get_mut(&handle)
                 .ok_or_else(|| native_state_error("history import invalid/wrong-type backlog"))?
                 .clear();
@@ -73,7 +188,11 @@ impl LoggingHost<'_> {
             let language = if index == 1034 {
                 Some(formatted(vm, read_u32(args, 16)?, 64)?)
             } else { None };
-            return self.import_backlog(handle, context, &sound, &continuous, language.as_deref());
+            let (history, cursor) = self.backlog_history(handle, context)?;
+            return self.advance_backlog_import(caller, BacklogImport {
+                index, arguments: args.to_vec(), handle, history, cursor, sound, continuous, language,
+                is_continuous: 0, imported: 0, batch: None,
+            });
         }
         if !self.storage.backlogs.contains_key(&handle) {
             return Err(native_state_error("invalid/wrong-type backlog handle"));
@@ -204,9 +323,7 @@ impl LoggingHost<'_> {
         matches
     }
 
-    fn import_backlog(
-        &mut self, handle: u32, context: u32, sound: &[u8], continuous: &[u8], language: Option<&[u8]>,
-    ) -> Result<NativeReturn> {
+    fn backlog_history(&self, handle: u32, context: u32) -> Result<(Vec<(Vec<u8>, u32)>, usize)> {
         let history = self.storage.cst_contexts.get(&context)
             .ok_or_else(|| native_state_error("history import invalid/wrong-type CST context"))?
             .history.iter().map(|entry| (trim_nul(&entry.name).to_vec(), entry.value))
@@ -224,13 +341,57 @@ impl LoggingHost<'_> {
             }
             if index == 0 && (count as i32) < limit as i32 { first = 0; }
         }
-        let mut is_continuous = 0i32;
-        let mut imported = 0usize;
-        for (history_index, (name, count)) in history.iter().enumerate().skip(first) {
-            let Some((resolved, resource)) = self.cst_resource_with_source(b"scene", name)? else { continue; };
+        Ok((history, first))
+    }
+
+    fn advance_backlog_import(&mut self, caller: u32, mut import: BacklogImport) -> Result<NativeReturn> {
+        if !self.storage.backlogs.contains_key(&import.handle) {
+            return Err(native_state_error("history import lost its backlog"));
+        }
+        if self.async_image_records() && import.cursor < import.history.len() {
+            let end = import.history.len().min(import.cursor + HISTORY_BATCH);
+            let mut prepared = if let Some(batch) = &import.batch {
+                batch.try_lock().ok().and_then(|mut batch| batch.take())
+            } else {
+                let batch = Arc::<PreparedBatch>::default();
+                let work = PrepareBatch {
+                    resources: self.resources.clone(),
+                    names: import.history[import.cursor..end].iter().map(|(name, _)| name.clone()).collect(),
+                    result: Arc::downgrade(&batch),
+                };
+                if resource_workers::submit(Priority::Demand, work, prepare_history_batch).is_ok() {
+                    import.batch = Some(batch);
+                    None
+                } else {
+                    // Admission can fail when the worker pool is unavailable.
+                    Some(Vec::new())
+                }
+            };
+            if let Some(prepared) = prepared.as_mut() {
+                import.batch = None;
+                self.append_backlog_history(&mut import, end, prepared)?;
+            }
+            if import.cursor < import.history.len() {
+                self.data_services.backlog_imports.insert(caller, import);
+                return Ok(NativeReturn::Retry);
+            }
+        } else {
+            let end = import.history.len();
+            self.append_backlog_history(&mut import, end, &mut [])?;
+        }
+        Ok(NativeReturn::Continue)
+    }
+
+    fn append_backlog_history(
+        &mut self, import: &mut BacklogImport, end: usize, prepared: &mut [Option<PreparedScene>],
+    ) -> Result<()> {
+        let BacklogImport { handle, history, cursor, sound, continuous, language, is_continuous, imported, .. } = import;
+        for history_index in *cursor..end {
+            let (name, count) = &history[history_index];
+            let Some((resolved, resource, prepared)) = self.cst_resource_with_prepared_document(b"scene", name, prepared)?
+            else { continue; };
             let bytes = &resource.bytes;
             if bytes.is_empty() { continue; }
-            let source_codec = self.cst_scene_encoding_override(&resource).unwrap_or(self.execution.text_encoding);
             // Both wrappers use the same temporary scene loader. After any
             // nonempty CST read it also attempts the adjacent language file,
             // even though no languages are registered into this scene.
@@ -256,18 +417,24 @@ impl LoggingHost<'_> {
                     continue;
                 }
             }
-            let mut document = CstDocument::parse(bytes)
-                .map_err(|_| native_state_error("backlog CST resource is malformed"))?;
+            let mut document = if let Some(document) = prepared {
+                document
+            } else {
+                CstDocument::parse(bytes)
+                    .map_err(|_| native_state_error("backlog CST resource is malformed"))?
+            };
+            let source_codec = self.cst_scene_encoding_override_with_document(&resource, Some(&document))
+                .unwrap_or(self.execution.text_encoding);
             repair_routed_scene_text(self.resources, &resource, &mut document);
             if *count as i32 <= 0 { continue; }
             let count = *count as usize;
-            imported = imported.checked_add(count).filter(|&count| count <= MAX_ITEMS)
+            *imported = imported.checked_add(count).filter(|&count| count <= MAX_ITEMS)
                 .ok_or_else(|| native_state_error("backlog import exceeds one million input segments"))?;
             for input in 0..count {
                 let mut text = Vec::new();
                 let mut speaker = Vec::new();
                 let mut mark = 0u32;
-                let mut space = u32::from(is_continuous == 0);
+                let mut space = u32::from(*is_continuous == 0);
                 let mut scratch = Vec::new();
                 if let Some(range) = document.inputs.get(input) {
                     for record in &document.records[range.clone()] {
@@ -306,10 +473,10 @@ impl LoggingHost<'_> {
                                         continue;
                                     }
                                 }
-                                is_continuous = self.backlog_continuous(continuous, &scratch, is_continuous)?;
+                                *is_continuous = self.backlog_continuous(continuous, &scratch, *is_continuous)?;
                             }
-                            2 => space = u32::from(is_continuous == 0),
-                            3 if is_continuous != 0 => space = 1,
+                            2 => space = u32::from(*is_continuous == 0),
+                            3 if *is_continuous != 0 => space = 1,
                             _ => {}
                         }
                     }
@@ -319,7 +486,8 @@ impl LoggingHost<'_> {
                 if text.len() >= 4096 || speaker.len() >= 256 {
                     return Err(native_state_error("backlog substituted text exceeds import buffers"));
                 }
-                let backlog = self.storage.backlogs.get_mut(&handle).unwrap();
+                let backlog = self.storage.backlogs.get_mut(handle)
+                    .ok_or_else(|| native_state_error("history import lost its backlog"))?;
                 let result = if language.is_some() {
                     backlog.append_utf8(name, input as u32, &speaker, &text, mark, space, history_index as u32)
                 } else {
@@ -331,7 +499,8 @@ impl LoggingHost<'_> {
                 )))?;
             }
         }
-        Ok(NativeReturn::Continue)
+        *cursor = end;
+        Ok(())
     }
 
     fn backlog_continuous(&mut self, configured: &[u8], command: &[u8], old: i32) -> Result<i32> {
@@ -364,20 +533,21 @@ impl LoggingHost<'_> {
             }
             return Ok(Some(if existence { Vec::new() } else { bytes.to_vec() }));
         }
-        let Some(found) = self.resources.resolve_mode_utf16(
-            &name.encode_utf16().collect::<Vec<_>>(), ResourceMode::LooseFirst,
-        ).map_err(|_| native_state_error("backlog resource routing failed"))? else { return Ok(None); };
-        let candidate = found.value;
-        if !existence && candidate.size > MAX_BYTES as u64 {
-            return Err(native_state_error("backlog resource exceeds 64 MiB"));
-        }
         // Zero-byte sounds are openable; no decoder or object is required.
-        let bytes = if existence {
-            self.resources.open_media_candidate(candidate, u64::MAX).map(|_| Vec::new())
-        } else { self.resources.read_candidate(candidate) }
-            .map_err(|_| native_state_error("backlog resource open/read failed"))?;
-        if !existence && bytes.len() > MAX_BYTES { return Err(native_state_error("backlog resource exceeds 64 MiB")); }
-        Ok(Some(bytes))
+        if existence {
+            return self.resources.open_routed_media(name, Some(ResourceMode::LooseFirst), u64::MAX)
+                .map_err(|_| native_state_error("backlog resource routing failed"))?
+                .map(|opened| opened.map(|_| Vec::new())
+                    .map_err(|_| native_state_error("backlog resource open/read failed")))
+                .transpose();
+        }
+        self.resources.with_open_resource(name, ResourceMode::LooseFirst, |candidate, _, read| {
+            if candidate.size > MAX_BYTES as u64 {
+                return Err(native_state_error("backlog resource exceeds 64 MiB"));
+            }
+            read(MAX_BYTES).ok().flatten()
+                .ok_or_else(|| native_state_error("backlog resource open/read failed"))
+        }).map_err(|_| native_state_error("backlog resource routing failed"))?.transpose()
     }
 
     fn backlog_skipped(&mut self, history: usize, reason: &str) {

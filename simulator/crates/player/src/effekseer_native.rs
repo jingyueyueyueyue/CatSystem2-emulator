@@ -15,31 +15,6 @@ use std::sync::Arc;
 #[derive(Default)]
 pub(super) struct EffekseerStore {
     pub(super) manager: Manager,
-    pending_pixels: EffekseerPixels,
-}
-
-/// Pixel accounting is diagnostic state. GPU draws return a tiny asynchronous
-/// receipt while retaining the complete frame on the device.
-#[derive(Default)]
-pub(super) struct EffekseerPixels {
-    ready: u64,
-    #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
-    pending: Vec<crate::gpu_raster::effekseer::PixelReceipt>,
-}
-impl EffekseerPixels {
-    pub(super) fn append(&mut self, other: Self) {
-        self.ready = self.ready.saturating_add(other.ready);
-        #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
-        self.pending.extend(other.pending);
-    }
-    fn take_ready(&mut self) -> u64 {
-        #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
-        self.pending.retain(|receipt| {
-            if let Some(value) = receipt.ready() { self.ready = self.ready.saturating_add(value); false }
-            else { true }
-        });
-        std::mem::take(&mut self.ready)
-    }
 }
 fn error(e: impl std::fmt::Display) -> ScriptError {
     super::native_state_error_owned(format!("type61 Effekseer: {e}"))
@@ -53,7 +28,6 @@ pub(super) fn supports(index: u32) -> bool {
 
 impl EffekseerStore {
     fn sync(&mut self, node: &SceneNode) -> std::result::Result<(), Error> {
-        self.settle_pixels();
         self.manager
             .set_transform(node.id, node.position, node.scale, node.color)
     }
@@ -65,8 +39,7 @@ impl EffekseerStore {
         let Some(draw) = self.capture_scene_task(node, [canvas.width(), canvas.height()])? else {
             return Ok(false);
         };
-        let count = draw.draw(canvas)?;
-        self.acknowledge_pixels(count);
+        draw.draw(canvas)?;
         Ok(true)
     }
     pub(super) fn capture_scene_task(&mut self, node: &SceneNode, size: [u32; 2])
@@ -80,28 +53,21 @@ impl EffekseerStore {
         let quads = self.manager.draw_task(node.id, size[0], size[1])?;
         Ok(Some(EffekseerDraw { quads }))
     }
-    pub(super) fn acknowledge_pixels(&mut self, count: EffekseerPixels) {
-        self.pending_pixels.append(count);
-        self.settle_pixels();
-    }
-    fn settle_pixels(&mut self) {
-        self.manager.submitted_pixels = self.manager.submitted_pixels.saturating_add(self.pending_pixels.take_ready());
-    }
 }
 
 /// Simulation advances on the logic thread; only immutable projected quads and
 /// Arc resource leases cross to the renderer.
 pub(super) struct EffekseerDraw { quads: Vec<Quad> }
 impl EffekseerDraw {
-    pub(super) fn draw(&self, canvas: &mut Canvas) -> std::result::Result<EffekseerPixels, Error> {
+    pub(super) fn draw(&self, canvas: &mut Canvas) -> std::result::Result<(), Error> {
         let count = (canvas.width() as usize).checked_mul(canvas.height() as usize)
             .filter(|&count| count <= 16 * 1024 * 1024).ok_or(Error::Capacity)?;
-        if count == 0 || self.quads.is_empty() { return Ok(EffekseerPixels::default()); }
+        if count == 0 || self.quads.is_empty() { return Ok(()); }
         #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
-        if let Some(receipt) = crate::gpu_raster::effekseer::draw(canvas, &self.quads) {
-            return Ok(EffekseerPixels { ready: 0, pending: vec![receipt] });
+        if crate::gpu_raster::effekseer::draw(canvas, &self.quads) {
+            return Ok(());
         }
-        Ok(EffekseerPixels { ready: raster(canvas, &self.quads)?, ..Default::default() })
+        raster(canvas, &self.quads)
     }
 }
 
@@ -618,7 +584,7 @@ fn sample(texture: Option<&Texture>, uv: [f32; 2], filter: i32, wrap: i32) -> [f
     })
 }
 
-fn raster(canvas: &mut Canvas, quads: &[Quad]) -> std::result::Result<u64, Error> {
+fn raster(canvas: &mut Canvas, quads: &[Quad]) -> std::result::Result<(), Error> {
     canvas.try_pixels().map_err(|_| Error::Host("could not read the completed device frame"))?;
     let w = canvas.width() as usize;
     let h = canvas.height() as usize;
@@ -628,7 +594,6 @@ fn raster(canvas: &mut Canvas, quads: &[Quad]) -> std::result::Result<u64, Error
         .ok_or(Error::Capacity)?;
     let mut depth = vec![1.0f32; count];
     let pixels = canvas.try_pixels_mut().map_err(|_| Error::Host("could not read the completed device frame"))?;
-    let mut written = 0u64;
     for q in quads {
         if q.vertices
             .iter()
@@ -721,12 +686,11 @@ fn raster(canvas: &mut Canvas, quads: &[Quad]) -> std::result::Result<u64, Error
                     if q.zwrite {
                         depth[pixel] = z;
                     }
-                    written += 1;
                 }
             }
         }
     }
-    Ok(written)
+    Ok(())
 }
 fn blend(dest: &mut [u8], s: [f32; 4], mode: i32) -> std::result::Result<(), Error> {
     let a = s[3] / 255.0;

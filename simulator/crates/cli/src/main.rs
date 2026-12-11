@@ -251,7 +251,7 @@ fn run_cli() -> Result<()> {
         "log" => {
             let path = required_path(&mut args, "log requires <game-directory>")?;
             let options = parse_run_options(args.collect(), 1)?;
-            let report = run_path_unchecked(path, &options, true)?;
+            let report = run_path_unchecked(path, &options, RunMode::Log)?;
             if options.json {
                 print_json(&report::headless_json(&report, "log"))?;
             } else {
@@ -464,12 +464,19 @@ fn scan_game(path: &Path) -> Result<GameScan> {
 }
 
 fn run_path(path: PathBuf, options: &RunOptions) -> Result<HeadlessReport> {
-    let report = run_path_unchecked(path, options, false)?;
+    let report = run_path_unchecked(path, options, RunMode::Regular)?;
     ensure_no_runtime_failures(&report)?;
     Ok(report)
 }
 
-fn run_path_unchecked(path: PathBuf, options: &RunOptions, preserve_failed_report: bool) -> Result<HeadlessReport> {
+enum RunMode {
+    Regular,
+    Log,
+    Smoke,
+}
+
+fn run_path_unchecked(path: PathBuf, options: &RunOptions, mode: RunMode) -> Result<HeadlessReport> {
+    let preserve_failed_report = matches!(mode, RunMode::Log);
     let progress_start = (preserve_failed_report
         && env::var_os("CS2_LOG_PROGRESS").as_deref() == Some(OsStr::new("1")))
         .then(Instant::now);
@@ -499,7 +506,10 @@ fn run_path_unchecked(path: PathBuf, options: &RunOptions, preserve_failed_repor
         player.queue_message(*message);
     }
     progress("run-frames");
-    let result = player.run_frames(options.frames, options.budget);
+    let result = match mode {
+        RunMode::Smoke => advance_smoke_frames(&mut player, options.frames, options.budget),
+        _ => player.run_frames(options.frames, options.budget),
+    };
     progress("collect-report");
     let report = player.try_report()?;
     progress("report-ready");
@@ -1361,12 +1371,29 @@ fn normalized_log_line(opened_prefix:&str,line:&str)->String {
     line.to_owned()
 }
 
+fn advance_smoke_frames(player: &mut HeadlessPlayer, frames: u64, budget: usize) -> Result<()> {
+    const MAX_SLICES_PER_FRAME: usize = 512;
+    for _ in 0..frames {
+        if player.quit_requested() { break; }
+        for _ in 0..MAX_SLICES_PER_FRAME {
+            player.run_frames(1, budget)?;
+            if !player.frame_in_progress() || player.quit_requested() { break; }
+        }
+        if player.frame_in_progress() { break; }
+    }
+    Ok(())
+}
+
 fn run_smoke(paths: Vec<PathBuf>, options: &RunOptions) -> Result<()> {
     let sample_count = paths.len();
     let mut failures = 0;
     let mut results = Vec::with_capacity(sample_count);
     for (index, path) in paths.iter().enumerate() {
-        match run_path(path.clone(), options) {
+        let result = run_path_unchecked(path.clone(), options, RunMode::Smoke).and_then(|report| {
+            ensure_no_runtime_failures(&report)?;
+            Ok(report)
+        });
+        match result {
             Ok(report) if report.frame_in_progress => {
                 failures += 1;
                 results.push(serde_json::json!({

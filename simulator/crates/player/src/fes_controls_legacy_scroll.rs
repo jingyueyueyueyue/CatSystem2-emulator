@@ -1,4 +1,4 @@
-use super::{Bank, Canvas, FrameMetadata, ImageDrawOptions, Kind, Point, Result, RgbaFrame};
+use super::{Bank, Canvas, FrameMetadata, ImageDrawOptions, Kind, Point, Rect, Result, RgbaFrame};
 use super::{checked_size, copy_scaled_bottom, decode_frame};
 use cs2_formats::hg::HgFrame;
 use cs2_runtime::graph_serde::{
@@ -6,6 +6,45 @@ use cs2_runtime::graph_serde::{
     de::{Error, SeqAccess, Visitor},
     ser::SerializeSeq,
 };
+
+#[derive(Default)]
+pub(super) struct Pixels {
+    // One decoded entry for each current rail, thumb, handle and arrow.
+    frames: [Option<(u32, RgbaFrame)>; 5],
+    composition: Option<([u32; 2], [Option<Part>; 5])>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Part {
+    id: u32,
+    bounds: Rect,
+}
+
+fn intersect(bounds: Rect, region: Rect) -> Option<Rect> {
+    let left = bounds.x.max(region.x);
+    let top = bounds.y.max(region.y);
+    let right = (i64::from(bounds.x) + i64::from(bounds.width))
+        .min(i64::from(region.x) + i64::from(region.width));
+    let bottom = (i64::from(bounds.y) + i64::from(bounds.height))
+        .min(i64::from(region.y) + i64::from(region.height));
+    (right > i64::from(left) && bottom > i64::from(top)).then(|| {
+        Rect::new(
+            left,
+            top,
+            (right - i64::from(left)) as u32,
+            (bottom - i64::from(top)) as u32,
+        )
+    })
+}
+
+fn union(a: Rect, b: Rect) -> Rect {
+    // Both inputs are clipped to the checked control size.
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+    let right = (a.x as u32 + a.width).max(b.x as u32 + b.width);
+    let bottom = (a.y as u32 + a.height).max(b.y as u32 + b.height);
+    Rect::new(x, y, right - x as u32, bottom - y as u32)
+}
 
 #[derive(Default)]
 pub(super) struct Buttons {
@@ -240,6 +279,7 @@ pub(super) fn prepare(object: &mut Bank) -> Result<()> {
     ];
     if size.contains(&0) {
         object.control_image = None;
+        object.scroll_pixels = Pixels::default();
         return Ok(());
     }
     checked_size(size)?;
@@ -261,52 +301,122 @@ pub(super) fn prepare(object: &mut Bank) -> Result<()> {
     object.scroll.travel = [0, track - length];
     set_position(object, object.scroll.position);
 
-    let mut canvas = Canvas::new(size[0], size[1])?;
     let enabled = object.applied_enabled.unwrap_or(object.enabled) != 0;
     let normal = |id, variant| frame(object, id + variant).or_else(|| frame(object, id));
-    let draw = |canvas: &mut Canvas, frame: &HgFrame| -> Result<()> {
-        let image = decode_frame(frame, &object.source_bytes)?;
-        canvas.draw_frame(
-            &image,
-            &ImageDrawOptions::new(Point::new(frame.offset[0], frame.offset[1])),
-        )?;
-        Ok(())
+    let native = |frame: &HgFrame| Part {
+        id: frame.id,
+        bounds: Rect::new(frame.offset[0], frame.offset[1], frame.width, frame.height),
     };
-    if let Some(rail) = frame(object, 0) {
-        draw(&mut canvas, rail)?;
-    }
     let knob_variant = object
         .buttons
         .frame_variant(object.buttons.primary[1], enabled);
-    // The 1000-series crops define the rail geometry. The 100-series
+    // The 1000-series crops define the track geometry. The 100-series
     // variants contain the corresponding artwork for the moving thumb.
-    if let Some(thumb) = normal(100, knob_variant) {
-        let image = decode_frame(thumb, &object.source_bytes)?;
+    let thumb = normal(100, knob_variant).map(|thumb| {
         let mut part_size = [thumb.width, thumb.height];
         part_size[axis] = length as u32;
         let mut offset = thumb.offset;
         offset[axis] = start + object.scroll.pixel;
-        offset[1] = size[1] as i32 - offset[1] - part_size[1] as i32;
-        copy_scaled_bottom(&mut canvas, &image, offset, part_size)?;
-    }
-    if let Some(handle) = normal(200, knob_variant) {
-        let image = decode_frame(handle, &object.source_bytes)?;
+        Part {
+            id: thumb.id,
+            bounds: Rect::new(offset[0], offset[1], part_size[0], part_size[1]),
+        }
+    });
+    let handle = normal(200, knob_variant).map(|handle| {
         let mut offset = handle.offset;
         offset[axis] = start + object.scroll.pixel + (length - dimensions(handle)[axis]) / 2;
-        canvas.draw_frame(
-            &image,
-            &ImageDrawOptions::new(Point::new(offset[0], offset[1])),
-        )?;
-    }
-    for (id, region) in [10, 20].into_iter().zip(object.buttons.arrows) {
-        if let Some(arrow) = normal(id, object.buttons.frame_variant(region, enabled)) {
-            draw(&mut canvas, arrow)?;
+        Part {
+            id: handle.id,
+            bounds: Rect::new(offset[0], offset[1], handle.width, handle.height),
+        }
+    });
+    let [first, last] = object.buttons.arrows;
+    let parts = [
+        frame(object, 0).map(native),
+        thumb,
+        handle,
+        normal(10, object.buttons.frame_variant(first, enabled)).map(native),
+        normal(20, object.buttons.frame_variant(last, enabled)).map(native),
+    ];
+    let full = Rect::new(0, 0, size[0], size[1]);
+    let previous = object
+        .scroll_pixels
+        .composition
+        .as_ref()
+        .filter(|(old_size, _)| *old_size == size)
+        .filter(|_| object.control_image.is_some());
+    let region = if let Some((_, previous)) = previous {
+        previous
+            .iter()
+            .zip(parts.iter())
+            .filter(|(old, next)| old != next)
+            .flat_map(|(old, next)| [*old, *next])
+            .flatten()
+            .filter_map(|part| intersect(part.bounds, full))
+            .reduce(union)
+    } else {
+        Some(full)
+    };
+    let mut canvas = region
+        .map(|region| Canvas::new(region.width, region.height))
+        .transpose()?;
+    let source = object.source.as_ref();
+    for (index, (part, cached)) in parts.iter().zip(&mut object.scroll_pixels.frames).enumerate() {
+        let Some(part) = part else {
+            continue;
+        };
+        let redraw = region.filter(|region| intersect(part.bounds, *region).is_some());
+        // Validate newly selected HG frames even when the control clips them out.
+        let already_checked = previous.is_some_and(|(_, previous)| {
+            previous[index].is_some_and(|old| old.id == part.id)
+        });
+        if redraw.is_none() && already_checked {
+            continue;
+        }
+        let uncached;
+        let image = if let Some((_, image)) = cached.as_ref().filter(|(id, _)| *id == part.id) {
+            image
+        } else {
+            let source = source
+                .and_then(|source| source.frames.iter().find(|frame| frame.id == part.id))
+                .ok_or_else(|| anyhow::anyhow!("legacy scroll frame disappeared"))?;
+            let image = decode_frame(source, &object.source_bytes)?;
+            if image.pixels().len() <= 512 * 1024 {
+                &cached.insert((part.id, image)).1
+            } else {
+                *cached = None;
+                uncached = image;
+                &uncached
+            }
+        };
+        if let (Some(region), Some(canvas)) = (redraw, &mut canvas) {
+            let x = part.bounds.x - region.x;
+            let y = part.bounds.y - region.y;
+            if index == 1 {
+                let bottom = region.height as i32 - y - part.bounds.height as i32;
+                copy_scaled_bottom(
+                    canvas,
+                    image,
+                    [x, bottom],
+                    [part.bounds.width, part.bounds.height],
+                )?;
+            } else {
+                canvas.draw_frame(image, &ImageDrawOptions::new(Point::new(x, y)))?;
+            }
         }
     }
-    object.control_image = Some(
-        RgbaFrame::from_rgba8(size[0], size[1], canvas.pixels().to_vec())?
-            .with_raw_metadata(FrameMetadata::raster([0; 2])),
-    );
+    if let (Some(region), Some(canvas)) = (region, canvas) {
+        if previous.is_some()
+            && let Some(output) = &mut object.control_image
+        {
+            output.replace_region_rgba_mut(region, canvas.pixels())?;
+        } else {
+            object.control_image = Some(
+                canvas.try_into_frame()?.with_raw_metadata(FrameMetadata::raster([0; 2])),
+            );
+        }
+    }
+    object.scroll_pixels.composition = Some((size, parts));
     Ok(())
 }
 
@@ -338,6 +448,7 @@ pub(super) fn regions(object: &Bank) -> [[i32; 4]; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cs2_formats::hg::HgFile;
     use cs2_runtime::object_graph::{decode_component, encode_component};
 
     #[test]
@@ -385,5 +496,77 @@ mod tests {
         assert_eq!(object.buttons.pressed, None);
         assert_eq!(object.scroll.position, 7);
         assert_eq!(object.scroll.pixel, 35);
+    }
+
+    #[test]
+    fn legacy_scroll_patches_match_full_horizontal_and_vertical_redraws() -> Result<()> {
+        for axis in 0..2 {
+            let orient = |long, short| if axis == 0 { [long, short] } else { [short, long] };
+            let size = orient(64u32, 6);
+            let offset = |long, short| if axis == 0 { [long, short] } else { [short, long] };
+            let mut object = Bank::new(Kind::Scroll);
+            object.rectangle = [0, 0, size[0] as i32, size[1] as i32];
+            object.enabled = 1;
+            object.scroll.set_range([0, 100], 20);
+            let mut frames = Vec::new();
+            for (index, (id, [width, height], offset, pixel)) in [
+                (0, size, [0, 0], [44, 88, 120, 255]),
+                (100, orient(8, 6), offset(0, -1), [12, 19, 225, 120]),
+                (200, orient(4, 3), offset(0, 2), [190, 45, 40, 210]),
+                (10, orient(12, 6), offset(19, 0), [188, 89, 61, 110]),
+                (20, orient(6, 6), offset(58, 0), [45, 252, 68, 200]),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                frames.push(HgFrame {
+                    id,
+                    width,
+                    height,
+                    bit_depth: 32,
+                    offset,
+                    canvas_size: size,
+                    is_transparent: 1,
+                    base: [0; 2],
+                    frame_offset: 0,
+                    tags: Vec::new(),
+                    image: None,
+                    encoded_image: None,
+                    attributes: Vec::new(),
+                });
+                let pixels = pixel.repeat((width * height) as usize);
+                object.scroll_pixels.frames[index] =
+                    Some((id, RgbaFrame::from_rgba8(width, height, pixels)?));
+            }
+            let mut invalid_arrow = frames[3].clone();
+            invalid_arrow.id = 12;
+            invalid_arrow.bit_depth = 24;
+            invalid_arrow.offset = [64, 64];
+            frames.push(invalid_arrow);
+            object.source = Some(HgFile {
+                signature: *b"HG-3",
+                header_size: 12,
+                version: 0x300,
+                frames,
+            });
+
+            object.scroll.position = 15;
+            prepare(&mut object)?;
+            object.scroll.position = 25;
+            prepare(&mut object)?;
+            let patched = object.control_image.clone().unwrap();
+            let (_, patch) = patched.pixel_patch().expect("moved thumb updates a region");
+            assert!([patch.width, patch.height][axis] < size[axis]);
+            object.scroll_pixels.composition = None;
+            prepare(&mut object)?;
+            assert_eq!(patched.pixels(), object.control_image.as_ref().unwrap().pixels());
+
+            object.buttons.arrows[0] = Some(7);
+            object.buttons.focus(7, true);
+            let error = prepare(&mut object).unwrap_err();
+            assert!(error.to_string().contains("native 32-bit HG-3 frame"));
+            assert_eq!(patched.pixels(), object.control_image.as_ref().unwrap().pixels());
+        }
+        Ok(())
     }
 }

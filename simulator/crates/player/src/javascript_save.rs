@@ -6,7 +6,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
 
-use cs2_formats::CssFile;
+use cs2_formats::CssReadView;
 use cs2_runtime::{TaskCommand, RuntimeResult};
 use crate::native_tasks::OwnedTaskBuffers;
 use super::{Adapter, JavaScriptCall, LogicEvent, Value, native_state_error, uint};
@@ -100,7 +100,7 @@ impl Adapter<'_, '_> {
                     Err(ReadFailure::Limit) => return Err(native_state_error(
                         "JavaScript CSS query exceeds 64 MiB")),
                 };
-                let Some(container) = CssFile::from_css(&bytes).map_err(|_| native_state_error(
+                let Some(container) = CssReadView::from_css(&bytes).map_err(|_| native_state_error(
                     "JavaScript CSS query has malformed container structure"))? else {
                     return Ok(Some(Value::Number(0.)));
                 };
@@ -224,6 +224,7 @@ fn read_bounded(path: &Path) -> std::result::Result<Vec<u8>, ReadFailure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cs2_formats::CssFile;
     use crate::HeadlessPlayer;
     use crate::javascript_native::JsRecord;
     use cs2_runtime::javascript::JavaScriptHost;

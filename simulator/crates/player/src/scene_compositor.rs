@@ -7,7 +7,7 @@ const CLEAR: Color = Color::rgba(0, 0, 0, 255);
 
 pub(super) use cs2_renderer::SceneImage;
 
-fn same_image(first: &SceneImage, second: &SceneImage) -> bool {
+pub(super) fn same_image(first: &SceneImage, second: &SceneImage) -> bool {
     first.position == second.position
         && first.opacity == second.opacity
         && image_bounds(first) == image_bounds(second)
@@ -33,17 +33,31 @@ fn opaque_full_surface(image: &SceneImage, size: [u32; 2]) -> bool {
         && !image.frame.has_alpha()
 }
 
+fn opaque_cover(image: &SceneImage, rect: Rect) -> bool {
+    let bounds = image_bounds(image);
+    image.opacity == 255
+        && bounds.x <= rect.x && bounds.y <= rect.y
+        && i64::from(bounds.x) + i64::from(bounds.width) >= i64::from(rect.x) + i64::from(rect.width)
+        && i64::from(bounds.y) + i64::from(bounds.height) >= i64::from(rect.y) + i64::from(rect.height)
+        && !image.frame.has_alpha()
+}
+
 #[derive(Default)]
 pub(super) struct SceneCompositor {
     prefix: Option<ImagePrefix>,
+    prefix_dirty_tiles: Vec<bool>,
+    pub(super) foreign_depths: Vec<(u32, f32)>,
+    #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
+    blank_scene: Option<Canvas>,
+    pub(super) effect_canvas: Option<Canvas>,
     #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
     legacy_prefix: Option<LegacyPrefix>,
     pub(super) graphics_frame: Option<RgbaFrame>,
     pub(super) graphics_revision: Option<u64>,
     pub(super) revision: Option<u64>,
+    pub(super) stateless_frame: Option<(super::scene_snapshot::StatelessScene, Canvas)>,
     #[cfg(all(windows, feature = "gpu-raster"))]
     pub(super) back_buffer: Option<Canvas>,
-    revision_counter: u64,
 }
 
 #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
@@ -62,7 +76,7 @@ struct ImagePrefix {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum PrefixStorage { Cpu, SharedCpu, Device }
+pub(super) enum PrefixStorage { SharedCpu, Device }
 
 impl ImagePrefix {
     fn install(&mut self, target: &mut Canvas, storage: PrefixStorage) -> Result<()> {
@@ -74,26 +88,38 @@ impl ImagePrefix {
                 return Ok(());
             }
         }
-        if matches!(storage, PrefixStorage::SharedCpu) {
-            *target = self.pixels.share_snapshot();
-            return Ok(());
-        }
-        target.copy_from_canvas(&self.pixels)?;
+        let _ = storage;
+        *target = self.pixels.share_snapshot();
         Ok(())
     }
 }
 
 impl SceneCompositor {
+    pub(super) fn clear_scene(&mut self, target: &mut Canvas) -> Result<()> {
+        #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
+        if super::gpu_raster::available() {
+            if let Some(blank) = self.blank_scene.as_ref().filter(|blank| blank.dimensions() == target.dimensions()) {
+                *target = blank.clone();
+            } else {
+                target.clear(CLEAR);
+                self.blank_scene = Some(target.share_snapshot());
+            }
+            return Ok(());
+        }
+        target.clear(CLEAR);
+        Ok(())
+    }
+
     pub(super) fn clear_prefix(&mut self) {
         self.prefix = None;
     }
 
     pub(super) fn record_static(&mut self, previous: Option<u64>, unchanged: bool) {
+        static NEXT_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         if unchanged && previous.is_some() {
             self.revision = previous;
         } else {
-            self.revision_counter = self.revision_counter.wrapping_add(1);
-            self.revision = Some(self.revision_counter);
+            self.revision = Some(NEXT_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         }
     }
 
@@ -140,11 +166,15 @@ impl SceneCompositor {
     pub(super) fn compose_prefix(
         &mut self,
         target: &mut Canvas,
-        layers: Vec<SceneImage>,
+        mut layers: Vec<SceneImage>,
         allow_reuse: bool,
         storage: PrefixStorage,
     ) -> Result<bool> {
         let size = [target.width(), target.height()];
+        let surface = Rect::new(0, 0, size[0], size[1]);
+        if let Some(cover) = layers.iter().rposition(|layer| opaque_cover(layer, surface)) {
+            layers.drain(..cover);
+        }
         if self.prefix.as_ref().is_some_and(|cached| {
             [cached.pixels.width(), cached.pixels.height()] != size
         }) {
@@ -166,7 +196,9 @@ impl SceneCompositor {
 
         let columns = size[0].div_ceil(TILE_WIDTH);
         let rows = size[1].div_ceil(TILE_HEIGHT);
-        let mut dirty = vec![false; (columns * rows) as usize];
+        let dirty = &mut self.prefix_dirty_tiles;
+        dirty.resize((columns * rows) as usize, false);
+        dirty.fill(false);
         for index in 0..cached.layers.len().max(layers.len()) {
             let before = cached.layers.get(index);
             let after = layers.get(index);
@@ -174,7 +206,7 @@ impl SceneCompositor {
                 continue;
             }
             for layer in before.into_iter().chain(after) {
-                mark_tiles(&mut dirty, columns, size, image_bounds(layer));
+                mark_tiles(dirty, columns, size, image_bounds(layer));
             }
         }
 
@@ -184,13 +216,18 @@ impl SceneCompositor {
         if !unchanged && dirty.iter().all(|tile| *tile) {
             draw_full(&mut cached.pixels, &layers, size)?;
         } else if !unchanged {
-            for (index, _) in dirty.into_iter().enumerate().filter(|(_, dirty)| *dirty) {
+            for (index, _) in dirty.iter().enumerate().filter(|(_, dirty)| **dirty) {
                 let left = index as u32 % columns * TILE_WIDTH;
                 let top = index as u32 / columns * TILE_HEIGHT;
                 let tile = Rect::new(left as i32, top as i32,
                     TILE_WIDTH.min(size[0] - left), TILE_HEIGHT.min(size[1] - top));
-                cached.pixels.fill_rect(tile, CLEAR)?;
-                for layer in &layers {
+                let first = if let Some(cover) = layers.iter().rposition(|layer| opaque_cover(layer, tile)) {
+                    cover
+                } else {
+                    cached.pixels.fill_rect(tile, CLEAR)?;
+                    0
+                };
+                for layer in &layers[first..] {
                     draw_image(layer, &mut cached.pixels, Some(tile))?;
                 }
             }
@@ -212,7 +249,9 @@ fn draw_full(target: &mut Canvas, layers: &[SceneImage], size: [u32; 2]) -> Resu
         target.try_pixels_mut()?.copy_from_slice(first.frame.pixels());
         &layers[1..]
     } else {
-        target.clear(CLEAR);
+        if !layers.first().is_some_and(|image| opaque_cover(image, Rect::new(0, 0, size[0], size[1]))) {
+            target.clear(CLEAR);
+        }
         layers
     };
     for layer in layers {
@@ -284,11 +323,15 @@ mod tests {
         moved.position = Point::new(128, 61);
         moved.opacity = 151;
         let cropped = image([8, 8], [199, 55, 80, 224], Point::new(-5, 199), 255);
+        let tile_cover = image([128, 64], [24, 72, 120, 255], Point::new(128, 64), 255);
+        let surface_cover = image([405, 205], [10, 28, 60, 255], Point::new(-3, -2), 255);
         let steps = [
             vec![background.clone(), moving.clone(), overlap.clone()],
             vec![background.clone(), moved, overlap.clone()],
             vec![background.clone(), overlap, moving],
-            vec![background, cropped.clone()],
+            vec![background.clone(), cropped.clone()],
+            vec![background.clone(), cropped.clone(), tile_cover],
+            vec![background, surface_cover, cropped.clone()],
             vec![cropped],
         ];
         for layers in steps {
@@ -296,13 +339,38 @@ mod tests {
             for layer in &layers {
                 draw_image(layer, &mut baseline, None).unwrap();
             }
-            assert!(!compositor.compose_prefix(&mut target, layers.clone(), true, PrefixStorage::Cpu).unwrap());
+            assert!(!compositor.compose_prefix(&mut target, layers.clone(), true, PrefixStorage::SharedCpu).unwrap());
             assert_eq!(target.pixels(), baseline.pixels());
-            assert!(compositor.compose_prefix(&mut target, layers.clone(), true, PrefixStorage::Cpu).unwrap());
+            assert!(compositor.compose_prefix(&mut target, layers.clone(), true, PrefixStorage::SharedCpu).unwrap());
             target.clear(Color::rgb(23, 22, 21));
-            assert!(!compositor.compose_prefix(&mut target, layers, true, PrefixStorage::Cpu).unwrap());
+            assert!(!compositor.compose_prefix(&mut target, layers, true, PrefixStorage::SharedCpu).unwrap());
             assert_eq!(target.pixels(), baseline.pixels());
         }
+    }
+
+    #[test]
+    fn opaque_full_cover_skips_hidden_prefix_until_the_cover_is_removed() -> Result<()> {
+        let size = [32, 16];
+        let mut target = Canvas::new(size[0], size[1])?;
+        let mut compositor = SceneCompositor::default();
+        let first = image(size, [40, 0, 0, 255], Point::new(0, 0), 255);
+        let moved = image(size, [70, 0, 0, 255], Point::new(0, 0), 255);
+        let cover = image(size, [10, 25, 30, 255], Point::new(0, 0), 255);
+        let overlay = image([3, 5], [0, 90, 0, 127], Point::new(8, 4), 255);
+        let mut reference = Canvas::new(size[0], size[1])?;
+        let mut draw = |layers: Vec<SceneImage>, expect_reuse| -> Result<()> {
+            reference.clear(CLEAR);
+            for layer in &layers { draw_image(layer, &mut reference, None)?; }
+            assert_eq!(
+                compositor.compose_prefix(&mut target, layers, true, PrefixStorage::SharedCpu)?,
+                expect_reuse,
+            );
+            assert_eq!(target.pixels(), reference.pixels());
+            Ok(())
+        };
+        draw(vec![first, cover.clone(), overlay.clone()], false)?;
+        draw(vec![moved.clone(), cover, overlay.clone()], true)?;
+        draw(vec![moved, overlay], false)
     }
 
     #[test]

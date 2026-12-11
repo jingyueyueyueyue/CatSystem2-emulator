@@ -1,6 +1,15 @@
 //! Frame scheduling and rendering keep explicit service boundaries.
 use super::*;
 
+fn cached_scene_raster_available(canvas: &Canvas) -> bool {
+    #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
+    if canvas.device_pixels().is_some() {
+        return gpu_raster::owns_live_scene_frame(canvas);
+    }
+    let _ = canvas;
+    true
+}
+
 impl HeadlessPlayer {
 #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
     pub(super) fn preflight_scene_emote_poses(&mut self, exact: bool) -> Result<bool> {
@@ -87,6 +96,8 @@ pub(super) fn compose_scene(&mut self) -> Result<()> {
                 || self.data_services.css_models.utate_models.contains_key(&node.id)
                 || self.data_services.particle_external.canvases.contains_key(&node.id))));
         let previous_revision = self.scene_compositor.revision.take();
+        let previous_static = self.scene_compositor.stateless_frame.take();
+        let mut stateless_signature = None;
         let graphics_revision = self.graphics_canvas.content_revision();
         let previous_graphics_revision = self.scene_compositor.graphics_revision.take();
         let mut graphics_snapshot = self.scene_compositor.graphics_frame.take().filter(|buffer| {
@@ -104,10 +115,13 @@ pub(super) fn compose_scene(&mut self) -> Result<()> {
         if self.data_services.tasks.render.has_composition() {
             let _timing = measure_host_phase(HostPhase::ComposeTransition);
             self.scene_compositor.clear_prefix();
-            if self.image_frame.is_some() || self.fes.is_some() || self.cst.is_some() || !self.cst_images.is_empty() {
+            if self.image_frame.is_some() || self.cst.is_some() || !self.cst_images.is_empty() {
                 bail!("render effect needs the legacy scene's actual drawable depth bindings");
             }
-            let mut output = Canvas::new(self.canvas.width(), self.canvas.height())?;
+            let mut output = match self.scene_compositor.effect_canvas.take() {
+                Some(canvas) if canvas.dimensions() == self.canvas.dimensions() => canvas,
+                _ => Canvas::new(self.canvas.width(), self.canvas.height())?,
+            };
             output.clear(Color::rgba(0, 0, 0, 255));
             let mut effects = std::mem::take(&mut self.data_services.tasks.render);
             let mut snapshot = None;
@@ -130,20 +144,41 @@ pub(super) fn compose_scene(&mut self) -> Result<()> {
             });
             self.data_services.tasks.render = effects;
             result.context("compose render-task feedback and scene depth ranges")?;
-            self.canvas = output;
+            self.scene_compositor.effect_canvas = Some(std::mem::replace(&mut self.canvas, output));
         } else {
-            let prefix_cached = self.fes.is_none() && (self.image_frame.is_some() || !self.cst_images.is_empty());
+            let prefix_cached = self.image_frame.is_some() || !self.cst_images.is_empty();
             let static_prefix = prefix_cached
                 && self.scene_nodes.is_empty()
                 && (self.cst.is_none() || self.font.is_empty())
                 && !fes_text::has_visible_scene_projection(
                     &self.data_services, f32::NEG_INFINITY, f32::INFINITY,
                 );
-            let unchanged = if prefix_cached {
+            let prefix = prefix_cached.then(|| self.scene_image_prefix());
+            let snapshot = if static_prefix { None } else { Some(SceneSnapshot::capture(self, prefix_cached)?) };
+            if let Some(snapshot) = &snapshot {
+                stateless_signature = snapshot.stateless_signature(self, prefix.as_deref(), &mut graphics_snapshot)?;
+            }
+            if previous_revision.is_some()
+                && let Some((signature, mut cached)) = previous_static
+                && let Some(next) = &stateless_signature
+                && cached.dimensions() == self.canvas.dimensions()
+                && cached_scene_raster_available(&cached)
+                && signature.matches(next)
+            {
+                for layer in next.text() {
+                    self.data_services.fes_text.note_rebellions_novel_composed(layer, self.state.clock.frame);
+                }
+                self.canvas = cached.share_snapshot();
+                self.scene_compositor.stateless_frame = Some((signature, cached));
+                self.scene_compositor.revision = previous_revision;
+                self.scene_compositor.graphics_frame = graphics_snapshot;
+                self.scene_compositor.graphics_revision = Some(graphics_revision);
+                return Ok(());
+            }
+            let unchanged = if let Some(layers) = prefix {
                 let _timing = measure_host_phase(HostPhase::ComposeLayers);
-                let layers = self.scene_image_prefix();
                 use scene_compositor::PrefixStorage;
-                let mut storage = PrefixStorage::Cpu;
+                let mut storage = PrefixStorage::SharedCpu;
                 #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
                 if self.scene_nodes.values().any(|node| node.visible && node.initialized && node.kind == 54) {
                     storage = if self.cst.is_none() || self.font.is_empty() { PrefixStorage::Device }
@@ -152,7 +187,7 @@ pub(super) fn compose_scene(&mut self) -> Result<()> {
                 self.scene_compositor.compose_prefix(&mut self.canvas, layers, static_prefix, storage)?
             } else {
                 self.scene_compositor.clear_prefix();
-                self.canvas.clear(Color::rgba(0, 0, 0, 255));
+                self.scene_compositor.clear_scene(&mut self.canvas)?;
                 false
             };
             if static_prefix {
@@ -165,25 +200,29 @@ pub(super) fn compose_scene(&mut self) -> Result<()> {
                 gpu_raster::flush_native_scene_commands();
                 return Ok(());
             }
-            let snapshot = SceneSnapshot::capture(self, prefix_cached)?;
-            self.render_scene_depth_range(
-                &snapshot, f32::NEG_INFINITY..f32::INFINITY, &mut graphics_snapshot, Some(prefix_cached),
-            )?;
+            if let Some(snapshot) = snapshot {
+                self.render_scene_depth_range(
+                    &snapshot, f32::NEG_INFINITY..f32::INFINITY, &mut graphics_snapshot, Some(prefix_cached),
+                )?;
+            }
         }
         self.movie_host.draw_exclusive_movie(&mut self.canvas)
             .context("compose exclusive movie surface")?;
         self.scene_compositor.graphics_frame = graphics_snapshot;
         self.scene_compositor.graphics_revision = Some(graphics_revision);
         #[cfg(all(feature = "gpu-raster", target_os = "android"))]
-        if self.data_services.frame_capture.enabled == 0
+        let defer_submit = self.data_services.frame_capture.enabled == 0
             && !self.data_services.tasks.render.has_composition()
             && self.movie_playbacks.is_empty()
-            && gpu_raster::can_submit_scene_at_present(&self.canvas)
-        {
-            return Ok(());
-        }
+            && gpu_raster::can_submit_scene_at_present(&self.canvas);
+        #[cfg(all(feature = "gpu-raster", windows))]
+        let defer_submit = false;
         #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
-        gpu_raster::flush_native_scene_commands();
+        if !defer_submit { gpu_raster::flush_native_scene_commands(); }
+        if let Some(signature) = stateless_signature {
+            self.scene_compositor.record_static(None, false);
+            self.scene_compositor.stateless_frame = Some((signature, self.canvas.share_snapshot()));
+        }
         Ok(())
     }
 pub(super) fn scene_image_prefix(&self) -> Vec<scene_compositor::SceneImage> {
@@ -235,7 +274,7 @@ pub(super) fn scene_image_prefix(&self) -> Vec<scene_compositor::SceneImage> {
         #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
         let (gpu_planes, mut pending_planes) = (gpu_raster::available(), Vec::new());
         #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
-        let mut pending_emote = None;
+        let mut pending_emote = Vec::new();
         #[cfg(all(windows, feature = "gpu-raster"))]
         let verify_cpu_input = gpu_raster::windows_device_output_requested();
         #[cfg(all(target_os = "android", feature = "gpu-raster"))]
@@ -309,11 +348,9 @@ pub(super) fn scene_image_prefix(&self) -> Vec<scene_compositor::SceneImage> {
                 if let Some(frame) = self.data_services.emote.take_scene_task_frame(node, size)
                     .context("capture ordered E-mote draw")?
                 {
-                    if let Some(first) = pending_emote.take() {
-                        self.data_services.emote.submit_scene_task_pair(&mut self.canvas, first, (id, frame))
-                            .context("compose adjacent E-mote tasks")?;
-                    } else {
-                        pending_emote = Some((id, frame));
+                    pending_emote.push((id, frame));
+                    if pending_emote.len() == gpu_raster::MAX_SCENE_EMOTE_POSES {
+                        self.flush_scene_emote(&mut pending_emote)?;
                     }
                 }
                 continue;
@@ -386,12 +423,11 @@ pub(super) fn scene_image_prefix(&self) -> Vec<scene_compositor::SceneImage> {
         Ok(())
     }
 #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
-    fn flush_scene_emote(&mut self, pending: &mut Option<(u32, cs2_runtime::emote::EmoteRasterFrame)>) -> Result<()> {
-        if let Some((id, frame)) = pending.take() {
+    fn flush_scene_emote(&mut self, pending: &mut Vec<(u32, cs2_runtime::emote::EmoteRasterFrame)>) -> Result<()> {
+        if !pending.is_empty() {
             let _timing = measure_host_phase(HostPhase::ComposeEmote);
-            let _scene_draw = gpu_raster::scene_draw_scope(id, 54);
-            self.data_services.emote.submit_frame(id, &mut self.canvas, frame)
-                .context("compose ordered E-mote task")?;
+            self.data_services.emote.submit_scene_task_group(&mut self.canvas, pending)
+                .context("compose adjacent E-mote tasks")?;
         }
         Ok(())
     }

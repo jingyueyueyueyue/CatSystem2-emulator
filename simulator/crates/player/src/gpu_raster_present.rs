@@ -66,12 +66,13 @@ impl PresentationDevice {
 struct PresentationState {
     device: Option<Arc<AtomicBool>>,
     presenter: Option<Presenter>,
-    failed_window: Option<(usize, Instant)>,
+    pipelines: Option<PresentationPipelines>,
+    failed_window: Option<(usize, Instant, u32)>,
 }
 
 impl PresentationState {
     fn cooling_down(&self, window: usize, now: Instant) -> bool {
-        self.failed_window.is_some_and(|(failed, retry_at)| failed == window && now < retry_at)
+        self.failed_window.is_some_and(|(failed, retry_at, _)| failed == window && now < retry_at)
     }
     fn select(&mut self, device: Option<&PresentationDevice>) -> bool {
         let device = device.filter(|device| !device.failed.load(Ordering::Relaxed));
@@ -79,9 +80,44 @@ impl PresentationState {
             return true;
         }
         self.presenter = None;
+        self.pipelines = None;
         self.failed_window = None;
         self.device = device.map(|device| Arc::clone(&device.failed));
         self.device.is_some()
+    }
+}
+
+#[derive(Clone)]
+struct PresentationPipelines {
+    format: wgpu::TextureFormat,
+    packed: wgpu::RenderPipeline,
+    packed_layout: wgpu::BindGroupLayout,
+    native: wgpu::RenderPipeline,
+    native_layout: wgpu::BindGroupLayout,
+}
+
+impl PresentationPipelines {
+    fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("CS2 window presentation"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("gpu_raster_present.wgsl").into()),
+        });
+        let pipeline = |label, entry| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label), layout: None,
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vertex"),
+                buffers: &[], compilation_options: Default::default() },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some(entry),
+                targets: &[Some(format.into())], compilation_options: Default::default() }),
+            multiview: None, cache: None,
+        });
+        let packed = pipeline("CS2 Vulkan game window", "fragment");
+        let native = pipeline("CS2 Vulkan native scene texture", "fragment_native");
+        let packed_layout = packed.get_bind_group_layout(0);
+        let native_layout = native.get_bind_group_layout(0);
+        Self { format, packed, packed_layout, native, native_layout }
     }
 }
 struct PendingDisplay {
@@ -298,10 +334,7 @@ pub(super) struct Presenter {
     // Drop the surface (the BufferQueue producer) before releasing the window.
     surface: wgpu::Surface<'static>,
     window: Window,
-    pipeline: wgpu::RenderPipeline,
-    layout: wgpu::BindGroupLayout,
-    native_pipeline: wgpu::RenderPipeline,
-    native_layout: wgpu::BindGroupLayout,
+    pipelines: PresentationPipelines,
     logical_buffer: wgpu::Buffer,
     uploaded_revision: Option<u64>,
     uniforms: wgpu::Buffer,
@@ -327,7 +360,8 @@ impl Presenter {
         (width > 0 && height > 0).then_some([width as u32, height as u32])
     }
 
-    fn new(raster: &PresentationDevice, window: NonNull<c_void>, [width, height]: [u32; 2]) -> Result<Self> {
+    fn new(raster: &PresentationDevice, window: NonNull<c_void>, [width, height]: [u32; 2],
+        cached: &mut Option<PresentationPipelines>) -> Result<Self> {
         unsafe { ANativeWindow_acquire(window.as_ptr()) };
         let window = Window(window);
         let surface = unsafe { raster.instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
@@ -351,42 +385,18 @@ impl Presenter {
         let validation = super::lock_validation_scope();
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         configure_surface(&surface, device, &config);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("CS2 window presentation"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("gpu_raster_present.wgsl").into()),
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("CS2 Vulkan game window"),
-            layout: None,
-            vertex: wgpu::VertexState { module: &module, entry_point: Some("vertex"),
-                buffers: &[], compilation_options: Default::default() },
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fragment"),
-                targets: &[Some(format.into())], compilation_options: Default::default() }),
-            multiview: None, cache: None,
-        });
-        let native_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("CS2 Vulkan native scene texture"), layout: None,
-            vertex: wgpu::VertexState { module: &module, entry_point: Some("vertex"),
-                buffers: &[], compilation_options: Default::default() },
-            primitive: Default::default(), depth_stencil: None, multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fragment_native"),
-                targets: &[Some(format.into())], compilation_options: Default::default() }),
-            multiview: None, cache: None,
-        });
+        let pipelines = cached.as_ref().filter(|pipelines| pipelines.format == format)
+            .cloned().unwrap_or_else(|| PresentationPipelines::new(device, format));
         if let Some(error) = pollster::block_on(device.pop_error_scope()) {
             bail!("configure Android Vulkan presentation: {error}");
         }
         drop(validation);
-        let layout = pipeline.get_bind_group_layout(0);
-        let native_layout = native_pipeline.get_bind_group_layout(0);
+        *cached = Some(pipelines.clone());
         let logical_buffer = buffer(device, 4, super::UPLOAD);
         let uniforms = buffer(device, 32, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
         report(&format!("present=android_surface backend=vulkan width={width} height={height} format={format:?}"));
         let display_timing = DisplayTiming::new(device);
-        Ok(Self { surface, window, pipeline, layout, native_pipeline, native_layout,
+        Ok(Self { surface, window, pipelines,
             logical_buffer, uploaded_revision: None, uniforms, params: None,
             native_bindings: VecDeque::with_capacity(4), packed_bindings: VecDeque::with_capacity(2),
             config, display_timing })
@@ -457,7 +467,7 @@ impl Presenter {
             let view = native.view();
             cached_binding(&mut self.native_bindings, 4, view, || {
                 crate::gpu_raster::profiled_bind_group(&raster.device, &wgpu::BindGroupDescriptor {
-                    label: Some("CS2 Android immutable scene presentation"), layout: &self.native_layout,
+                    label: Some("CS2 Android immutable scene presentation"), layout: &self.pipelines.native_layout,
                     entries: &[
                         wgpu::BindGroupEntry { binding: 1, resource: self.uniforms.as_entire_binding() },
                         wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(view) },
@@ -467,7 +477,7 @@ impl Presenter {
         } else {
             cached_binding(&mut self.packed_bindings, 2, pixels, || {
                 crate::gpu_raster::profiled_bind_group(&raster.device, &wgpu::BindGroupDescriptor {
-                    label: None, layout: &self.layout,
+                    label: None, layout: &self.pipelines.packed_layout,
                     entries: &[
                         wgpu::BindGroupEntry { binding: 0, resource: pixels.as_entire_binding() },
                         wgpu::BindGroupEntry { binding: 1, resource: self.uniforms.as_entire_binding() },
@@ -485,7 +495,7 @@ impl Presenter {
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
                 })],
             });
-            pass.set_pipeline(if native.is_some() { &self.native_pipeline } else { &self.pipeline });
+            pass.set_pipeline(if native.is_some() { &self.pipelines.native } else { &self.pipelines.packed });
             pass.set_bind_group(0, binding, &[]);
             pass.draw(0..3, 0..1);
         }
@@ -553,7 +563,7 @@ pub(crate) fn present_canvas(
         let result = (|| {
             if presenter.is_none() {
                 let Some(size) = Presenter::size(window) else { return Ok(false) };
-                presenter = Some(Presenter::new(raster, window, size)?);
+                presenter = Some(Presenter::new(raster, window, size, &mut state.pipelines)?);
             }
             presenter.as_mut().unwrap().render(raster, canvas, session, input_mono_us)
         })();
@@ -566,7 +576,10 @@ pub(crate) fn present_canvas(
             Err(error) => {
                 report(&format!("present=egl_fallback reason={error:#}"));
                 // `presenter` is dropped before the caller reconnects EGL.
-                state.failed_window = Some((window.as_ptr() as usize, Instant::now() + Duration::from_secs(1)));
+                let window = window.as_ptr() as usize;
+                let failures = state.failed_window.filter(|(previous, _, _)| *previous == window)
+                    .map_or(0, |(_, _, failures)| failures.saturating_add(1)).min(4);
+                state.failed_window = Some((window, Instant::now() + Duration::from_secs(1 << failures), failures));
                 1
             }
         }
@@ -574,5 +587,8 @@ pub(crate) fn present_canvas(
 }
 
 pub(crate) fn detach() {
-    PRESENTATION.with_borrow_mut(|state| *state = PresentationState::default());
+    PRESENTATION.with_borrow_mut(|state| {
+        state.presenter = None;
+        state.failed_window = None;
+    });
 }

@@ -84,7 +84,7 @@ def validate_tree(root: Path, *, write: bool = False) -> None:
     sources = {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in bindings}
     if write:
         schema["source_bindings"] = sources
-        schema_path.write_text(json.dumps(schema, indent=2, ensure_ascii=True) + "\n", encoding="ascii")
+        schema_path.write_text(json.dumps(schema, indent=2, ensure_ascii=True) + "\n", encoding="ascii", newline="\n")
     elif schema.get("source_bindings") != sources:
         raise ValueError("Android wire source/schema bindings are stale; run generate_android_host_contract.py --write")
     wire = schema_path.read_bytes()
@@ -99,7 +99,7 @@ def validate_tree(root: Path, *, write: bool = False) -> None:
     }
     for path, expected in outputs.items():
         if write:
-            path.write_text(expected, encoding="ascii")
+            path.write_text(expected, encoding="ascii", newline="\n")
         elif not path.is_file() or path.read_text(encoding="ascii") != expected:
             raise ValueError(f"Android generated contract is stale: {path.name}")
 

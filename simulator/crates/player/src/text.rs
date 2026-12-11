@@ -190,9 +190,9 @@ pub(super) struct LoadedFont {
 }
 
 impl LoadedFont {
-    pub(super) fn for_character(&self, character: char) -> Option<&FontRasterizer> {
+    pub(super) fn for_character(&self, character: char) -> Option<&Arc<FontRasterizer>> {
         if let Some(font) = self.rasterizer.get() {
-            return font.as_deref().filter(|font| font.has_character(character));
+            return font.as_ref().filter(|font| font.has_character(character));
         }
         if ttf_parser::Face::parse(&self.bytes, self.index).ok()
                 .and_then(|face| face.tables().cmap)
@@ -204,9 +204,9 @@ impl LoadedFont {
         self.rasterizer().filter(|font| font.has_character(character))
     }
 
-    pub(super) fn rasterizer(&self) -> Option<&FontRasterizer> {
+    pub(super) fn rasterizer(&self) -> Option<&Arc<FontRasterizer>> {
         if let Some(font) = self.rasterizer.get() {
-            return font.as_deref();
+            return font.as_ref();
         }
         let name = match self.origin.as_ref() {
             FontOrigin::Resource(name) => name.as_bytes(),
@@ -217,7 +217,7 @@ impl LoadedFont {
         self.rasterizer.get_or_init(|| {
             let _decode = TextTimer::new(TextStage::FaceDecode);
             FontRasterizer::from_shared_bytes(Arc::clone(&self.bytes), self.index).ok().map(Arc::new)
-        }).as_deref()
+        }).as_ref()
     }
 }
 

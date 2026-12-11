@@ -29,6 +29,12 @@ pub(crate) struct PreparedScriptDataObjects {
 
 pub(crate) struct PreparedBacklogs(BTreeMap<u32, cs2_runtime::backlog::Backlog>);
 
+impl PreparedScriptDataObjects {
+    pub(super) fn shared_raw_image(&self, handle: u32) -> Option<std::sync::Arc<Vec<u8>>> {
+        self.ordinary.shared_raw_image(handle)
+    }
+}
+
 impl HeadlessPlayer {
     pub fn backlog_snapshots(&self) -> Result<BTreeMap<u32, cs2_runtime::backlog::BacklogSnapshot>> {
         self.backlogs.iter().map(|(&handle, log)| {
@@ -167,18 +173,21 @@ impl HeadlessPlayer {
             let encoding = match saved.encoding { 0 => ScriptTextEncoding::Cp932,
                 1 => ScriptTextEncoding::Gbk, 2 => ScriptTextEncoding::Utf8,
                 _ => return Err(native_state_error("invalid saved CST text encoding")) };
-            contexts.insert(saved.handle, CstContextState {
+            let mut context = CstContextState {
                 document: saved.document.as_ref().map(CstDocumentSnapshot::restore).transpose()?,
                 command_repairs: Vec::new(),
                 position: saved.position,
                 registrations: parse_cst_table(&saved.registrations)?,
                 history: parse_cst_table(&saved.history)?,
                 languages: saved.registered_languages.clone(),
-                localization: saved.localization.as_ref().map(CstLocalizationSnapshot::restore).transpose()?,
+                localization: None,
+                localization_lookup: Default::default(),
                 encoding,
                 source_name: saved.source_name.clone(), source_line: saved.source_line,
                 story: Default::default(),
-            });
+            };
+            context.set_localization(saved.localization.as_ref().map(CstLocalizationSnapshot::restore).transpose()?);
+            contexts.insert(saved.handle, context);
         }
         Ok(PreparedCstContexts(contexts))
     }

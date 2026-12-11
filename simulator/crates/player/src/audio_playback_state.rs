@@ -325,7 +325,7 @@ impl WavAudioHost {
             let (done, finished) = mpsc::channel();
             let source = prepared.clone(); let controls = parameters.clone(); let suspended = self.suspended;
             let worker_resource = resource.clone();
-            let worker = thread::Builder::new().name(format!("cs2-pcm-restore-{id}")).spawn(move || {
+            let worker = audio_workers::submit(audio_workers::Kind::Playback, move || {
                 let startup_error = started.clone();
                 let result = super::pcm_worker::run_playback(
                     source, &worker_resource, controls, 0, saved.loop_spec, suspended, rx, started, Some(saved), false,

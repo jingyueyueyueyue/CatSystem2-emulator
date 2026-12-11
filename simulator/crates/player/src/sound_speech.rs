@@ -3,12 +3,15 @@
 use cs2_formats::ConfigXml;
 use cs2_runtime::{ResourceIndex, RuntimeError, RuntimeResult};
 use cs2_script::{Result, Vm};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use super::{HeadlessPlayer, LoggingHost, audio_script_error, read_u32, trim_nul};
 
 pub(super) const MAX_RECORD: usize = 4 + 260 * 2;
+const MAX_SPEECH_CACHE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SPEECH_CACHE_ENTRIES: usize = 16;
 
 /// Text is decoded strictly using the player's declared script encoding.
 /// Names preserve message228 order. The original DLL's +8 call reverses
@@ -70,7 +73,11 @@ pub trait SpeechConfigurationHost: Send {
 
 #[derive(Default)]
 pub(super) struct SpeechConfigurationService {
-    host: Option<Box<dyn SpeechConfigurationHost>>,
+    host: Option<SharedProvider>,
+    builtin: bool,
+    generated: VecDeque<GeneratedSpeech>,
+    generated_bytes: usize,
+    generation: u64,
     applied: Option<SpeechConfiguration>,
     data_root: Option<PathBuf>,
     parameters: SpeechSynthesisParameters,
@@ -80,6 +87,33 @@ pub(super) struct SpeechConfigurationService {
     resolved_voice_id: Option<String>,
     selection_dirty: bool,
     explicit_configuration: bool,
+}
+
+type SharedProvider = Arc<Mutex<Box<dyn SpeechConfigurationHost>>>;
+
+#[derive(Clone)]
+pub(super) struct SpeechWork {
+    provider: SharedProvider,
+    text: String,
+    parameters: SpeechSynthesisParameters,
+    generation: u64,
+}
+
+impl SpeechWork {
+    pub(super) fn synthesize(&self) -> RuntimeResult<SpeechPcm> {
+        self.provider.lock().map_err(|_| failed_provider())?
+            .synthesize_with_parameters(&self.text, self.parameters)
+    }
+}
+
+fn failed_provider() -> RuntimeError {
+    RuntimeError::Host("speech provider worker failed while owning the engine".into())
+}
+
+struct GeneratedSpeech {
+    text: String,
+    parameters: [u32; 2],
+    pcm: SpeechPcm,
 }
 
 impl SpeechConfigurationService {
@@ -137,8 +171,8 @@ impl SpeechConfigurationService {
         game_root: &Path,
         save_root: &Path,
     ) -> RuntimeResult<()> {
-        if let Some(host) = self.host.as_mut() {
-            host.configure(&configuration)?;
+        if let Some(host) = &self.host {
+            host.lock().map_err(|_| failed_provider())?.configure(&configuration)?;
         } else {
             let data_root = self.builtin_data_root(save_root);
             let mut provider = super::speech_openjtalk::OpenJtalkProvider::new(
@@ -147,10 +181,18 @@ impl SpeechConfigurationService {
             // A failed load must not publish an uninitialized engine. Both
             // the accepted configuration and a new host commit on success.
             provider.configure(&configuration)?;
-            self.host = Some(Box::new(provider));
+            self.host = Some(Arc::new(Mutex::new(Box::new(provider))));
+            self.builtin = true;
         }
+        self.invalidate_generated();
         self.applied = Some(configuration);
         Ok(())
+    }
+
+    fn invalidate_generated(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.generated.clear();
+        self.generated_bytes = 0;
     }
 
     fn ensure_ready(&mut self, resources: &ResourceIndex, save_root: &Path) -> RuntimeResult<()> {
@@ -173,8 +215,47 @@ impl SpeechConfigurationService {
         &mut self, resources: &ResourceIndex, save_root: &Path, text: &str,
     ) -> RuntimeResult<SpeechPcm> {
         self.ensure_ready(resources, save_root)?;
-        self.host.as_mut().expect("speech initialization installed a provider")
-            .synthesize_with_parameters(text, self.parameters)
+        if let Some(pcm) = self.cached(text) { return Ok(pcm); }
+        let work = self.preparation(text.to_owned())?;
+        let pcm = work.synthesize()?;
+        self.remember(&work, &pcm);
+        Ok(pcm)
+    }
+
+    fn cached(&mut self, text: &str) -> Option<SpeechPcm> {
+        if !self.builtin { return None; }
+        let parameters = [self.parameters.speed.to_bits(), self.parameters.tone.to_bits()];
+        let index = self.generated.iter().position(|entry| {
+            entry.parameters == parameters && entry.text == text
+        })?;
+        let entry = self.generated.remove(index)?;
+        let pcm = entry.pcm.clone();
+        self.generated.push_back(entry);
+        Some(pcm)
+    }
+
+    fn remember(&mut self, work: &SpeechWork, pcm: &SpeechPcm) {
+        let bytes = std::mem::size_of_val(pcm.samples.as_ref());
+        if self.builtin && self.generation == work.generation && bytes <= MAX_SPEECH_CACHE_BYTES {
+            while self.generated.len() >= MAX_SPEECH_CACHE_ENTRIES
+                || self.generated_bytes + bytes > MAX_SPEECH_CACHE_BYTES
+            {
+                let Some(expired) = self.generated.pop_front() else { break; };
+                self.generated_bytes -= std::mem::size_of_val(expired.pcm.samples.as_ref());
+            }
+            self.generated_bytes += bytes;
+            let parameters = [work.parameters.speed.to_bits(), work.parameters.tone.to_bits()];
+            self.generated.push_back(GeneratedSpeech { text: work.text.clone(), parameters, pcm: pcm.clone() });
+        }
+    }
+
+    fn preparation(&self, text: String) -> RuntimeResult<SpeechWork> {
+        Ok(SpeechWork {
+            provider: self.host.clone().ok_or_else(failed_provider)?,
+            text,
+            parameters: self.parameters,
+            generation: self.generation,
+        })
     }
 }
 
@@ -193,7 +274,9 @@ impl HeadlessPlayer {
             service.applied = Some(configuration);
             service.accept_selection(resolved_id);
         }
-        service.host = provider;
+        service.host = provider.map(|provider| Arc::new(Mutex::new(provider)));
+        service.builtin = false;
+        service.invalidate_generated();
         self.synchronize_speech_configuration();
         Ok(())
     }
@@ -237,7 +320,9 @@ impl HeadlessPlayer {
         let service = &mut self.data_services.sounds.speech;
         let (configuration, resolved_id) = service.selected_configuration(&self.scan.resources)?;
         provider.configure(&configuration)?;
-        service.host = Some(Box::new(provider));
+        service.host = Some(Arc::new(Mutex::new(Box::new(provider))));
+        service.builtin = true;
+        service.invalidate_generated();
         service.data_root = Some(root);
         service.applied = Some(configuration);
         service.accept_selection(resolved_id);
@@ -332,6 +417,24 @@ impl LoggingHost<'_> {
             self.resources, self.storage.save_root, &text,
         );
         result.map_err(|cause| self.sound_host_error(cause))
+    }
+
+    pub(super) fn use_async_speech(&self) -> bool {
+        self.data_services.sounds.speech.builtin && self.async_gallery_images()
+    }
+
+    pub(super) fn prepare_sound_speech(&mut self, text: &[u8]) -> Result<std::result::Result<SpeechPcm, SpeechWork>> {
+        let text = super::sound_native::decode_name(self.execution.text_encoding, trim_nul(text))?;
+        self.initialize_sound_speech()?;
+        let service = &mut self.data_services.sounds.speech;
+        if let Some(cached) = service.cached(&text) {
+            return Ok(Ok(cached));
+        }
+        service.preparation(text).map(Err).map_err(|cause| self.sound_host_error(cause))
+    }
+
+    pub(super) fn remember_sound_speech(&mut self, work: &SpeechWork, pcm: &SpeechPcm) {
+        self.data_services.sounds.speech.remember(work, pcm);
     }
 
     /// Shared initial-config/user-document hook. Missing keys keep the prior
@@ -429,4 +532,56 @@ fn bounded(bytes: &[u8]) -> Result<&[u8]> {
         return Err(audio_script_error("sound228 string exceeds259 encoded bytes"));
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Poll;
+    use std::time::{Duration, Instant};
+
+    struct CountingProvider(Arc<AtomicUsize>);
+
+    impl SpeechConfigurationHost for CountingProvider {
+        fn configure(&mut self, _: &SpeechConfiguration) -> RuntimeResult<()> { Ok(()) }
+
+        fn synthesize_with_parameters(
+            &mut self, _: &str, parameters: SpeechSynthesisParameters,
+        ) -> RuntimeResult<SpeechPcm> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(SpeechPcm {
+                sample_rate: 44_100, channels: 1,
+                samples: Arc::from([(parameters.speed * 100.) as i16]),
+            })
+        }
+    }
+
+    #[test]
+    fn speech_worker_reuses_pcm_only_for_matching_parameters() -> anyhow::Result<()> {
+        let root = crate::tests::TempDir::new();
+        let mut player = HeadlessPlayer::open_with_save_root(&root.0, root.0.join("profile"))?;
+        let calls = Arc::new(AtomicUsize::new(0));
+        player.set_speech_configuration_host(Some(Box::new(CountingProvider(calls.clone()))))?;
+        player.enable_host_async_images();
+        player.data_services.sounds.speech.builtin = true;
+        player.with_host(|host| {
+            let mut load = crate::sound_speech_load::SpeechLoad::default();
+            assert!(load.poll(host, b"hello")?.is_pending());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let first = loop {
+                if let Poll::Ready(pcm) = load.poll(host, b"hello")? { break pcm; }
+                assert!(Instant::now() < deadline, "speech worker did not complete");
+                std::thread::yield_now();
+            };
+            let Poll::Ready(repeated) = load.poll(host, b"hello")? else {
+                anyhow::bail!("repeated speech missed prepared PCM");
+            };
+            assert!(Arc::ptr_eq(&first.samples, &repeated.samples));
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            host.data_services.sounds.speech.parameters.speed = 1.5;
+            assert!(load.poll(host, b"hello")?.is_pending());
+            Ok(())
+        })
+    }
 }

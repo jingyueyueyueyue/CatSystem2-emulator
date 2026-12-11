@@ -39,6 +39,8 @@ pub struct SceneOverflowSnapshot {
     pixels: BTreeMap<u32, Arc<Vec<u8>>>,
     #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
     gpu: (u64, u64, BTreeMap<u32, u64>),
+    #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
+    gpu_dirty_rectangles: Option<Arc<BTreeMap<u32, [u32; 4]>>>,
 }
 
 impl SceneOverflowSnapshot {
@@ -58,6 +60,8 @@ impl SceneOverflowSnapshot {
             pixels,
             #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
             gpu,
+            #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
+            gpu_dirty_rectangles: None,
         }
     }
 
@@ -94,6 +98,18 @@ impl SceneOverflowSnapshot {
     #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
     pub fn gpu(&self) -> &(u64, u64, BTreeMap<u32, u64>) {
         &self.gpu
+    }
+
+    /// Rectangles in atlas coordinates, with exclusive right and bottom edges.
+    #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
+    pub fn with_gpu_dirty_rectangles(mut self, rectangles: Arc<BTreeMap<u32, [u32; 4]>>) -> Self {
+        self.gpu_dirty_rectangles = Some(rectangles);
+        self
+    }
+
+    #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
+    pub fn gpu_dirty_rectangles(&self) -> Option<&Arc<BTreeMap<u32, [u32; 4]>>> {
+        self.gpu_dirty_rectangles.as_ref()
     }
 }
 

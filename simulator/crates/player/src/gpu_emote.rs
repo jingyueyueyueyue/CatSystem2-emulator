@@ -7,7 +7,7 @@ use crate::perf_detail::{ReadbackKind, ReadbackTimer, emote_gpu_pose, emote_gpu_
 use anyhow::{Context, Result, bail};
 use cs2_renderer::{BlendMode, Canvas};
 use cs2_runtime::emote::{
-    CpuMotionModel, CpuPlayer, CpuPlayerRenderState, CpuStencilBuffer, CpuStencilWrite, CpuTexture, CpuViewport, EmoteDrawTarget,
+    CpuMotionModel, CpuPlayer, CpuPlayerRenderState, CpuStencilBuffer, CpuStencilWrite, CpuTexture, CpuTextureKey, CpuViewport, EmoteDrawTarget,
     EmoteDeviceReadback, EmoteError, EmoteRasterFrame, EmoteRepairScratch, EmoteSpriteMesh, EmoteSpritePass,
     EmoteTextureSpan, OwnedEmoteSpriteMesh, repair_emote_raster, visit_emote_texture_spans,
 };
@@ -36,6 +36,8 @@ thread_local! {
 #[derive(Default)]
 struct EmoteThreadState {
     batching: StateFlag,
+    #[cfg(target_os = "android")]
+    background_batch: StateFlag,
     capturing: StateFlag,
     require_resident_atlases: StateFlag,
     prepared: Mutex<Vec<PreparedPose>>,
@@ -141,6 +143,8 @@ impl<T> ContextVec<T> {
 }
 
 static BATCHING: ContextFlag = ContextFlag(|state| &state.batching);
+#[cfg(target_os = "android")]
+static BACKGROUND_BATCH: ContextFlag = ContextFlag(|state| &state.background_batch);
 static CAPTURING: ContextFlag = ContextFlag(|state| &state.capturing);
 static REQUIRE_RESIDENT_ATLASES: ContextFlag = ContextFlag(|state| &state.require_resident_atlases);
 static PREPARED: ContextVec<PreparedPose> = ContextVec(|state| &state.prepared);
@@ -299,6 +303,12 @@ fn batching() -> bool {
     BATCHING.get()
 }
 
+fn stop_batching() {
+    BATCHING.set(false);
+    #[cfg(target_os = "android")]
+    BACKGROUND_BATCH.set(false);
+}
+
 fn mesh_preview() -> bool { batching() || CAPTURING.get() }
 
 struct EndpointCapture(bool, EmoteContext);
@@ -323,20 +333,27 @@ pub(in crate) fn begin_emote_batch() -> Result<EmoteBatch> {
             }
             emote.begin_atlas_batch();
         }
+        #[cfg(target_os = "android")]
+        BACKGROUND_BATCH.set(false);
         BATCHING.with(|batching| batching.set(true));
         Ok(EmoteBatch { active: true, owner: super::capture_context(), _thread: std::marker::PhantomData })
     })
 }
 
 pub(in crate) fn try_begin_emote_batch<'a>(
-    models: impl Iterator<Item = &'a Arc<CpuMotionModel>>,
+    models: impl Iterator<Item = &'a Arc<CpuMotionModel>>, allow_background: bool,
 ) -> Result<Option<EmoteBatch>> {
     RASTER.try_with_borrow_mut(|slot| {
         if let Some(emote) = slot.as_mut().and_then(|raster| raster.emote.as_mut()) {
             if !emote.pending.is_empty() { bail!("E-mote batch started with unfinished poses"); }
             emote.begin_atlas_batch();
             emote.atlas_batch_models.extend(models.map(Arc::downgrade));
+            // Only interactive preflight can hand pose recording to the worker.
+            #[cfg(target_os = "android")]
+            BACKGROUND_BATCH.set(allow_background && !emote.atlas_transfers.staging());
         }
+        #[cfg(windows)]
+        let _ = allow_background;
         BATCHING.with(|batching| batching.set(true));
         Ok(EmoteBatch { active: true, owner: super::capture_context(), _thread: std::marker::PhantomData })
     }).transpose()
@@ -346,7 +363,7 @@ impl EmoteBatch {
     pub(in crate) fn finish_sampled(mut self, allow_background: bool) {
         let _scope = BatchContextScope::enter(&self.owner);
         self.active = false;
-        BATCHING.with(|batching| batching.set(false));
+        stop_batching();
         PREPARED.with_borrow_mut(Vec::clear);
         RASTER.with_borrow_mut(|slot| {
             if let Some(raster) = slot.as_ref()
@@ -372,7 +389,7 @@ impl EmoteBatch {
 
     pub(in crate) fn seal(&self) {
         let _scope = BatchContextScope::enter(&self.owner);
-        BATCHING.with(|batching| batching.set(false));
+        stop_batching();
         PREPARED.with_borrow_mut(Vec::clear);
         RASTER.with_borrow(|slot| {
             if let Some(raster) = slot.as_ref()
@@ -385,7 +402,8 @@ impl EmoteBatch {
                     return;
                 }
                 #[cfg(target_os = "android")]
-                if !mesh::android_async_submit_enabled() && super::native_raster_requested() {
+                if super::native_raster_requested() {
+                    // The scene submits an unsealed first or exact pose in order.
                     return;
                 }
                 mesh.submission.seal(&raster.queue, cfg!(windows) && !emote.atlas_transfers.staging());
@@ -410,7 +428,7 @@ impl Drop for EmoteBatch {
 }
 
 fn finish_emote_batch() -> Result<()> {
-    BATCHING.with(|batching| batching.set(false));
+    stop_batching();
     PREPARED.with_borrow_mut(Vec::clear);
     RASTER.with_borrow_mut(|slot| {
         let Some(raster) = slot.as_mut() else { return Ok(()) };
@@ -500,32 +518,47 @@ pub(in crate) fn blend_emote(
     })
 }
 
-pub(in crate) fn blend_scene_emote_pair(
-    canvas: &mut Canvas, first: (&EmoteRasterFrame, BlendMode), second: (&EmoteRasterFrame, BlendMode),
+pub(in crate) fn blend_scene_emote_group(
+    canvas: &mut Canvas, frames: &[(&EmoteRasterFrame, BlendMode)],
 ) -> Result<bool> {
-    use super::native_raster::NativePose;
+    use super::native_raster::{MAX_SCENE_EMOTE_POSES, NativePose};
 
-    if !super::native_raster_requested() { return Ok(false); }
-    let (Some(a), Some(b)) = (
-        first.0.device().and_then(|device| device.as_any().downcast_ref::<DevicePose>()),
-        second.0.device().and_then(|device| device.as_any().downcast_ref::<DevicePose>()),
-    ) else { return Ok(false); };
+    if !(2..=MAX_SCENE_EMOTE_POSES).contains(&frames.len()) || !super::native_raster_requested() {
+        return Ok(false);
+    }
+    let Some(first) = frames[0].0.device().and_then(|device| device.as_any().downcast_ref::<DevicePose>())
+        else { return Ok(false); };
     RASTER.with_borrow_mut(|slot| {
         let Some(raster) = slot.as_mut() else { return Ok(false); };
         if raster.failed.load(Ordering::Relaxed) || !raster.direct_output_enabled()
-            || !raster.native.supports_pose_pair()
-            || !Arc::ptr_eq(&a.failed, &raster.failed) || !Arc::ptr_eq(&b.failed, &raster.failed)
-            || !a.is_valid() || !b.is_valid()
-            || matches!((&a.mesh_submission, &b.mesh_submission), (Some(a), Some(b)) if !Arc::ptr_eq(a, b))
+            || !raster.native.supports_pose_group()
         { return Ok(false); }
         let size = [canvas.width(), canvas.height()];
         let bytes = u64::from(size[0]) * u64::from(size[1]) * 4;
         let limits = raster.device.limits();
         let storage_limit = u64::from(limits.max_storage_buffer_binding_size);
-        if bytes > storage_limit || a.buffer.size() > storage_limit || b.buffer.size() > storage_limit
+        if bytes > storage_limit
             || size.into_iter().any(|axis| axis > limits.max_texture_dimension_2d
                 || axis.div_ceil(8) > limits.max_compute_workgroups_per_dimension)
         { return Ok(false); }
+        let mut poses = [NativePose { buffer: &first.buffer, size: [0; 2], origin: [0; 2], blend: 0 };
+            MAX_SCENE_EMOTE_POSES];
+        let mut producers = None;
+        let mut buffers = Vec::with_capacity(frames.len() + 1);
+        for (index, &(frame, blend)) in frames.iter().enumerate() {
+            let Some(pose) = frame.device().and_then(|device| device.as_any().downcast_ref::<DevicePose>())
+                else { return Ok(false); };
+            if !Arc::ptr_eq(&pose.failed, &raster.failed) || !pose.is_valid() || pose.buffer.size() > storage_limit {
+                return Ok(false);
+            }
+            if let Some(source) = &pose.mesh_submission {
+                if producers.is_some_and(|previous| !Arc::ptr_eq(previous, source)) { return Ok(false); }
+                producers = Some(source);
+            }
+            poses[index] = NativePose { buffer: &pose.buffer, size: [frame.width(), frame.height()],
+                origin: frame.origin(), blend: blend_code(blend) };
+            buffers.push(pose.buffer.clone());
+        }
         let previous = device_frame(canvas).filter(|frame| Arc::ptr_eq(&frame.failed, &raster.failed));
         let native = previous.and_then(|frame| frame.native.clone());
         let packed = if native.is_none() { previous.map(super::DeviceFrame::packed_buffer).transpose()? } else { None };
@@ -533,20 +566,13 @@ pub(in crate) fn blend_scene_emote_pair(
         if input.is_some() { raster.ensure_target_size(bytes); }
         let seed = packed.as_deref().unwrap_or(&raster.target);
         let commands = raster.native.commands.clone();
-        let producers = a.mesh_submission.as_ref().or(b.mesh_submission.as_ref());
+        buffers.extend(packed.iter().cloned());
         let encode = |encoder: &mut wgpu::CommandEncoder| {
             if let Some(input) = input { commands.upload(encoder, seed, input); }
             raster.native.try_blend_poses(&raster.device, encoder, size, seed, native.as_ref(),
-                NativePose { buffer: &a.buffer, size: [first.0.width(), first.0.height()],
-                    origin: first.0.origin(), blend: blend_code(first.1) },
-                Some(NativePose { buffer: &b.buffer, size: [second.0.width(), second.0.height()],
-                    origin: second.0.origin(), blend: blend_code(second.1) }))
+                &poses[..frames.len()])
         };
-        let output = if let Some(packed) = &packed {
-            commands.record_with_mesh(&[a.buffer.clone(), b.buffer.clone(), packed.clone()], producers, encode)
-        } else {
-            commands.record_with_mesh(&[a.buffer.clone(), b.buffer.clone()], producers, encode)
-        };
+        let output = commands.record_with_mesh(&buffers, producers, encode);
         let Some(output) = output else { return Ok(false); };
         raster.full_target = None;
         raster.native_frame = Some(output);
@@ -561,24 +587,40 @@ pub(in crate) fn tint_emote_surface(frame: &EmoteRasterFrame, argb: u32) -> Opti
     if !super::emote_device_blend_requested() { return None; }
     RASTER.with_borrow_mut(|slot| {
         let raster = slot.as_mut()?;
-        let source = raster.fade_device_pose(frame)?.buffer.clone();
+        let pose = raster.resident_device_pose(frame)?;
         let size = [frame.width(), frame.height()];
         let bytes = fade_extent(&raster.device, size)?;
         let emote = raster.emote.as_mut()?;
         let output = emote.fade_output(&raster.device, bytes);
-        let params = [size[0], size[1], argb, 0, 0, 0, 0, 0];
-        let params: Vec<_> = params.into_iter().flat_map(u32::to_le_bytes).collect();
-        raster.queue.write_buffer(&emote.fade_params, 0, &params);
-        let bindings = crate::gpu_raster::profiled_bind_group(&raster.device, &wgpu::BindGroupDescriptor {
+        let words = [size[0], size[1], argb, 0, 0, 0, 0, 0].map(u32::to_le_bytes);
+        let params = words.as_flattened();
+        let bind = |uniform: &wgpu::Buffer, offset| crate::gpu_raster::profiled_bind_group(&raster.device, &wgpu::BindGroupDescriptor {
             label: Some("CS2 E-mote final tint"), layout: &emote.tint_layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: emote.fade_params.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: source.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: uniform, offset, size: NonZeroU64::new(params.len() as u64),
+                }) },
+                wgpu::BindGroupEntry { binding: 1, resource: pose.buffer.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: output.as_entire_binding() },
             ],
         });
-        dispatch_fade(&raster.device, &raster.queue, &emote.tint, &bindings, size);
-        raster.bind_fade_output(size, frame.origin(), output, bytes, None)
+        if let Some(submission) = &pose.mesh_submission
+            && submission.record_tint(&pose.buffer, &output, |slot| {
+                // These offsets belong to the open batch. The next batch
+                // finishes submitting this one before it can reuse them.
+                let offset = slot as u64 * emote.tint_param_stride;
+                raster.queue.write_buffer(&emote.tint_params, offset, params);
+                mesh::MeshTintCommands { pipeline: emote.tint.clone(),
+                    binding: bind(&emote.tint_params, offset), size }
+            })
+        {
+            return raster.bind_fade_output(size, frame.origin(), output, bytes, None,
+                Some(submission.clone()));
+        }
+        if !pose.flush_mesh() { return None; }
+        raster.queue.write_buffer(&emote.fade_params, 0, params);
+        dispatch_fade(&raster.device, &raster.queue, &emote.tint, &bind(&emote.fade_params, 0), size);
+        raster.bind_fade_output(size, frame.origin(), output, bytes, None, None)
     })
 }
 
@@ -621,7 +663,7 @@ pub(in crate) fn mix_emote_surfaces(
         if !REPORTED.swap(true, Ordering::Relaxed) {
             report(&format!("draw=emote_surface_fade backend={}", raster.backend));
         }
-        raster.bind_fade_output(size, old.origin(), output, bytes, None)
+        raster.bind_fade_output(size, old.origin(), output, bytes, None, None)
     })
 }
 
@@ -653,7 +695,7 @@ pub(in crate) fn expand_emote_surface(
             ],
         });
         dispatch_fade(&raster.device, &raster.queue, &emote.fade_expand, &bindings, size);
-        raster.bind_fade_output(size, [0, 0], output, bytes, None)
+        raster.bind_fade_output(size, [0, 0], output, bytes, None, None)
     })
 }
 
@@ -693,7 +735,7 @@ pub(in crate) fn loading_emote_atlas_ready(model: &Arc<CpuMotionModel>) -> bool 
     {
         return true;
     }
-    let (name, texture) = model.textures.first_key_value().unwrap();
+    let Some(texture) = model.textures.values().next() else { return true };
     RASTER.with_borrow_mut(|slot| {
         let Some(raster) = slot.as_mut() else { return true };
         if !raster.direct_output_enabled() || raster.failed.load(Ordering::Relaxed) { return true; }
@@ -704,7 +746,7 @@ pub(in crate) fn loading_emote_atlas_ready(model: &Arc<CpuMotionModel>) -> bool 
         let limit = 2 * ATLAS_TRANSFER_BYTES;
         let budget = emote.atlas_transfers.allowance(&raster.device, limit, Duration::ZERO);
         if budget < ATLAS_TRANSFER_BYTES.min(emote.scene_atlas_tail(model, texture)) { return false; }
-        match emote.enqueue_loading_atlas(&raster.device, &raster.queue, model, name, budget) {
+        match emote.enqueue_loading_atlas(&raster.device, &raster.queue, model, texture, budget) {
             Ok(0) | Err(_) => return true,
             Ok(bytes) => report(&format!("emote_atlas_load_reserved_bytes={bytes}")),
         }
@@ -762,8 +804,8 @@ pub(in crate) fn prepare_emote_surfaces(
         }
         super::submit_gpu_commands(&raster.queue, Some(encoder.finish()));
         Some((
-            raster.bind_fade_output(size, old.origin(), adjusted_old, bytes, None)?,
-            raster.bind_fade_output(size, new.origin(), adjusted_new, bytes, alpha)?,
+            raster.bind_fade_output(size, old.origin(), adjusted_old, bytes, None, None)?,
+            raster.bind_fade_output(size, new.origin(), adjusted_new, bytes, alpha, None)?,
             cpu_transparent,
         ))
     })
@@ -799,22 +841,25 @@ fn encode_fade(
 }
 
 impl Raster {
-    fn fade_device_pose<'a>(&self, frame: &'a EmoteRasterFrame) -> Option<&'a DevicePose> {
+    fn resident_device_pose<'a>(&self, frame: &'a EmoteRasterFrame) -> Option<&'a DevicePose> {
         if !self.direct_output_enabled() || self.failed.load(Ordering::Relaxed) { return None; }
         let pose = frame.device()?.as_any().downcast_ref::<DevicePose>()?;
-        if !Arc::ptr_eq(&self.failed, &pose.failed) { return None; }
-        if !pose.flush_mesh() { return None; }
-        Some(pose)
+        (Arc::ptr_eq(&self.failed, &pose.failed) && pose.is_valid()).then_some(pose)
+    }
+
+    fn fade_device_pose<'a>(&self, frame: &'a EmoteRasterFrame) -> Option<&'a DevicePose> {
+        let pose = self.resident_device_pose(frame)?;
+        pose.flush_mesh().then_some(pose)
     }
 
     fn bind_fade_output(
         &self, size: [u32; 2], origin: [i32; 2], buffer: Arc<wgpu::Buffer>, bytes: u64,
-        fade_alpha: Option<Arc<wgpu::Buffer>>,
+        fade_alpha: Option<Arc<wgpu::Buffer>>, mesh_submission: Option<Arc<mesh::MeshSubmission>>,
     ) -> Option<EmoteRasterFrame> {
         EmoteRasterFrame::from_device(size[0], size[1], origin, Arc::new(DevicePose {
             buffer, device: self.device.clone(), queue: self.queue.clone(), bytes,
             failed: self.failed.clone(), readback_buffers: self.readback_buffers.clone(),
-            fade_alpha, mesh_submission: None,
+            fade_alpha, mesh_submission,
         })).ok()
     }
 }
@@ -839,11 +884,15 @@ const INDEXED_PREP_GEOMETRY_BYTES: usize = 64 * 1024 * 1024;
 const SPAN_CACHE_SLOTS: usize = 128;
 const SPAN_CACHE_ENTRY_BYTES: usize = 32 * 1024;
 
-fn atlas_eviction_candidate(mut protected: impl Iterator<Item = bool>) -> Option<usize> {
-    protected.position(|protected| !protected)
+fn atlas_eviction_prefix(mut candidates: impl Iterator<Item = (usize, bool)>, mut bytes: usize) -> Option<usize> {
+    if bytes == 0 { return Some(0); }
+    candidates.position(|(size, protected)| {
+        if !protected { bytes = bytes.saturating_sub(size); }
+        bytes == 0
+    }).map(|last| last + 1)
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Stencil {
     serial: u32,
     clear: u8,
@@ -1368,6 +1417,10 @@ impl AtlasTransfers {
         false
     }
 
+    fn reserving(&self, model: &Arc<CpuMotionModel>, source: &CpuTexture) -> bool {
+        self.background.as_ref().is_some_and(|upload| upload.target.reserves(model, source))
+    }
+
     fn reserved_texture_bytes(&self) -> usize {
         if let Some(upload) = &self.background
             && let AtlasUploadTarget::New { bytes, .. } = &upload.target
@@ -1378,9 +1431,17 @@ impl AtlasTransfers {
     }
 }
 
+#[derive(Clone)]
 enum AtlasUploadTarget {
     Existing(wgpu::Texture),
-    New { owner: Weak<CpuMotionModel>, identity: usize, bytes: usize },
+    New { owner: Weak<CpuMotionModel>, identity: usize, bytes: usize, claimed: Arc<AtomicBool> },
+}
+
+impl AtlasUploadTarget {
+    fn reserves(&self, model: &Arc<CpuMotionModel>, source: &CpuTexture) -> bool {
+        matches!(self, Self::New { owner, identity, .. }
+            if *identity == std::ptr::from_ref(source) as usize && owner.as_ptr() == Arc::as_ptr(model))
+    }
 }
 
 struct PendingAtlasUpload {
@@ -1402,9 +1463,9 @@ struct AtlasUploadReceipt {
 
 struct AtlasUploadWork {
     queue: wgpu::Queue,
-    texture: Option<wgpu::Texture>,
+    target: AtlasUploadTarget,
     model: Arc<CpuMotionModel>,
-    name: String,
+    key: CpuTextureKey,
     rows: std::ops::Range<u32>,
     rows_per_submission: u32,
     stream_device: Option<wgpu::Device>,
@@ -1415,21 +1476,25 @@ struct AtlasUploadWork {
 impl AtlasUploadWork {
     fn submit(self) {
         let started = Instant::now();
-        let source = &self.model.textures[&self.name];
-        let allocation = if self.texture.is_none() {
-            // The retained load is the consumer. Cancellation before dispatch
-            // leaves only this job's reference to a cold model.
-            if Arc::strong_count(&self.model) == 1 { return; }
-            let device = self.stream_device.as_ref().unwrap();
-            let allocation = create_atlas_texture(device, source);
-            report(&format!("emote_atlas_load_worker_allocate_bytes={} allocate_us={}",
-                source.width * source.height * 4, started.elapsed().as_micros()));
-            Some(allocation)
-        } else {
-            None
+        let Some(source) = self.model.textures.by_key(&self.key) else { return; };
+        let allocation = match &self.target {
+            AtlasUploadTarget::Existing(_) => None,
+            AtlasUploadTarget::New { bytes, claimed, .. } => {
+                // The load may be abandoned or exact demand may claim the
+                // reservation while this job is still waiting for dispatch.
+                if Arc::strong_count(&self.model) == 1 || claimed.swap(true, Ordering::Relaxed) { return; }
+                let device = self.stream_device.as_ref().unwrap();
+                let allocation = create_atlas_texture(device, source);
+                report(&format!("emote_atlas_load_worker_allocate_bytes={bytes} allocate_us={}",
+                    started.elapsed().as_micros()));
+                Some(allocation)
+            }
         };
-        let texture = self.texture.as_ref().or_else(|| allocation.as_ref().map(|(texture, _)| texture)).unwrap();
-        let pixels = source.upload_pixels().0;
+        let texture = match (&self.target, &allocation) {
+            (AtlasUploadTarget::Existing(texture), _) | (_, Some((texture, _))) => texture,
+            _ => return,
+        };
+        let Ok((pixels, _)) = source.upload_pixels() else { return; };
         let upload_started = Instant::now();
         let deadline = upload_started + ATLAS_UPLOAD_WINDOW;
         let mut last: Option<SubmittedAtlasUpload> = None;
@@ -1965,6 +2030,8 @@ pub(super) struct EmoteRaster {
     fade_alpha_layout: wgpu::BindGroupLayout,
     tint: wgpu::ComputePipeline,
     tint_layout: wgpu::BindGroupLayout,
+    tint_params: wgpu::Buffer,
+    tint_param_stride: u64,
     fade_params: wgpu::Buffer,
     fade_empty_alpha: wgpu::Buffer,
     fade_sources: VecDeque<(EmoteRasterFrame, wgpu::Buffer)>,
@@ -2071,6 +2138,8 @@ impl EmoteRaster {
         }
         drop(validation);
         let source = |size, usage| buffer(device, size, usage);
+        let uniform_upload = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
+        let tint_param_stride = 32u64.next_multiple_of(u64::from(device.limits().min_uniform_buffer_offset_alignment));
         let mesh = match mesh::MeshRaster::new(device) {
             Ok(mesh) => Some(mesh),
             Err(error) => { report(&format!("emote_mesh_fallback reason={error:#}")); None }
@@ -2084,7 +2153,8 @@ impl EmoteRaster {
             fade_prepare_layout: fade_prepare.get_bind_group_layout(0), fade_prepare,
             fade_alpha_layout: fade_alpha.get_bind_group_layout(0), fade_alpha,
             tint_layout: tint.get_bind_group_layout(0), tint,
-            fade_params: source(32, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST),
+            tint_params: source(tint_param_stride * mesh::MAX_BATCHED_TINTS as u64, uniform_upload),
+            tint_param_stride, fade_params: source(32, uniform_upload),
             fade_empty_alpha: buffer(device, 4, TARGET),
             fade_sources: VecDeque::new(), fade_outputs: OutputPool::new(),
             atlases: VecDeque::new(), atlas_bytes: 0, atlas_batch_models: Vec::new(),
@@ -2127,8 +2197,12 @@ impl EmoteRaster {
     }
 
     fn acquire_output(&mut self, device: &wgpu::Device, bytes: u64) -> (Arc<wgpu::Buffer>, bool) {
-        self.fade_outputs.acquire(bytes, u64::from(device.limits().max_storage_buffer_binding_size),
-            |capacity| buffer(device, capacity, TARGET))
+        let result = self.fade_outputs.acquire(bytes, u64::from(device.limits().max_storage_buffer_binding_size),
+            |capacity| buffer(device, capacity, TARGET));
+        if let Some(mesh) = &mut self.mesh {
+            mesh.prune_output_bindings();
+        }
+        result
     }
 
     fn atlas(
@@ -2145,6 +2219,16 @@ impl EmoteRaster {
             atlas.used_by_draw = true;
             return Ok(atlas);
         }
+        if let Some(pending) = &self.atlas_transfers.background
+            && pending.target.reserves(owner, source)
+            && let AtlasUploadTarget::New { claimed, .. } = &pending.target
+        {
+            if !claimed.swap(true, Ordering::Relaxed) {
+                self.atlas_transfers.background = None;
+            } else {
+                self.poll_atlas_upload();
+            }
+        }
         let index = self.atlas_storage(device, owner, source, false)?
             .context("E-mote atlas allocation was declined")?;
         if !self.atlases[index].resident() {
@@ -2152,7 +2236,7 @@ impl EmoteRaster {
                 bail!("E-mote atlas upload is awaiting submission");
             }
             let started = Instant::now();
-            let pixels = source.upload_pixels().0;
+            let pixels = source.upload_pixels()?.0;
             let stride = source.width * 4;
             let mut bytes = 0;
             while !self.atlases[index].resident() {
@@ -2171,28 +2255,29 @@ impl EmoteRaster {
 
     fn stage_scene_atlas(
         &mut self, device: &wgpu::Device, queue: &wgpu::Queue,
-        model: &Arc<CpuMotionModel>, name: &str, budget: &mut usize, background: bool,
+        model: &Arc<CpuMotionModel>, texture: &CpuTexture, budget: &mut usize, background: bool,
     ) -> Result<Option<bool>> {
-        let texture = &model.textures[name];
         let stride = texture.width * 4;
-        if *budget < stride || (background && self.atlas_transfers.staging()) {
+        if *budget < stride || (background && self.atlas_transfers.staging())
+            || self.atlas_transfers.reserving(model, texture)
+        {
             return Ok(Some(self.scene_atlas_tail(model, texture) == 0));
         }
         let Some(index) = self.atlas_storage(device, model, texture, false)? else { return Ok(None) };
+        if self.atlas_transfers.uploading(&self.atlases[index].texture) { return Ok(Some(false)); }
         if background && !self.atlases[index].resident() {
-            *budget -= self.enqueue_atlas_rows(queue, model, name, Some(index), *budget, None);
+            *budget -= self.enqueue_atlas_rows(queue, model, texture, Some(index), *budget, None);
             return Ok(Some(false));
         }
         let atlas = &mut self.atlases[index];
-        *budget -= atlas.upload(queue, texture.upload_pixels().0, *budget);
+        *budget -= atlas.upload(queue, texture.upload_pixels()?.0, *budget);
         Ok(Some(atlas.resident()))
     }
 
     #[cfg(windows)]
     fn enqueue_loading_atlas(&mut self, device: &wgpu::Device, queue: &wgpu::Queue,
-        model: &Arc<CpuMotionModel>, name: &str, budget: usize,
+        model: &Arc<CpuMotionModel>, source: &CpuTexture, budget: usize,
     ) -> Result<usize> {
-        let source = &model.textures[name];
         let identity = std::ptr::from_ref(source) as usize;
         let owner = Arc::downgrade(model);
         let index = self.atlases.iter().position(|atlas|
@@ -2201,13 +2286,13 @@ impl EmoteRaster {
         if index.is_none() && self.reserve_atlas_space(device, source, true)?.is_none() {
             return Ok(0);
         }
-        Ok(self.enqueue_atlas_rows(queue, model, name, index, budget, Some(device)))
+        Ok(self.enqueue_atlas_rows(queue, model, source, index, budget, Some(device)))
     }
 
     fn enqueue_atlas_rows(&mut self, queue: &wgpu::Queue, model: &Arc<CpuMotionModel>,
-        name: &str, index: Option<usize>, budget: usize, stream_device: Option<&wgpu::Device>,
+        source: &CpuTexture, index: Option<usize>, budget: usize, stream_device: Option<&wgpu::Device>,
     ) -> usize {
-        let source = &model.textures[name];
+        let Some(key) = source.key() else { return 0; };
         let stride = source.width * 4;
         let height = source.height as u32;
         let atlas = index.map(|index| &self.atlases[index]);
@@ -2217,17 +2302,18 @@ impl EmoteRaster {
         let bytes = rows_per_submission as usize * stride;
         let end = if stream_device.is_some() { height } else { start + rows_per_submission };
         let (send, receipt) = mpsc::channel();
-        let work = AtlasUploadWork {
-            queue: queue.clone(), texture: atlas.map(|atlas| atlas.texture.clone()), model: Arc::clone(model),
-            name: name.to_owned(), rows: start..end, rows_per_submission,
-            stream_device: stream_device.cloned(), queued_at: Instant::now(), receipt: send,
-        };
-        if !mesh::enqueue_atlas_upload(work) { return 0; }
         let target = atlas.map_or_else(|| AtlasUploadTarget::New {
             owner: Arc::downgrade(model),
             identity: std::ptr::from_ref(source) as usize,
-            bytes: source.upload_pixels().0.len(),
+            bytes: source.upload_byte_len(),
+            claimed: Arc::new(AtomicBool::new(false)),
         }, |atlas| AtlasUploadTarget::Existing(atlas.texture.clone()));
+        let work = AtlasUploadWork {
+            queue: queue.clone(), target: target.clone(), model: Arc::clone(model),
+            key: key.clone(), rows: start..end, rows_per_submission,
+            stream_device: stream_device.cloned(), queued_at: Instant::now(), receipt: send,
+        };
+        if !mesh::enqueue_atlas_upload(work) { return 0; }
         self.atlas_transfers.background = Some(PendingAtlasUpload { target, bytes, receipt });
         bytes
     }
@@ -2245,13 +2331,9 @@ impl EmoteRaster {
                             atlas.uploaded_rows = submitted.end_row;
                         }
                     }
-                    AtlasUploadTarget::New { owner, identity, bytes } => {
+                    AtlasUploadTarget::New { owner, identity, bytes, .. } => {
                         let Some((texture, view)) = allocation else { return; };
-                        // Exact demand can create its own atlas after the load
-                        // deadline. Leave that entry and its submitted rows intact.
-                        if owner.strong_count() != 0 && !self.atlases.iter().any(|atlas|
-                            atlas.identity == identity && Weak::ptr_eq(&atlas.owner, &owner))
-                        {
+                        if owner.strong_count() != 0 {
                             self.atlas_bytes += bytes;
                             self.atlases.push_front(CachedAtlas {
                                 owner, identity, bytes, view, texture, mesh_binding: None,
@@ -2284,10 +2366,11 @@ impl EmoteRaster {
         model: &Arc<CpuMotionModel>, budget: usize,
     ) -> Result<usize> {
         for texture in model.textures.values() {
+            if !texture.pixels_available() { continue; }
             let Some(index) = self.atlas_storage(device, model, texture, true)? else { return Ok(0) };
             let atlas = &mut self.atlases[index];
             if self.atlas_transfers.uploading(&atlas.texture) { continue; }
-            let bytes = atlas.upload(queue, texture.upload_pixels().0, budget);
+            let bytes = atlas.upload(queue, texture.upload_pixels()?.0, budget);
             if bytes != 0 {
                 return Ok(bytes);
             }
@@ -2297,15 +2380,30 @@ impl EmoteRaster {
 
     fn begin_atlas_batch(&mut self) {
         self.atlas_batch_models.clear();
+        self.prune_orphaned_atlases();
         for atlas in &mut self.atlases {
             atlas.used_by_draw = false;
         }
+    }
+
+    fn prune_orphaned_atlases(&mut self) {
+        self.atlases.retain(|atlas| {
+            let keep = atlas.owner.strong_count() != 0 || self.atlas_transfers.uploading(&atlas.texture);
+            if !keep {
+                self.atlas_bytes -= atlas.bytes;
+                if let Some(mesh) = &mut self.mesh { mesh.evict_atlas_bindings(&atlas.view); }
+            }
+            keep
+        });
     }
 
     fn atlas_storage(
         &mut self, device: &wgpu::Device, owner: &Arc<CpuMotionModel>, source: &CpuTexture,
         preloading: bool,
     ) -> Result<Option<usize>> {
+        if self.atlas_transfers.reserving(owner, source) {
+            return Ok(None);
+        }
         let identity = std::ptr::from_ref(source) as usize;
         let owner_id = Arc::downgrade(owner);
         if let Some(index) = self.atlases.iter().position(|entry|
@@ -2339,39 +2437,45 @@ impl EmoteRaster {
         preloading: bool,
     ) -> Result<Option<usize>> {
         let limit = device.limits().max_texture_dimension_2d as usize;
-        let bytes = source.upload_pixels().0.len();
+        let bytes = source.upload_byte_len();
         if source.width.max(source.height) > limit || source.width.min(source.height) == 0
             || source.width * source.height * 4 != bytes || bytes > MAX_ATLAS_BYTES
         {
             bail!("E-mote atlas exceeds device limits");
         }
-        self.atlases.retain(|entry| {
-            let keep = entry.owner.strong_count() != 0;
-            if !keep { self.atlas_bytes -= entry.bytes; }
-            keep
-        });
+        self.prune_orphaned_atlases();
         // Speculation may replace inactive entries, but must leave every draw
         // and current scene model resident. Both budgets have explicit bounds.
         let budget = if preloading { ATLAS_STAGE_LIMIT } else { ATLAS_DRAW_LIMIT };
         let reserved = self.atlas_transfers.reserved_texture_bytes();
+        let required = (self.atlas_bytes + reserved + bytes).saturating_sub(budget);
+        let protected = |atlas: &CachedAtlas| {
+            atlas.used_by_draw || self.atlas_transfers.uploading(&atlas.texture) || self.atlas_batch_models.iter()
+                .any(|owner| Weak::ptr_eq(owner, &atlas.owner))
+        };
+        let Some(prefix) = atlas_eviction_prefix(self.atlases.iter().map(|atlas| (atlas.bytes, protected(atlas))), required)
+        else {
+            static REPORTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if REPORTS.fetch_add(1, Ordering::Relaxed) < 16 {
+                report(&format!("emote_atlas_declined reason=active_budget speculative={preloading} resident_bytes={} reserved_bytes={reserved} requested_bytes={bytes} limit={budget}", self.atlas_bytes));
+            }
+            return Ok(None);
+        };
+        if prefix == 0 { return Ok(Some(bytes)); }
+        let mut index = 0;
         let mut evicted = 0;
         let mut evicted_bytes = 0;
-        while self.atlas_bytes + reserved + bytes > budget {
-            let Some(index) = atlas_eviction_candidate(self.atlases.iter().map(|atlas| {
-                atlas.used_by_draw || self.atlas_transfers.uploading(&atlas.texture) || self.atlas_batch_models.iter()
-                    .any(|owner| Weak::ptr_eq(owner, &atlas.owner))
-            })) else {
-                static REPORTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-                if REPORTS.fetch_add(1, Ordering::Relaxed) < 16 {
-                    report(&format!("emote_atlas_declined reason=active_budget speculative={preloading} resident_bytes={} reserved_bytes={reserved} requested_bytes={bytes} limit={budget}", self.atlas_bytes));
-                }
-                return Ok(None);
-            };
-            let atlas = self.atlases.remove(index).unwrap();
-            self.atlas_bytes -= atlas.bytes;
-            evicted += 1;
-            evicted_bytes += atlas.bytes;
-        }
+        self.atlases.retain(|atlas| {
+            let evict = index < prefix && !protected(atlas);
+            index += 1;
+            if evict {
+                evicted += 1;
+                evicted_bytes += atlas.bytes;
+                if let Some(mesh) = &mut self.mesh { mesh.evict_atlas_bindings(&atlas.view); }
+            }
+            !evict
+        });
+        self.atlas_bytes -= evicted_bytes;
         if evicted != 0 {
             report(&format!(
                 "emote_atlas_evictions={evicted} evicted_bytes={evicted_bytes} resident_bytes={}",
@@ -2512,7 +2616,7 @@ impl EmoteRaster {
                 if let Some(geometry) = prepared.indexed {
                     let evaluated = started.map(|_| Instant::now());
                     return self.render_prepared_indexed(device, queue, model, &prepared.draws,
-                        failed, started, evaluated, geometry);
+                        failed, started, evaluated, geometry, !allow_warnings && !CAPTURING.get());
                 }
                 let draws = prepared.draws.iter().cloned().map(|draw| Ok(Draw {
                     mesh: draw.mesh.restore(model)?, stencil: draw.stencil,
@@ -3034,7 +3138,7 @@ mod tests {
         let poses = colors.map(|Color { r, g, b, a }| {
             let allocation = Arc::new(buffer(&raster.device, bytes, TARGET));
             raster.queue.write_buffer(&allocation, 0, &[r, g, b, a].repeat((bytes / 4) as usize));
-            raster.bind_fade_output(size, [0; 2], allocation, bytes, None).unwrap()
+            raster.bind_fade_output(size, [0; 2], allocation, bytes, None, None).unwrap()
         });
         RASTER.replace(Some(raster));
 
@@ -3053,7 +3157,7 @@ mod tests {
             let blended = if count == 1 {
                 blend_emote(&mut canvas, &poses[0], modes[0])?
             } else {
-                blend_scene_emote_pair(&mut canvas, (&poses[0], modes[0]), (&poses[1], modes[1]))?
+                blend_scene_emote_group(&mut canvas, &[(&poses[0], modes[0]), (&poses[1], modes[1])])?
             };
             assert!(blended);
             RASTER.with_borrow_mut(|slot| {
@@ -3212,9 +3316,12 @@ mod tests {
 
     #[test]
     fn active_atlas_overbudget_declines_without_evicting_live_entries() {
-        assert_eq!(atlas_eviction_candidate([true, true, true, true].into_iter()), None);
-        assert_eq!(atlas_eviction_candidate([true, false, true].into_iter()), Some(1));
-        assert_eq!(atlas_eviction_candidate([].into_iter()), None);
+        let candidates = [(40, true), (20, false), (10, true), (30, false), (50, true)];
+        assert_eq!(atlas_eviction_prefix(candidates.into_iter(), 0), Some(0));
+        assert_eq!(atlas_eviction_prefix(candidates.into_iter(), 20), Some(2));
+        assert_eq!(atlas_eviction_prefix(candidates.into_iter(), 21), Some(4));
+        assert_eq!(atlas_eviction_prefix(candidates.into_iter(), 51), None);
+        assert_eq!(atlas_eviction_prefix([].into_iter(), 1), None);
     }
 
     #[test]
@@ -3226,7 +3333,7 @@ mod tests {
         let pixels: Vec<u8> = (0..=255).flat_map(|v| [v, 255 - v, v / 2, v]).collect();
         let source = Arc::new(buffer(&raster.device, pixels.len() as u64, TARGET));
         raster.queue.write_buffer(&source, 0, &pixels);
-        let frame = raster.bind_fade_output([256, 1], [-2, 3], source, pixels.len() as u64, None).unwrap();
+        let frame = raster.bind_fade_output([256, 1], [-2, 3], source, pixels.len() as u64, None, None).unwrap();
         RASTER.with_borrow_mut(|slot| *slot = Some(raster));
         for argb in [0x00000000u32, 0xffffffff, 0x7f814023, 0x01010101, 0x807f8081] {
             let actual = tint_emote_surface(&frame, argb).context("tint must retain a resident device frame")?;
@@ -3249,7 +3356,7 @@ mod tests {
     fn gpu_retiring_renderer_invalidates_held_device_pose_without_readback() -> Result<()> {
         let raster = Raster::new()?;
         let output = Arc::new(buffer(&raster.device, 4, TARGET));
-        let frame = raster.bind_fade_output([1, 1], [0, 0], output, 4, None).unwrap();
+        let frame = raster.bind_fade_output([1, 1], [0, 0], output, 4, None, None).unwrap();
         assert!(frame.is_valid());
         drop(raster);
         assert!(!frame.is_valid());
@@ -3268,9 +3375,9 @@ mod tests {
         let models: Vec<_> = (0..4).map(|i| {
             let mut model = template.clone();
             model.textures.clear();
-            model.textures.insert("test".into(), CpuTexture::from_rgba(4096, 4096, vec![i; 64 * 1024 * 1024]).unwrap());
-            Arc::new(model)
-        }).collect();
+            model.textures.insert("test".into(), CpuTexture::from_rgba(4096, 4096, vec![i; 64 * 1024 * 1024])?)?;
+            Ok(Arc::new(model))
+        }).collect::<Result<_>>()?;
         let mut raster = Raster::new()?;
         raster.ensure_emote()?;
         let emote = raster.emote.as_mut().unwrap();
@@ -3288,15 +3395,15 @@ mod tests {
             emote.begin_atlas_batch();
             emote.atlas_batch_models.extend(models.iter().map(Arc::downgrade));
             for model in &models {
-                let source = &model.textures["test"];
+                let source = model.textures.get("test").context("test atlas")?;
                 let index = emote.atlas_storage(&raster.device, model, source, false)?.unwrap();
                 let atlas = &mut emote.atlases[index];
                 assert_eq!(atlas.uploaded_rows, 4096);
-                assert_eq!(atlas.upload(&raster.queue, source.upload_pixels().0, usize::MAX), 0);
+                assert_eq!(atlas.upload(&raster.queue, source.upload_pixels()?.0, usize::MAX), 0);
             }
         }
         let overflow = Arc::new((*models[0]).clone());
-        assert!(emote.atlas_storage(&raster.device, &overflow, &overflow.textures["test"], false)?.is_none());
+        assert!(emote.atlas_storage(&raster.device, &overflow, overflow.textures.get("test").context("test atlas")?, false)?.is_none());
         assert_eq!(emote.atlases.len(), 4);
         assert_eq!(emote.atlas_bytes, ATLAS_DRAW_LIMIT);
         Ok(())
@@ -3312,14 +3419,14 @@ mod tests {
         let mut model = CpuMotionModel::load(&resource)?;
         model.textures.clear();
         let atlas_bytes = 8 * 1024 * 1024;
-        model.textures.insert("test".into(), CpuTexture::from_rgba(2048, 1024, vec![37; atlas_bytes])?);
+        model.textures.insert("test".into(), CpuTexture::from_rgba(2048, 1024, vec![37; atlas_bytes])?)?;
         let model = Arc::new(model);
-        let texture = &model.textures["test"];
+        let texture = model.textures.get("test").context("test atlas")?;
         let mut raster = Raster::new()?;
         raster.ensure_emote()?;
         let emote = raster.emote.as_mut().unwrap();
         let mut remaining = SCENE_ATLAS_STAGE_BYTES;
-        assert_eq!(emote.stage_scene_atlas(&raster.device, &raster.queue, &model, "test", &mut remaining, false)?, Some(false));
+        assert_eq!(emote.stage_scene_atlas(&raster.device, &raster.queue, &model, texture, &mut remaining, false)?, Some(false));
         assert_eq!(remaining, 0);
         super::super::submit_gpu_commands(&raster.queue, []);
 
@@ -3331,7 +3438,7 @@ mod tests {
         });
         assert_eq!(emote.atlases[0].uploaded_rows, 768);
         assert_eq!(emote.atlas_bytes, atlas_bytes);
-        assert_eq!(emote.stage_scene_atlas(&raster.device, &raster.queue, &model, "test", &mut remaining, false)?, Some(false));
+        assert_eq!(emote.stage_scene_atlas(&raster.device, &raster.queue, &model, texture, &mut remaining, false)?, Some(false));
 
         // Exact consumers can complete the remaining rows in order.
         let exact_texture = emote.atlas(&raster.device, &raster.queue, &model, texture)?.texture.clone();
@@ -3350,7 +3457,7 @@ mod tests {
             let mut emote = EmoteRaster::new(&raster.device, Arc::clone(&raster.readback_buffers))?;
             let mut remaining = SCENE_ATLAS_STAGE_BYTES;
             assert_eq!(emote.stage_scene_atlas(
-                &raster.device, &raster.queue, &model, "test", &mut remaining, true,
+                &raster.device, &raster.queue, &model, texture, &mut remaining, true,
             )?, Some(false));
             assert_eq!(remaining, 0);
             assert_eq!(emote.atlases[0].uploaded_rows, 0);
@@ -3365,16 +3472,16 @@ mod tests {
             assert_eq!(emote.atlas_transfers.bytes, SCENE_ATLAS_STAGE_BYTES);
             assert!(emote.atlas(&raster.device, &raster.queue, &model, texture)?.resident());
 
-            // A fresh load reserves texture bytes before the worker allocates.
-            // An exact draw can still finish using its own texture on deadline.
+            // Reserve one allocation while the cold model is on the worker.
             let mut emote = EmoteRaster::new(&raster.device, Arc::clone(&raster.readback_buffers))?;
             assert_eq!(emote.enqueue_loading_atlas(&raster.device, &raster.queue, &model,
-                "test", ATLAS_TRANSFER_BYTES)?, atlas_bytes);
+                texture, ATLAS_TRANSFER_BYTES)?, atlas_bytes);
             assert!(emote.atlases.is_empty());
             assert_eq!(emote.atlas_transfers.reserved_texture_bytes(), atlas_bytes);
-            let index = emote.atlas_storage(&raster.device, &model, texture, false)?.unwrap();
-            let exact_texture = emote.atlases[index].texture.clone();
-            assert!(emote.atlas(&raster.device, &raster.queue, &model, texture)?.resident());
+            assert!(emote.atlas_storage(&raster.device, &model, texture, false)?.is_none());
+            let mut remaining = SCENE_ATLAS_STAGE_BYTES;
+            assert_eq!(emote.stage_scene_atlas(&raster.device, &raster.queue, &model, texture, &mut remaining, false)?, Some(false));
+            assert_eq!(remaining, SCENE_ATLAS_STAGE_BYTES);
             let deadline = Instant::now() + Duration::from_secs(2);
             while emote.atlas_transfers.staging() && Instant::now() < deadline {
                 emote.poll_atlas_upload();
@@ -3383,8 +3490,39 @@ mod tests {
             assert_eq!(emote.atlas_transfers.reserved_texture_bytes(), 0);
             assert_eq!(emote.atlas_bytes, atlas_bytes);
             assert_eq!(emote.atlases.len(), 1);
-            assert_eq!(emote.atlases[0].texture, exact_texture);
-            assert!(emote.atlases[0].resident());
+            let warmed_texture = emote.atlases[0].texture.clone();
+            let exact = emote.atlas(&raster.device, &raster.queue, &model, texture)?;
+            assert_eq!(exact.texture, warmed_texture);
+            assert!(exact.resident());
+
+            // Hold the upload's receipt open to exercise both sides of the
+            // claim independent of how quickly the submit worker runs.
+            for worker_claimed in [false, true] {
+                let mut emote = EmoteRaster::new(&raster.device, Arc::clone(&raster.readback_buffers))?;
+                let (send, receipt) = mpsc::channel();
+                let claimed = Arc::new(AtomicBool::new(worker_claimed));
+                emote.atlas_transfers.background = Some(PendingAtlasUpload {
+                    target: AtlasUploadTarget::New {
+                        owner: Arc::downgrade(&model), identity: std::ptr::from_ref(texture) as usize,
+                        bytes: atlas_bytes, claimed: Arc::clone(&claimed),
+                    },
+                    bytes: atlas_bytes,
+                    receipt,
+                });
+                if worker_claimed {
+                    assert!(emote.atlas(&raster.device, &raster.queue, &model, texture).is_err());
+                    assert!(emote.atlases.is_empty());
+                    assert_eq!(emote.atlas_transfers.reserved_texture_bytes(), atlas_bytes);
+                    drop(send);
+                    emote.poll_atlas_upload();
+                } else {
+                    assert!(emote.atlas(&raster.device, &raster.queue, &model, texture)?.resident());
+                    assert!(claimed.load(Ordering::Relaxed));
+                    assert_eq!(emote.atlases.len(), 1);
+                    assert_eq!(emote.atlas_bytes, atlas_bytes);
+                }
+                assert_eq!(emote.atlas_transfers.reserved_texture_bytes(), 0);
+            }
         }
         Ok(())
     }
@@ -3690,8 +3828,8 @@ mod tests {
             expected.push((frame.origin(), rgba));
         }
         let tinted_expected = tint_emote_surface(&render(&players[1])?, 0xff80ff40).context("reference tint")?;
-        assert_eq!(submission.pending_poses(), 0, "tint must submit the source pose");
         let tinted_expected = tinted_expected.rgba().unwrap().to_vec();
+        assert_eq!(submission.pending_poses(), 0, "CPU tint readback must submit the source pose");
         batch.finish()?;
         assert!(expected.windows(2).all(|pair| pair[0] != pair[1]));
 
@@ -3704,17 +3842,9 @@ mod tests {
         let batch = begin_emote_batch()?;
         prepare_emote_poses(&references);
         let mut frames = Vec::new();
-        #[cfg(windows)]
-        let queue_full_batch = mesh::mesh_async_encode_enabled();
-        #[cfg(not(windows))]
-        let queue_full_batch = false;
         for (index, player) in players.iter().enumerate() {
             frames.push(render(player)?);
-            let pending = if (index < 3 || queue_full_batch) && mesh::batch_submissions_enabled() {
-                index + 1
-            } else {
-                0
-            };
+            let pending = if mesh::batch_submissions_enabled() { index + 1 } else { 0 };
             assert_eq!(submission.pending_poses(), pending);
         }
         batch.seal();
@@ -3731,10 +3861,16 @@ mod tests {
         if mesh::batch_submissions_enabled() {
             assert_eq!(submission.pending_poses(), 2);
         }
-        batch.seal();
+        let first_tint = tint_emote_surface(&first, 0x807f8081).context("first batched tint")?;
         let second = tint_emote_surface(&second, 0xff80ff40).context("batched tint")?;
-        assert_eq!(submission.pending_poses(), 0);
+        if mesh::batch_submissions_enabled() {
+            assert_eq!(submission.pending_poses(), 2, "both tints stay with their source poses");
+        }
+        batch.seal();
         assert_eq!(first.rgba().unwrap(), expected[0].1.as_slice());
+        let first_expected: Vec<_> = expected[0].1.iter().enumerate().map(|(i, &value)|
+            ((u32::from(value) * [127, 128, 129, 128][i % 4] + 127) / 255) as u8).collect();
+        assert_eq!(first_tint.rgba().unwrap(), first_expected);
         assert_eq!(second.rgba().unwrap(), tinted_expected.as_slice());
         batch.finish()?;
 
@@ -3778,9 +3914,9 @@ mod tests {
         let resource = EmoteResource::decode(&bytes)?;
         let mut model = CpuMotionModel::load(&resource)?;
         model.textures.clear();
-        model.textures.insert("mask".into(), CpuTexture::from_rgba(4, 4, [255u8; 4].repeat(16))?);
+        model.textures.insert("mask".into(), CpuTexture::from_rgba(4, 4, [255u8; 4].repeat(16))?)?;
         let color: Vec<_> = (0..16).flat_map(|i| [i * 11, 255 - i * 9, i * 7, [0, 64, 65, 255][usize::from(i % 4)]]).collect();
-        model.textures.insert("color".into(), CpuTexture::from_rgba(4, 4, color)?);
+        model.textures.insert("color".into(), CpuTexture::from_rgba(4, 4, color)?)?;
         let model = Arc::new(model);
         let viewport = CpuViewport { width: 16, height: 16, origin_x: 0., origin_y: 0., scale: 1., time_units_per_frame: 1. };
         let rect = vec![[1., 1., 0., 0.], [14., 1., 4., 0.], [1., 14., 0., 4.], [14., 14., 4., 4.]];
@@ -3796,7 +3932,9 @@ mod tests {
             ("color", rect, 0.1, mask, 0, None),
         ];
         let build_mesh = |source: &'static str, vertices: Vec<[f64; 4]>, opacity| {
-            EmoteSpriteMesh::from_grid(source, &model.textures[source], opacity, vertices,
+            let texture = model.textures.get(source)
+                .ok_or(cs2_runtime::emote::EmoteError::InvalidResource("test atlas"))?;
+            EmoteSpriteMesh::from_grid(source, texture, opacity, vertices,
                 CpuMeshGrid { columns: 1, rows: 1 })
         };
         let draws = || specs.iter().map(|(source, vertices, opacity, stencil, reference, operation)| Ok(Draw {
@@ -3956,7 +4094,7 @@ mod tests {
         let crop = Arc::new(buffer(&raster.device, old_rgba.len() as u64, TARGET));
         raster.queue.write_buffer(&crop, 0, &old_rgba);
         let cpu_old = EmoteRasterFrame::new(3, 1, [-1, 1], old_rgba)?.into_viewport([4, 3])?;
-        let old = raster.bind_fade_output([3, 1], [-1, 1], crop, 12, None).unwrap();
+        let old = raster.bind_fade_output([3, 1], [-1, 1], crop, 12, None, None).unwrap();
         RASTER.with_borrow_mut(|slot| *slot = Some(raster));
         let expanded = expand_emote_surface(&old, [4, 3]).context("device surface expand")?;
         assert!(expanded.device().is_some());
@@ -3970,7 +4108,7 @@ mod tests {
                 let raster = slot.as_ref().unwrap();
                 let pixels = Arc::new(buffer(&raster.device, new_rgba.len() as u64, TARGET));
                 raster.queue.write_buffer(&pixels, 0, &new_rgba);
-                raster.bind_fade_output([4, 3], [0, 0], pixels, new_rgba.len() as u64, None)
+                raster.bind_fade_output([4, 3], [0, 0], pixels, new_rgba.len() as u64, None, None)
             }).context("resident incoming frame")?;
             let (old_adjusted, new_adjusted, alpha_class) =
                 prepare_emote_surfaces(&expanded, &device_next).context("device fade endpoint preparation")?;
@@ -4028,7 +4166,7 @@ mod tests {
             staged += bytes;
             super::super::submit_gpu_commands(&raster.queue, []);
         }
-        assert_eq!(staged, atlas.upload_pixels().0.len());
+        assert_eq!(staged, atlas.upload_byte_len());
         let viewport = CpuViewport {
             width: 1280, height: 720, origin_x: 640.0, origin_y: 600.0,
             scale: 1.0, time_units_per_frame: 1.0,

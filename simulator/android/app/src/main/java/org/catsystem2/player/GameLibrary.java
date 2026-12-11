@@ -256,7 +256,7 @@ final class GameLibrary {
                     GameFolder parent = authorizedParent(tree, folder, grants);
                     if (parent != null) game = parent;
                 }
-                String identity = key(game.tree, game.root.id);
+                String identity = documentKey(game.tree, game.root.id);
                 GameFolder known = games.get(identity);
                 if (known == null || (known.system == null && game.system != null)
                         || (!grants.contains(known.tree) && grants.contains(game.tree))) {
@@ -344,24 +344,28 @@ final class GameLibrary {
         for (Entry entry : entries()) {
             existing.put(entry.key, entry);
             if (entry.tree == null) continue;
-            byDocument.put(key(entry.tree, entry.document), entry);
-            if (!entry.systemDocument.isEmpty()) systems.add(key(entry.tree, entry.systemDocument));
+            byDocument.put(documentKey(entry.tree, entry.document), entry);
+            if (!entry.systemDocument.isEmpty()) systems.add(documentKey(entry.tree, entry.systemDocument));
         }
         for (GameFolder game : games.values()) {
-            if (game.system != null) systems.add(key(game.tree, game.system.id));
+            if (game.system != null) systems.add(documentKey(game.tree, game.system.id));
         }
         SharedPreferences.Editor changes = settings.edit();
         for (Map.Entry<String, GameFolder> item : games.entrySet()) {
-            String rootKey = item.getKey();
+            String document = item.getKey();
             GameFolder game = item.getValue();
-            if (game.system == null && systems.contains(rootKey)) continue;
-            Entry root = byDocument.get(rootKey);
+            if (game.system == null && systems.contains(document)) continue;
+            Entry root = byDocument.get(document);
+            String rootKey = root == null ? digest(document) : root.key;
             if (root == null) root = previousEntry(existing, grants, game.tree, game.root.id, rootKey);
             String systemId = game.system == null ? "" : game.system.id;
-            String systemKey = game.system == null ? "" : key(game.tree, systemId);
-            Entry oldSystem = byDocument.get(systemKey);
-            if (oldSystem == null && game.system != null) {
-                oldSystem = previousEntry(existing, grants, game.tree, systemId, systemKey);
+            Entry oldSystem = null;
+            if (game.system != null) {
+                String systemDocument = documentKey(game.tree, systemId);
+                oldSystem = byDocument.get(systemDocument);
+                if (oldSystem == null) {
+                    oldSystem = previousEntry(existing, grants, game.tree, systemId, digest(systemDocument));
+                }
             }
             // If both records exist, each keeps its own save identity.
             Entry previous = root != null ? root : oldSystem;
@@ -400,11 +404,6 @@ final class GameLibrary {
                 if (entry != null) return entry;
             }
         }
-        // Older APKs hashed the URI returned by DocumentsUI. The canonical
-        // tree URI still identifies that mirror if its original grant is gone.
-        Uri legacyTree = DocumentsContract.buildTreeDocumentUri(tree.getAuthority(), id);
-        Entry legacy = existing.get(digest(legacyTree.toString()));
-        if (legacy != null) return legacy;
         File game = mirror(canonical, "current");
         File saves = new File(files, "saves/" + canonical);
         return game.isDirectory() || saves.isDirectory()
@@ -564,16 +563,19 @@ final class GameLibrary {
         return changes.putString("entry." + entry.key, fields.toString());
     }
 
-    private static String key(Uri tree, String document) {
-        return digest(DocumentsContract.buildTreeDocumentUri(tree.getAuthority(), document).toString());
+    private static String documentKey(Uri tree, String document) {
+        return DocumentsContract.buildTreeDocumentUri(tree.getAuthority(), document).toString();
     }
 
     private static String digest(String value) {
         try {
             byte[] bytes = MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));
-            StringBuilder text = new StringBuilder(64);
-            for (byte item : bytes) text.append(String.format(Locale.ROOT, "%02x", item & 255));
-            return text.toString();
+            char[] text = new char[bytes.length * 2];
+            for (int i = 0; i < bytes.length; i++) {
+                text[i * 2] = Character.forDigit((bytes[i] & 255) >>> 4, 16);
+                text[i * 2 + 1] = Character.forDigit(bytes[i] & 15, 16);
+            }
+            return new String(text);
         } catch (NoSuchAlgorithmException error) {
             throw new IllegalStateException(error);
         }

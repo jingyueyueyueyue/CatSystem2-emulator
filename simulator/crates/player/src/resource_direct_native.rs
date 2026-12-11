@@ -3,6 +3,7 @@ use cs2_runtime::native_table::{ImageProducer703, ImageRecordLayers, ImageRecord
 use cs2_runtime::resource_router::ResourceMode;
 use cs2_script::{NativeReturn, Result, Vm};
 use super::{HeadlessPlayer, LoggingHost, expand_kcs_format, native_state_error, read_u32, trim_nul};
+use super::image_manager::ImageRecordDestination;
 
 #[path = "image_record_fill.rs"]
 mod fill;
@@ -34,6 +35,7 @@ struct ImageRecordPlan {
 
 impl LoggingHost<'_> {
     pub(super) fn image_records_native(&mut self, index: u32, args: &[u8], vm: &mut Vm) -> Result<NativeReturn> {
+        if index == 703 && let Some(result) = self.resume_image_records(vm)? { return Ok(result); }
         let table = self.data_services.ordinary_native_table.as_ref();
         if index == 704 {
             if args.len() != 8 { return Err(native_state_error("native 704 requires exactly 8 argument bytes")); }
@@ -88,16 +90,30 @@ impl LoggingHost<'_> {
         let count = read_u32(args, 8)? as i32;
         if count <= 0 { return Ok(NativeReturn::Value(0)); }
         let count = count as usize;
+        let destination = ImageRecordDestination {
+            base, count, wide: layout == ImageRecordLayout::Utf16,
+            portable: self.data_services.image_record_policy == ImageRecordPolicy::PortableStaticRuns,
+            narrow_compatibility: layers == Some(ImageRecordLayers::NarrowStaticRuns),
+            wide_compatibility: layers == Some(ImageRecordLayers::NarrowPrefixReadAsUtf16),
+        };
+        if self.async_image_records() {
+            validate_record_destination(vm, base, count, layout.stride())?;
+            return self.queue_image_records(name.clone(), destination);
+        }
+        self.commit_image_records(name, destination, vm)
+    }
+
+    pub(super) fn commit_image_records(&mut self, name: &str, destination: ImageRecordDestination, vm: &mut Vm) -> Result<NativeReturn> {
+        let ImageRecordDestination { base, count, wide, portable, narrow_compatibility, wide_compatibility } = destination;
+        let layout = if wide { ImageRecordLayout::Utf16 } else { ImageRecordLayout::Cp932 };
+        let layers = if narrow_compatibility { Some(ImageRecordLayers::NarrowStaticRuns) }
+            else if wide_compatibility { Some(ImageRecordLayers::NarrowPrefixReadAsUtf16) }
+            else { None };
         let stride = layout.stride();
-        if count > (64 * 1024 * 1024) / stride { return Err(native_state_error("native 703 image record count exceeds capacity")); }
-        record_address(base, count - 1, stride)?;
-        // Validate the complete records, including narrow/wide name tails,
-        // before creating an object. Regions and the high external domain
-        // must not be crossed by a record or by the complete array.
-        vm.read(base, count * stride)?;
+        validate_record_destination(vm, base, count, stride)?;
         // Clear only type and object. The narrow/wide name tail is retained.
         for i in 0..count { vm.write(record_address(base, i, stride)?, &[0; 8])?; }
-        let policy = self.data_services.image_record_policy;
+        let policy = if portable { ImageRecordPolicy::PortableStaticRuns } else { ImageRecordPolicy::PeCompatibility };
         let mut created = Vec::<(u32, u32)>::new();
         let result = (|| {
             self.visit_image_records(name, layout, layers, policy, count, |host, plan| {
@@ -106,7 +122,7 @@ impl LoggingHost<'_> {
                     // The ANM test chooses the object kind, but attach reads
                     // the HG body. Timeline loading/playback remains 624/625
                     // -> list 299/301 on the SAME shared entry object.
-                    let Some((path, bytes)) = host.read_managed_image_asset(&plan.name, false)? else { return Ok(()); };
+                    let Some((path, bytes)) = host.read_shared_image_asset(&plan.name, false)? else { return Ok(()); };
                     check_record_capacity(created.len(), count)?;
                     host.create_unowned_list_entry_source(&bytes, Some(&path))
                         .map_err(|_| native_state_error("native 703 multi-frame image object construction failed"))?
@@ -276,13 +292,9 @@ impl LoggingHost<'_> {
             self.resources.category_slot_name(slot, &decoded)
                 .map_err(|_| native_state_error("native 284 sound category resolution failed"))?
         };
-        let found = self.resources.resolve_mode_utf16(&name.encode_utf16().collect::<Vec<_>>(), ResourceMode::LooseFirst)
+        let found = self.resources.open_routed_media(&name, Some(ResourceMode::LooseFirst), 4 * 1024 * 1024 * 1024)
             .map_err(|_| native_state_error("native 284 sound routing failed"))?;
-        if let Some(found) = &found {
-            self.resources.open_media_candidate(found.value, 4 * 1024 * 1024 * 1024)
-                .map_err(|_| native_state_error("native 284 sound source open failed"))?;
-        }
-        let found = found.is_some();
+        let found = found.transpose().map_err(|_| native_state_error("native 284 sound source open failed"))?.is_some();
         Ok(NativeReturn::Value(u32::from(found)))
     }
 
@@ -313,6 +325,15 @@ impl LoggingHost<'_> {
         });
         Ok(NativeReturn::Value(u32::from(found)))
     }
+}
+
+fn validate_record_destination(vm: &Vm, base: u32, count: usize, stride: usize) -> Result<()> {
+    if count == 0 || count > (64 * 1024 * 1024) / stride {
+        return Err(native_state_error("native 703 image record count exceeds capacity"));
+    }
+    record_address(base, count - 1, stride)?;
+    // A full array must remain in one VM region, including its name tails.
+    vm.validate_read_range(base, count * stride)
 }
 
 fn record_address(base: u32, index: usize, stride: usize) -> Result<u32> {

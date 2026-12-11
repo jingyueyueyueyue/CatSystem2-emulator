@@ -12,7 +12,7 @@ mod vm_identity;
 mod lookahead;
 pub use lookahead::StaticNativeCall;
 mod sha256;
-pub use sha256::sha256;
+pub use sha256::{Sha256, sha256};
 pub use vm_snapshot::{VmExecutionSnapshot, VmSnapshotGroup};
 
 // Container validation and VM decoding must use one instruction-length table.
@@ -52,6 +52,7 @@ const MAX_SCRIPT_BYTES: usize = 256 * 1024 * 1024;
 const MAX_SCRIPT_ITEMS: usize = 1_000_000;
 const EXTERNAL_ADDRESS_BIT: u32 = 0x8000_0000;
 const NATIVE_CALL_OPCODE: u8 = 0x2b;
+const MAX_RETAINED_NATIVE_ARGUMENT_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ScriptError {
@@ -301,11 +302,37 @@ impl Operand {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Instruction {
     pub offset: usize,
     pub opcode: u8,
-    pub operands: Vec<Operand>,
+    pub operands: InstructionOperands,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InstructionOperands {
+    words: [Operand; 3],
+    count: u8,
+}
+
+impl InstructionOperands {
+    pub fn as_slice(&self) -> &[Operand] {
+        &self.words[..usize::from(self.count)]
+    }
+}
+
+impl std::ops::Deref for InstructionOperands {
+    type Target = [Operand];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl<const N: usize> PartialEq<[Operand; N]> for InstructionOperands {
+    fn eq(&self, other: &[Operand; N]) -> bool {
+        self.as_slice() == other
+    }
 }
 
 /// The executable opcode set established by the 2.6.1.90 reference corpus.
@@ -333,15 +360,27 @@ pub struct KcsHeader {
     pub decompressed_capacity: u32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct KcsProgram {
     pub header: KcsHeader,
-    pub code: Vec<u8>,
-    pub data: Vec<u8>,
+    code: Vec<u8>,
+    code_sha256: OnceLock<String>,
+    data: Vec<u8>,
+    data_sha256: OnceLock<String>,
     pub instructions: Vec<Instruction>,
     pub stack_size: usize,
     instruction_pages: Vec<InstructionPage>,
 }
+
+impl PartialEq for KcsProgram {
+    fn eq(&self, other: &Self) -> bool {
+        self.header == other.header && self.code == other.code && self.data == other.data
+            && self.instructions == other.instructions && self.stack_size == other.stack_size
+            && self.instruction_pages == other.instruction_pages
+    }
+}
+
+impl Eq for KcsProgram {}
 
 const INSTRUCTION_PAGE_BYTES: usize = u64::BITS as usize;
 
@@ -352,6 +391,26 @@ struct InstructionPage {
 }
 
 impl KcsProgram {
+    pub fn code(&self) -> &[u8] { &self.code }
+
+    pub fn code_sha256(&self) -> &str {
+        self.code_sha256.get_or_init(|| sha256(&self.code))
+    }
+
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    pub fn data_sha256(&self) -> &str {
+        self.data_sha256.get_or_init(|| sha256(&self.data))
+    }
+
+    pub fn retained_bytes(&self) -> usize {
+        self.code.capacity() + self.data.capacity()
+            + self.instructions.capacity() * size_of::<Instruction>()
+            + self.instruction_pages.capacity() * size_of::<InstructionPage>()
+    }
+
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < KCS_HEADER_LENGTH {
             return Err(ScriptError::Truncated {
@@ -496,7 +555,8 @@ impl KcsProgram {
         data.len()
             .checked_add(stack_size)
             .ok_or(ScriptError::StackOverflow)?;
-        let program = Self { header, code, data, instructions, stack_size, instruction_pages };
+        let program = Self { header, code, code_sha256: OnceLock::new(), data, data_sha256: OnceLock::new(), instructions,
+            stack_size, instruction_pages };
         for instruction in &program.instructions {
             let target_index = match instruction.opcode {
                 0x27..=0x2a => Some(0),
@@ -549,7 +609,7 @@ fn widen_legacy_cst_command_buffer(
     }
     let imm = Operand::immediate;
     let is = |instruction: &Instruction, opcode, operands: &[Operand]| {
-        instruction.opcode == opcode && instruction.operands == operands
+        instruction.opcode == opcode && instruction.operands.as_slice() == operands
     };
     for start in 1..instructions.len() {
         if !is(&instructions[start - 1], 0x31, &[imm(4)])
@@ -601,7 +661,7 @@ fn widen_legacy_cst_command_buffer(
         // Reserve the legacy global command buffer's size so argument pushes
         // and subsequent calls cannot overwrite the temporary string.
         let instruction = &mut instructions[start];
-        instruction.operands[0] = imm(COMMAND_CAPACITY);
+        instruction.operands.words[0] = imm(COMMAND_CAPACITY);
         let operand = instruction.offset + 2;
         code[operand..operand + 4].copy_from_slice(&COMMAND_CAPACITY.to_le_bytes());
     }
@@ -615,20 +675,21 @@ fn decode_instructions(code: &[u8]) -> Result<Vec<Instruction>> {
         let opcode = code[cursor];
         cursor += 1;
         let count = operand_count(opcode).ok_or(ScriptError::InvalidOpcode { offset, opcode })?;
-        let mut operands = Vec::with_capacity(count);
-        for _ in 0..count {
+        let mut words = [Operand::immediate(0); 3];
+        let operands = words.get_mut(..count).ok_or(ScriptError::InvalidInstruction { offset })?;
+        for operand in operands {
             let raw = read_range(code, cursor, 5)
                 .map_err(|_| ScriptError::InvalidInstruction { offset })?;
-            operands.push(Operand::new(
-                raw[0],
-                u32::from_le_bytes(raw[1..5].try_into().unwrap()),
-            ));
+            let [flags, a, b, c, d] = *raw else {
+                return Err(ScriptError::InvalidInstruction { offset });
+            };
+            *operand = Operand::new(flags, u32::from_le_bytes([a, b, c, d]));
             cursor += 5;
         }
         instructions.push(Instruction {
             offset,
             opcode,
-            operands,
+            operands: InstructionOperands { words, count: count as u8 },
         });
         if instructions.len() > MAX_SCRIPT_ITEMS {
             return Err(ScriptError::InvalidHeader {
@@ -740,6 +801,8 @@ impl Default for ExecutionControl {
 
 pub trait Host {
     fn call(&mut self, index: u32, arguments: &[u8], vm: &mut Vm) -> Result<NativeReturn>;
+    /// Specialized interpreters may impose a narrower address space than KCS.
+    fn validate_instruction(&self, _instruction: &Instruction, _vm: &Vm) -> Result<()> { Ok(()) }
     /// A cooperative host-iteration budget. Default hosts remain deterministic.
     fn should_yield(&self) -> bool { false }
 
@@ -779,15 +842,15 @@ pub struct VmRegionSnapshot {
 
 /// Shared external bytes. Cloning preserves identity; `snapshot` makes an
 /// independent copy for persistence. Locks never escape a VM read/write.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct SharedExternalStorage {
-    bytes: Arc<RwLock<Vec<u8>>>,
+    contents: Arc<RwLock<ExternalContents>>,
 }
 
-impl Default for SharedExternalStorage {
-    fn default() -> Self {
-        Self { bytes: Arc::new(RwLock::new(Vec::new())) }
-    }
+#[derive(Debug, Default)]
+struct ExternalContents {
+    bytes: Vec<u8>,
+    revision: u64,
 }
 
 impl SharedExternalStorage {
@@ -798,46 +861,66 @@ impl SharedExternalStorage {
                 message: "external storage exceeds size limit",
             });
         }
-        Ok(Self { bytes: Arc::new(RwLock::new(bytes)) })
+        Ok(Self { contents: Arc::new(RwLock::new(ExternalContents { bytes, revision: 0 })) })
     }
 
     /// Snapshotting may be done while VMs share the binding. A coherent
     /// multi-VM save still requires the host to suspend the VM group.
     pub fn snapshot(&self) -> Result<Vec<u8>> {
-        Ok(self.read_guard()?.clone())
+        Ok(self.read_guard()?.bytes.clone())
     }
 
     pub fn len(&self) -> Result<usize> {
-        Ok(self.read_guard()?.len())
+        Ok(self.read_guard()?.bytes.len())
     }
 
     pub fn is_empty(&self) -> Result<bool> {
-        Ok(self.read_guard()?.is_empty())
+        Ok(self.read_guard()?.bytes.is_empty())
     }
 
     pub fn same_storage(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.bytes, &other.bytes)
+        Arc::ptr_eq(&self.contents, &other.contents)
     }
 
-    fn read_guard(&self) -> Result<RwLockReadGuard<'_, Vec<u8>>> {
-        self.bytes.read().map_err(|_| ScriptError::ExternalStoragePoisoned)
+    fn read_guard(&self) -> Result<RwLockReadGuard<'_, ExternalContents>> {
+        self.contents.read().map_err(|_| ScriptError::ExternalStoragePoisoned)
+    }
+
+    fn copy_snapshot(&self, destination: u32, source: u32, length: usize) -> Result<()> {
+        let mut storage = self.contents.write().map_err(|_| ScriptError::ExternalStoragePoisoned)?;
+        let range = |address: u32| -> Result<std::ops::Range<usize>> {
+            let offset = (address & !EXTERNAL_ADDRESS_BIT) as usize;
+            let end = offset.checked_add(length).filter(|&end| end <= storage.bytes.len())
+                .ok_or(ScriptError::MemoryOutOfBounds { address, length })?;
+            Ok(offset..end)
+        };
+        let from = range(source)?;
+        let to = range(destination)?;
+        storage.bytes.copy_within(from, to.start);
+        if length != 0 { storage.revision = storage.revision.wrapping_add(1); }
+        Ok(())
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum VmStorage {
     Local,
     External,
     Region(u32),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DebugSourceCache {
+    address: u32,
+    external_revision: Option<u64>,
+}
+
 #[derive(Default)]
 pub struct Vm {
     native_context_identity: Option<u32>,
-    pub stack: Vec<Value>,
     pub instruction_pointer: usize,
     program: Option<Arc<KcsProgram>>,
-    program_code_sha256: OnceLock<String>,
+    static_lookahead: std::cell::RefCell<Option<(usize, Option<lookahead::StaticNativePlan>)>>,
     memory: Vec<u8>,
     external: SharedExternalStorage,
     regions: BTreeMap<u32, Vec<u8>>,
@@ -851,7 +934,9 @@ pub struct Vm {
     frames: Vec<CallFrame>,
     switch_value: u32,
     debug: DebugState,
+    debug_source_cache: Option<DebugSourceCache>,
     native_arguments: Option<(usize, usize)>,
+    native_argument_scratch: Vec<u8>,
     control: ExecutionControl,
 }
 
@@ -870,7 +955,7 @@ impl Vm {
         Self::from_program(KcsProgram::parse(bytes)?)
     }
 
-    pub fn load_program(&mut self, program: KcsProgram, external: Vec<u8>) -> Result<()> {
+    pub fn load_program(&mut self, program: impl Into<Arc<KcsProgram>>, external: Vec<u8>) -> Result<()> {
         let external = SharedExternalStorage::new(external)?;
         self.load_program_with_shared_external(program, external)
     }
@@ -879,10 +964,10 @@ impl Vm {
     /// bytes. As with `load_program`, clears independent allocation regions.
     pub fn load_program_with_shared_external(
         &mut self,
-        program: KcsProgram,
+        program: impl Into<Arc<KcsProgram>>,
         external: SharedExternalStorage,
     ) -> Result<()> {
-        self.initialize_program(Arc::new(program), external)
+        self.initialize_program(program.into(), external)
     }
 
     fn initialize_program(
@@ -907,7 +992,7 @@ impl Vm {
         self.regions.clear();
         self.region_bytes = 0;
         self.program = Some(program);
-        self.program_code_sha256 = OnceLock::new();
+        *self.static_lookahead.get_mut() = None;
         self.stack_start = stack_start;
         self.sp = stack_start;
         self.frame_top = stack_start;
@@ -916,10 +1001,10 @@ impl Vm {
         self.frame_floors.push(stack_start);
         self.debug_variable_floors.clear();
         self.frames.clear();
-        self.stack.clear();
         self.instruction_pointer = 0;
         self.switch_value = 0;
         self.debug = DebugState::default();
+        self.debug_source_cache = None;
         self.native_arguments = None;
         self.control = ExecutionControl::default();
         Ok(())
@@ -927,6 +1012,10 @@ impl Vm {
 
     pub fn program(&self) -> Option<&KcsProgram> {
         self.program.as_deref()
+    }
+
+    pub fn shared_program(&self) -> Option<&Arc<KcsProgram>> {
+        self.program.as_ref()
     }
 
     pub fn debug(&self) -> &DebugState {
@@ -1014,6 +1103,7 @@ impl Vm {
             length: 0,
             message: "address is not a live allocation base",
         })?;
+        self.invalidate_debug_source(base, region.len());
         self.region_bytes -= region.len();
         Ok(())
     }
@@ -1086,6 +1176,7 @@ impl Vm {
             .collect();
         self.regions = regions;
         self.region_bytes = total;
+        self.debug_source_cache = None;
         Ok(())
     }
 
@@ -1102,12 +1193,12 @@ impl Vm {
     }
 
     pub fn stack_bits(&self) -> impl Iterator<Item = u32> + '_ {
-        self.stack.iter().map(|value| value.bits())
+        self.stack_bytes().as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes)
     }
 
     pub fn stack_bytes(&self) -> &[u8] {
-        let start = self.stack_start.min(self.sp);
         let end = self.sp.min(self.memory.len());
+        let start = self.stack_start.min(end);
         &self.memory[start..end]
     }
 
@@ -1196,9 +1287,10 @@ impl Vm {
                 message: "external storage exceeds size limit",
             });
         }
-        let mut external = self.external.bytes.write()
+        let mut external = self.external.contents.write()
             .map_err(|_| ScriptError::ExternalStoragePoisoned)?;
-        std::mem::swap(&mut *external, bytes);
+        std::mem::swap(&mut external.bytes, bytes);
+        external.revision = external.revision.wrapping_add(1);
         Ok(())
     }
 
@@ -1215,6 +1307,9 @@ impl Vm {
             });
         }
         bytes.len()?;
+        if self.debug_source_cache.is_some_and(|source| source.external_revision.is_some()) {
+            self.debug_source_cache = None;
+        }
         self.external = bytes;
         Ok(())
     }
@@ -1363,7 +1458,6 @@ impl Vm {
         self.frame_floors.clear();
         self.frame_floors.push(self.stack_start);
         self.debug_variable_floors.clear();
-        self.stack.clear();
         self.native_arguments = None;
         self.control = ExecutionControl::default();
         Ok(())
@@ -1381,6 +1475,18 @@ impl Vm {
         self.with_read_bytes(address, length, <[u8]>::to_vec)
     }
 
+    pub fn validate_read_range(&self, address: u32, length: usize) -> Result<()> {
+        self.with_read_bytes(address, length, |_| ())
+    }
+
+    pub fn read_into(&self, address: u32, bytes: &mut [u8]) -> Result<()> {
+        self.with_read_bytes(address, bytes.len(), |source| bytes.copy_from_slice(source))
+    }
+
+    pub fn read_u8(&self, address: u32) -> Result<u8> {
+        self.with_read_bytes(address, 1, |bytes| bytes[0])
+    }
+
     fn with_read_bytes<T>(
         &self,
         address: u32,
@@ -1388,7 +1494,8 @@ impl Vm {
         read: impl FnOnce(&[u8]) -> T,
     ) -> Result<T> {
         if address & EXTERNAL_ADDRESS_BIT != 0 {
-            let bytes = self.external.read_guard()?;
+            let external = self.external.read_guard()?;
+            let bytes = &external.bytes;
             let offset = (address & !EXTERNAL_ADDRESS_BIT) as usize;
             let end = offset.checked_add(length)
                 .filter(|&end| end <= bytes.len())
@@ -1404,60 +1511,149 @@ impl Vm {
     }
 
     pub fn read_string(&self, address: u32) -> Result<Vec<u8>> {
+        self.with_string_bytes(address, <[u8]>::to_vec)
+    }
+
+    fn terminated_string(address: u32, tail: &[u8]) -> Result<&[u8]> {
+        let length = tail.iter().position(|&byte| byte == 0)
+            .ok_or(ScriptError::InvalidStructuredText {
+                offset: address as usize,
+                message: "unterminated KCS string",
+            })?;
+        Ok(&tail[..length])
+    }
+
+    /// Inspect a terminated string without allocating. The callback runs under
+    /// the external storage read lock when `address` refers to shared memory.
+    pub fn with_string_bytes<T>(&self, address: u32, read: impl FnOnce(&[u8]) -> T) -> Result<T> {
         if address & EXTERNAL_ADDRESS_BIT != 0 {
-            let bytes = self.external.read_guard()?;
+            let external = self.external.read_guard()?;
             let offset = (address & !EXTERNAL_ADDRESS_BIT) as usize;
-            let tail = bytes.get(offset..)
+            let tail = external.bytes.get(offset..)
                 .ok_or(ScriptError::MemoryOutOfBounds { address, length: 0 })?;
-            let length = tail.iter().position(|&byte| byte == 0)
-                .ok_or(ScriptError::InvalidStructuredText {
-                    offset: address as usize,
-                    message: "unterminated KCS string",
-                })?;
-            return Ok(tail[..length].to_vec());
+            return Self::terminated_string(address, tail).map(read);
         }
         let (storage, offset) = self.storage(address, 0)?;
-        let bytes = &storage[offset..];
-        let length =
-            bytes
-                .iter()
-                .position(|&byte| byte == 0)
-                .ok_or(ScriptError::InvalidStructuredText {
-                    offset: address as usize,
-                    message: "unterminated KCS string",
-                })?;
-        Ok(bytes[..length].to_vec())
+        Self::terminated_string(address, &storage[offset..]).map(read)
+    }
+
+    fn update_debug_source(&mut self, address: u32) -> Result<()> {
+        if address & EXTERNAL_ADDRESS_BIT != 0 {
+            // Inspect the revision and bytes under the same lock as aliasing
+            // VMs use for writes. Preserve the prior file name on read error.
+            let external = self.external.read_guard()?;
+            let key = DebugSourceCache { address, external_revision: Some(external.revision) };
+            if self.debug_source_cache == Some(key) { return Ok(()); }
+            let offset = (address & !EXTERNAL_ADDRESS_BIT) as usize;
+            let tail = external.bytes.get(offset..)
+                .ok_or(ScriptError::MemoryOutOfBounds { address, length: 0 })?;
+            let bytes = Self::terminated_string(address, tail)?;
+            self.debug.source.clear();
+            self.debug.source.extend_from_slice(bytes);
+            self.debug_source_cache = Some(key);
+        } else {
+            let key = DebugSourceCache { address, external_revision: None };
+            if self.debug_source_cache == Some(key) { return Ok(()); }
+            let mut source = std::mem::take(&mut self.debug.source);
+            let result = self.with_string_bytes(address, |bytes| {
+                source.clear();
+                source.extend_from_slice(bytes);
+            });
+            self.debug.source = source;
+            result?;
+            self.debug_source_cache = Some(key);
+        }
+        Ok(())
+    }
+
+    fn invalidate_debug_source(&mut self, address: u32, length: usize) {
+        if let Some(source) = self.debug_source_cache
+            && source.external_revision.is_none() && length != 0
+            && u64::from(address) < u64::from(source.address) + self.debug.source.len() as u64 + 1
+            && u64::from(source.address) < u64::from(address) + length as u64
+        {
+            self.debug_source_cache = None;
+        }
     }
 
     pub fn write(&mut self, address: u32, bytes: &[u8]) -> Result<()> {
+        self.write_padded(address, bytes, 0)
+    }
+
+    /// Copy a complete source snapshot, including when the ranges overlap.
+    pub fn copy_snapshot(&mut self, destination: u32, source: u32, length: usize) -> Result<()> {
+        if destination & source & EXTERNAL_ADDRESS_BIT != 0 {
+            return self.external.copy_snapshot(destination, source, length);
+        }
+        let (from, source_offset) = self.storage_location(source, length)?;
+        let (to, destination_offset) = self.storage_location(destination, length)?;
+        if from == to {
+            let storage = match to {
+                VmStorage::Local => &mut self.memory,
+                VmStorage::Region(base) => self.regions.get_mut(&base)
+                    .ok_or(ScriptError::MemoryOutOfBounds { address: destination, length })?,
+                VmStorage::External => {
+                    return Err(ScriptError::MemoryOutOfBounds { address: destination, length });
+                }
+            };
+            storage.copy_within(source_offset..source_offset + length, destination_offset);
+            self.invalidate_debug_source(destination, length);
+        } else {
+            let bytes = self.read(source, length)?;
+            self.write(destination, &bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Copy a complete source snapshot from a different VM. An external
+    /// binding can be shared by both VM instances.
+    pub fn copy_snapshot_from(&mut self, destination: u32, source_vm: &Self, source: u32, length: usize) -> Result<()> {
+        if destination & source & EXTERNAL_ADDRESS_BIT == 0 {
+            return source_vm.with_read_bytes(source, length, |bytes| self.write(destination, bytes))?;
+        }
+        if self.external.same_storage(&source_vm.external) {
+            return self.external.copy_snapshot(destination, source, length);
+        }
+        // Separate shared bindings can be accessed in reverse order by
+        // another pair of VMs. Release the source lock before acquiring the destination.
+        let bytes = source_vm.read(source, length)?;
+        self.write(destination, &bytes)
+    }
+
+    /// Validates the entire write before copying the value and trailing zeroes.
+    pub fn write_padded(&mut self, address: u32, bytes: &[u8], zeroes: usize) -> Result<()> {
+        let length = bytes.len().checked_add(zeroes)
+            .ok_or(ScriptError::MemoryOutOfBounds { address, length: usize::MAX })?;
+        let write = |destination: &mut [u8]| {
+            let (value, padding) = destination.split_at_mut(bytes.len());
+            value.copy_from_slice(bytes);
+            padding.fill(0);
+        };
         if address & EXTERNAL_ADDRESS_BIT != 0 {
-            let mut storage = self.external.bytes.write()
+            let mut storage = self.external.contents.write()
                 .map_err(|_| ScriptError::ExternalStoragePoisoned)?;
             let offset = (address & !EXTERNAL_ADDRESS_BIT) as usize;
-            let end = offset.checked_add(bytes.len())
-                .filter(|&end| end <= storage.len())
-                .ok_or(ScriptError::MemoryOutOfBounds { address, length: bytes.len() })?;
-            storage[offset..end].copy_from_slice(bytes);
+            let end = offset.checked_add(length)
+                .filter(|&end| end <= storage.bytes.len())
+                .ok_or(ScriptError::MemoryOutOfBounds { address, length })?;
+            write(&mut storage.bytes[offset..end]);
+            if length != 0 { storage.revision = storage.revision.wrapping_add(1); }
             return Ok(());
         }
         // Resolve the whole access before writing; adjacent allocations are
         // separate buffers and never combine into one readable/writable span.
-        let (location, offset) = self.storage_location(address, bytes.len())?;
-        let end = offset + bytes.len();
+        let (location, offset) = self.storage_location(address, length)?;
+        let end = offset + length;
         let storage = match location {
             VmStorage::Local => &mut self.memory,
             VmStorage::External => {
-                return Err(ScriptError::MemoryOutOfBounds { address, length: bytes.len() });
+                return Err(ScriptError::MemoryOutOfBounds { address, length });
             }
             VmStorage::Region(base) => self.regions.get_mut(&base)
-                .ok_or(ScriptError::MemoryOutOfBounds { address, length: bytes.len() })?,
+                .ok_or(ScriptError::MemoryOutOfBounds { address, length })?,
         };
-        storage[offset..end].copy_from_slice(bytes);
-        if matches!(location, VmStorage::Local)
-            && offset < self.sp && end > self.stack_start
-        {
-            self.sync_stack_view();
-        }
+        write(&mut storage[offset..end]);
+        self.invalidate_debug_source(address, length);
         Ok(())
     }
 
@@ -1513,6 +1709,7 @@ impl Vm {
                         .ok_or(ScriptError::InvalidInstruction { offset: self.instruction_pointer })?
                 }
             };
+            host.validate_instruction(instruction, self)?;
             if instruction.opcode == 0x3b {
                 return Ok((Step::Halted, renewed_budget.saturating_add(instruction_step + 1)));
             }
@@ -1714,6 +1911,7 @@ impl Vm {
                 self.instruction_pointer = target;
             }
             NATIVE_CALL_OPCODE => {
+                let retry_sp = self.sp;
                 let index = self.value(a[0])?;
                 let parameter_bytes = self.value(a[1])? as usize;
                 let available = self
@@ -1725,10 +1923,27 @@ impl Vm {
                 }
                 let old_sp = self.sp;
                 self.sp -= parameter_bytes;
-                self.sync_stack_view();
-                let arguments = self.memory[self.sp..old_sp].to_vec();
                 let previous = self.native_arguments.replace((self.sp, old_sp));
-                let result = host.call(index, &arguments, self);
+                // A host may write over its VM parameters during the call.
+                // Keep the passed slice stable without allocating for ordinary calls.
+                let mut inline = [0; 128];
+                let result = if let Some(arguments) = inline.get_mut(..parameter_bytes) {
+                    arguments.copy_from_slice(&self.memory[self.sp..old_sp]);
+                    host.call(index, arguments, self)
+                } else {
+                    let mut arguments = std::mem::take(&mut self.native_argument_scratch);
+                    arguments.extend_from_slice(&self.memory[self.sp..old_sp]);
+                    let result = host.call(index, &arguments, self);
+                    // A reentrant native can leave its own allocation here.
+                    // Keep the larger reusable block without retaining huge packets.
+                    if arguments.capacity() <= MAX_RETAINED_NATIVE_ARGUMENT_BYTES
+                        && arguments.capacity() > self.native_argument_scratch.capacity()
+                    {
+                        arguments.clear();
+                        self.native_argument_scratch = arguments;
+                    }
+                    result
+                };
                 self.native_arguments = previous;
                 let result = result?;
                 let status = native_status(result);
@@ -1742,8 +1957,9 @@ impl Vm {
                     | NativeReturn::Retry => {}
                 }
                 if result == NativeReturn::Retry {
-                    self.sp = old_sp;
-                    self.sync_stack_view();
+                    // Retry reevaluates the instruction, including operands
+                    // such as the native index and size taken from the stack.
+                    self.sp = retry_sp;
                     self.instruction_pointer = instruction.offset;
                 }
                 if matches!(result, NativeReturn::Value(_) | NativeReturn::Continue) {
@@ -1842,11 +2058,11 @@ impl Vm {
             0x41 => {
                 self.debug.line = self.value(a[0])?;
                 let source_address = self.value(a[1])?;
-                self.debug.source = self.read_string(source_address)?;
+                self.update_debug_source(source_address)?;
             }
             0x42 => {
                 let address = self.value(a[0])?;
-                self.read(address, 0)?;
+                self.with_read_bytes(address, 0, |_| ())?;
                 if self.debug.scopes.len() >= MAX_SCRIPT_ITEMS {
                     return Err(ScriptError::InvalidStructuredText {
                         offset: instruction.offset,
@@ -1958,7 +2174,7 @@ impl Vm {
             self.debug.variables.truncate(floor);
         }
         self.memory.copy_within(result_range, destination);
-        self.sync_stack_view();
+        self.invalidate_debug_source(destination as u32, result_length);
         self.instruction_pointer = return_pc;
         Ok(())
     }
@@ -1973,6 +2189,10 @@ impl Vm {
 
     fn value(&mut self, operand: Operand) -> Result<u32> {
         let raw = self.raw(operand)?;
+        self.resolve_value(operand, raw)
+    }
+
+    fn resolve_value(&self, operand: Operand, raw: u32) -> Result<u32> {
         if !operand.flags.is_address() {
             return Ok(raw);
         }
@@ -1998,19 +2218,14 @@ impl Vm {
     }
 
     fn push_word(&mut self, value: u32) -> Result<()> {
-        let old_sp = self.sp;
         let end = self
             .sp
             .checked_add(4)
             .filter(|&end| end <= self.memory.len())
             .ok_or(ScriptError::StackOverflow)?;
         self.memory[self.sp..end].copy_from_slice(&value.to_le_bytes());
+        self.invalidate_debug_source(self.sp as u32, 4);
         self.sp = end;
-        if old_sp >= self.stack_start && (old_sp - self.stack_start) % 4 == 0 {
-            self.stack.push(Value::U32(value));
-        } else {
-            self.sync_stack_view();
-        }
         Ok(())
     }
 
@@ -2020,11 +2235,6 @@ impl Vm {
         }
         self.sp -= 4;
         let value = u32::from_le_bytes(self.memory[self.sp..self.sp + 4].try_into().unwrap());
-        if self.sp >= self.stack_start && (self.sp - self.stack_start) % 4 == 0 {
-            self.stack.pop();
-        } else {
-            self.sync_stack_view();
-        }
         Ok(value)
     }
 
@@ -2033,19 +2243,7 @@ impl Vm {
             return Err(ScriptError::StackOverflow);
         }
         self.sp = value;
-        self.sync_stack_view();
         Ok(())
-    }
-
-    fn sync_stack_view(&mut self) {
-        let start = self.stack_start.min(self.sp);
-        let end = self.sp.min(self.memory.len());
-        self.stack.clear();
-        self.stack.extend(
-            self.memory[start..end]
-                .chunks_exact(4)
-                .map(|word| Value::U32(u32::from_le_bytes(word.try_into().unwrap()))),
-        );
     }
 
     fn read_local_u32(&self, offset: usize) -> Result<u32> {
@@ -2658,6 +2856,75 @@ mod tests {
 
     fn program(code: &[u8]) -> KcsProgram {
         KcsProgram::from_code(code, vec![0; 128], 512).unwrap()
+    }
+
+    #[test]
+    fn debug_file_name_follows_writes_to_its_terminator_and_shared_external_memory() -> Result<()> {
+        let mut code = Vec::new();
+        instruction(&mut code, 0x41, &[immediate(23), immediate(0)]);
+        instruction(&mut code, 0x41, &[immediate(27), immediate(0)]);
+        instruction(&mut code, 0x41, &[immediate(31), immediate(EXTERNAL_ADDRESS_BIT)]);
+        instruction(&mut code, 0x41, &[immediate(38), immediate(EXTERNAL_ADDRESS_BIT)]);
+        let program = program(&code);
+        let external = SharedExternalStorage::new(b"old.kcs\0".to_vec())?;
+        let mut vm = Vm::new();
+        let mut alias = Vm::new();
+        vm.load_program_with_shared_external(program, external.clone())?;
+        alias.bind_shared_external(external)?;
+
+        vm.write(0, b"a\0b\0")?;
+        vm.run(&mut NullHost, 1)?;
+        assert_eq!((vm.debug().source.as_slice(), vm.debug().line), (&b"a"[..], 23));
+        vm.write(8, b"unrelated")?;
+        assert!(vm.debug_source_cache.is_some());
+        vm.write(1, b"_")?;
+        assert!(vm.debug_source_cache.is_none());
+        vm.run(&mut NullHost, 1)?;
+        assert_eq!((vm.debug().source.as_slice(), vm.debug().line), (&b"a_b"[..], 27));
+
+        vm.run(&mut NullHost, 1)?;
+        assert_eq!((vm.debug().source.as_slice(), vm.debug().line), (&b"old.kcs"[..], 31));
+        alias.write(EXTERNAL_ADDRESS_BIT, b"new")?;
+        vm.run(&mut NullHost, 1)?;
+        assert_eq!((vm.debug().source.as_slice(), vm.debug().line), (&b"new.kcs"[..], 38));
+
+        let region = vm.allocate_region(b"temp\0")?;
+        vm.update_debug_source(region)?;
+        vm.release_region(region)?;
+        assert!(vm.update_debug_source(region).is_err());
+        assert_eq!(vm.debug().source.as_slice(), b"temp");
+        assert_eq!(vm.allocate_region(b"next\0")?, region);
+        vm.update_debug_source(region)?;
+        assert_eq!(vm.debug().source.as_slice(), b"next");
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_copy_updates_debug_names_and_keeps_invalid_destinations_atomic() -> Result<()> {
+        let program = KcsProgram::from_code(&[0x3b], b"old\0new\0".to_vec(), 16)?;
+        let mut vm = Vm::from_program(program.clone())?;
+        vm.update_debug_source(0)?;
+        vm.copy_snapshot(0, 4, 4)?;
+        vm.update_debug_source(0)?;
+        assert_eq!(vm.debug().source.as_slice(), b"new");
+
+        let region = vm.allocate_region(b"abcdefgh")?;
+        assert_eq!(vm.copy_snapshot(region + 6, region, 4), Err(ScriptError::MemoryOutOfBounds {
+            address: region + 6, length: 4,
+        }));
+        assert_eq!(vm.read(region, 8)?.as_slice(), b"abcdefgh");
+        vm.copy_snapshot(region + 2, region, 6)?;
+        assert_eq!(vm.read(region, 8)?.as_slice(), b"ababcdef");
+
+        vm.bind_external(b"old\0new\0".to_vec())?;
+        let external = EXTERNAL_ADDRESS_BIT;
+        vm.update_debug_source(external)?;
+        let mut other = Vm::from_program(program)?;
+        other.bind_shared_external(vm.external_binding())?;
+        other.copy_snapshot_from(external, &vm, external + 4, 4)?;
+        vm.update_debug_source(external)?;
+        assert_eq!(vm.debug().source.as_slice(), b"new");
+        Ok(())
     }
 
     #[test]
@@ -3279,6 +3546,35 @@ mod tests {
     }
 
     #[test]
+    fn large_native_packets_reuse_scratch_and_survive_host_writes() -> Result<()> {
+        const WORDS: u32 = 33;
+        let mut code = Vec::new();
+        for index in [12, 13] {
+            for word in 0..WORDS {
+                instruction(&mut code, 0x25, &[immediate(word + index)]);
+            }
+            instruction(&mut code, NATIVE_CALL_OPCODE, &[immediate(index), immediate(WORDS * 4)]);
+        }
+        code.push(0x3b);
+        let mut vm = Vm::from_program(program(&code))?;
+        let mut allocation = None;
+        let mut host = |index: u32, arguments: &[u8], vm: &mut Vm| {
+            assert_eq!(arguments.len(), WORDS as usize * 4);
+            if let Some(first) = allocation.replace(arguments.as_ptr()) {
+                assert_eq!(arguments.as_ptr(), first);
+            }
+            vm.write(vm.sp as u32, &0u32.to_le_bytes())?;
+            assert!(arguments.chunks_exact(4).enumerate().all(|(offset, word)|
+                u32::from_le_bytes(word.try_into().unwrap()) == index + offset as u32));
+            Ok(NativeReturn::Continue)
+        };
+        assert_eq!(vm.run(&mut host, 128)?, Step::Halted);
+        assert!(vm.native_argument_scratch.is_empty());
+        assert!(vm.native_argument_scratch.capacity() >= WORDS as usize * 4);
+        Ok(())
+    }
+
+    #[test]
     fn native_continue_fetches_from_a_replaced_program_counter() {
         let mut code = Vec::new();
         instruction(
@@ -3350,7 +3646,12 @@ mod tests {
     #[test]
     fn native_retry_rewinds_the_call_instruction() {
         let mut code = Vec::new();
-        instruction(&mut code, 0x2b, &[immediate(9), immediate(0)]);
+        for word in [73, 4, 9] {
+            instruction(&mut code, 0x25, &[immediate(word)]);
+        }
+        let native_pc = code.len();
+        let stack_operand = Operand::new(3 | TypeFlags::FROM_STACK, 0);
+        instruction(&mut code, 0x2b, &[stack_operand, stack_operand]);
         code.push(0x3b);
         let mut vm = Vm::from_program(program(&code)).unwrap();
         let mut host = TestHost {
@@ -3364,7 +3665,12 @@ mod tests {
                 status: 5
             })
         );
-        assert_eq!(vm.instruction_pointer, 0);
+        assert_eq!(vm.instruction_pointer, native_pc);
+        assert_eq!(vm.retry_native_position(9), Some(native_pc));
+        assert_eq!(vm.stack_bits().collect::<Vec<_>>(), [73, 4, 9]);
+        host.result = NativeReturn::Continue;
+        assert_eq!(vm.run(&mut host, 8).unwrap(), Step::Halted);
+        assert_eq!(host.calls, [(9, 73u32.to_le_bytes().to_vec()), (9, 73u32.to_le_bytes().to_vec())]);
     }
 
     #[test]

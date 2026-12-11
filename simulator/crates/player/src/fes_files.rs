@@ -1,12 +1,15 @@
 //! FES file globals, independently implemented from docs/save.md.
 //! This module is a child of fes_driver so its continuations participate in
 //! driver snapshots without exposing host file handles or process pointers.
+use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File, Metadata};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
+use std::task::Poll;
 
 use anyhow::{Context, Result, bail};
-use cs2_formats::CssFile;
+use cs2_formats::{CssFile, CssReadView};
 use cs2_script::ExpressionState;
 
 use super::{FesDriverCommand, FesDriverEffect, FesScriptDriver};
@@ -18,12 +21,256 @@ const MAX_QUERY_SLOTS: i64 = 1_000_000;
 // One retained effect performs bounded host work, including when the task's
 // script budget is large. Returning false retains its original logical tick.
 const QUERY_BATCH: usize = 32;
+const MAX_QUERY_DIRECTORY_ENTRIES: usize = 16 * 1024;
+const MAX_CACHED_SAVES: usize = 48;
+const MAX_CACHED_SAVE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_WARM_SAVE_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_WARM_SAVE_USED_BYTES: u32 = 2 * 1024 * 1024;
+
+#[derive(Default)]
+pub(crate) struct FesSaveCache {
+    files: VecDeque<CachedSave>,
+    bytes: usize,
+    host_budget: Option<usize>,
+    prefetch_enabled: bool,
+    warming: Vec<(PathBuf, mpsc::Receiver<Option<CachedSave>>)>,
+}
+
+struct CachedSave {
+    path: PathBuf,
+    version: SaveVersion,
+    file: Arc<CssReadView>,
+    bytes: usize,
+}
+
+impl FesSaveCache {
+    pub(crate) fn enable_prefetch(&mut self) { self.prefetch_enabled = true; }
+
+    pub(crate) fn set_host_budget(&mut self, bytes: usize) {
+        let budget = bytes.min(MAX_CACHED_SAVE_BYTES);
+        self.host_budget = Some(budget);
+        if budget < 2 * MAX_WARM_SAVE_USED_BYTES as usize {
+            self.warming.clear();
+        }
+        self.trim(budget, MAX_CACHED_SAVES);
+    }
+
+    fn trim(&mut self, bytes: usize, entries: usize) {
+        while self.files.len() > entries || self.bytes > bytes {
+            let Some(evicted) = self.files.pop_front() else { break; };
+            self.bytes -= evicted.bytes;
+        }
+    }
+
+    fn read(&mut self, root: &Path, name: &str) -> Result<Option<Arc<CssReadView>>> {
+        let path = crate::save_path(root, name)?;
+        // Open the file before observing its identity so a replacement cannot
+        // make bytes from the old handle look like the current file's version.
+        let Ok(mut input) = File::open(&path) else { return Ok(None); };
+        let version = save_version(&input);
+        if let Some(index) = self.files.iter().position(|entry| entry.path == path)
+            && let Some(entry) = self.files.remove(index) {
+            if Some(&entry.version) == version.as_ref() {
+                let file = Arc::clone(&entry.file);
+                self.files.push_back(entry);
+                return Ok(Some(file));
+            }
+            self.bytes -= entry.bytes;
+        }
+        if let Some(index) = self.warming.iter().position(|(pending, _)| *pending == path)
+            && let Ok(Some(entry)) = self.warming.swap_remove(index).1.try_recv()
+            && Some(&entry.version) == version.as_ref() {
+            let file = Arc::clone(&entry.file);
+            self.remember(entry);
+            return Ok(Some(file));
+        }
+        let Some(bytes) = read_css_bytes(&path, &mut input)? else { return Ok(None); };
+        let file = Arc::new(CssReadView::parse(&bytes)
+            .with_context(|| format!("invalid FES CSS save {}", path.display()))?);
+        if let Some(version) = version && save_version(&input).as_ref() == Some(&version) {
+            self.remember(CachedSave::new(path, version, Arc::clone(&file)));
+        }
+        Ok(Some(file))
+    }
+
+    fn remember(&mut self, entry: CachedSave) {
+        let budget = self.host_budget.unwrap_or(MAX_CACHED_SAVE_BYTES);
+        if budget == 0 || entry.bytes > budget { return; }
+        self.trim(budget - entry.bytes, MAX_CACHED_SAVES - 1);
+        self.bytes += entry.bytes;
+        self.files.push_back(entry);
+    }
+
+    fn warm_neighbors(&mut self, root: &Path, slot: i32) {
+        if !self.prefetch_enabled || self.host_budget.is_some_and(|budget|
+            budget < 2 * MAX_WARM_SAVE_USED_BYTES as usize) { return; }
+        let paths: Vec<_> = [slot.checked_sub(1), slot.checked_add(1)].into_iter().flatten()
+            .filter_map(|slot| crate::save_path(root, &slot_filename(slot)).ok()).collect();
+        self.warming.retain(|(path, _)| paths.contains(path));
+        for path in paths {
+            if self.files.iter().any(|entry| entry.path == path)
+                || self.warming.iter().any(|(pending, _)| pending == &path) { continue; }
+            let (send, receive) = mpsc::channel();
+            let job = (path.clone(), send);
+            if crate::resource_workers::submit(crate::resource_workers::Priority::Prefetch, job, warm_save).is_ok() {
+                self.warming.push((path, receive));
+            }
+        }
+    }
+}
+
+impl CachedSave {
+    fn new(path: PathBuf, version: SaveVersion, file: Arc<CssReadView>) -> Self {
+        let bytes = file.storage().len();
+        Self { path, version, file, bytes }
+    }
+}
+
+fn warm_save((path, send): (PathBuf, mpsc::Sender<Option<CachedSave>>)) {
+    let read = || -> Option<CachedSave> {
+        let mut input = File::open(&path).ok()?;
+        let version = save_version(&input)?;
+        let len = input.metadata().ok()?.len();
+        if len > MAX_WARM_SAVE_FILE_BYTES { return None; }
+        let mut bytes = Vec::with_capacity(len as usize);
+        (&mut input).take(MAX_WARM_SAVE_FILE_BYTES + 1).read_to_end(&mut bytes).ok()?;
+        if bytes.len() as u64 != len || !bytes.starts_with(b"CSS\0") { return None; }
+        let used = u32::from_le_bytes(bytes.get(8..12)?.try_into().ok()?);
+        if used > MAX_WARM_SAVE_USED_BYTES { return None; }
+        let file = Arc::new(CssReadView::parse(&bytes).ok()?);
+        (save_version(&input).as_ref() == Some(&version)).then(|| CachedSave::new(path, version, file))
+    };
+    let _ = send.send(read());
+}
+
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+struct SaveVersion {
+    device: u64, inode: u64, bytes: u64,
+    modified: (i64, i64), changed: (i64, i64),
+}
+
+#[cfg(unix)]
+fn save_version(file: &File) -> Option<SaveVersion> {
+    let metadata = file.metadata().ok()?;
+    metadata.is_file().then(|| unix_save_version(&metadata))
+}
+
+#[cfg(unix)]
+fn unix_save_version(metadata: &Metadata) -> SaveVersion {
+    use std::os::unix::fs::MetadataExt;
+    SaveVersion { device: metadata.dev(), inode: metadata.ino(), bytes: metadata.len(),
+        modified: (metadata.mtime(), metadata.mtime_nsec()), changed: (metadata.ctime(), metadata.ctime_nsec()) }
+}
+
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+struct SaveVersion {
+    volume: u64, id: [u8; 16], bytes: u64, written: i64, changed: i64,
+}
+
+#[cfg(windows)]
+fn save_version(file: &File) -> Option<SaveVersion> {
+    let metadata = file.metadata().ok()?;
+    metadata.is_file().then(|| windows_save_version(file, &metadata)).flatten()
+}
+
+#[cfg(windows)]
+fn windows_save_version(file: &File, metadata: &Metadata) -> Option<SaveVersion> {
+    use std::os::windows::io::AsRawHandle;
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileBasicInfo { creation: i64, access: i64, write: i64, change: i64, attributes: u32 }
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileIdInfo { volume: u64, id: [u8; 16] }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(file: *mut c_void, class: i32, info: *mut c_void, size: u32) -> i32;
+    }
+    const FILE_BASIC_INFO: i32 = 0;
+    const FILE_ID_INFO: i32 = 18;
+    let handle = file.as_raw_handle();
+    let mut basic = FileBasicInfo::default();
+    let mut identity = FileIdInfo::default();
+    // Atomic native 1031 writes can preserve both length and last-write time.
+    // The live file handle supplies its identity and change time as well.
+    if unsafe { GetFileInformationByHandleEx(handle, FILE_BASIC_INFO, (&raw mut basic).cast(), std::mem::size_of::<FileBasicInfo>() as u32) } == 0
+        || unsafe { GetFileInformationByHandleEx(handle, FILE_ID_INFO, (&raw mut identity).cast(), std::mem::size_of::<FileIdInfo>() as u32) } == 0 {
+        return None;
+    }
+    Some(SaveVersion { volume: identity.volume, id: identity.id, bytes: metadata.len(), written: basic.write, changed: basic.change })
+}
+
+#[cfg(not(any(windows, unix)))]
+#[derive(Debug, PartialEq, Eq)]
+struct SaveVersion;
+
+#[cfg(not(any(windows, unix)))]
+fn save_version(_: &File) -> Option<SaveVersion> { None }
+
+#[cfg(unix)]
+fn save_directory_version(root: &Path) -> Option<SaveVersion> {
+    let metadata = fs::metadata(root).ok()?;
+    metadata.is_dir().then(|| unix_save_version(&metadata))
+}
+
+#[cfg(windows)]
+fn save_directory_version(root: &Path) -> Option<SaveVersion> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let directory = File::options().read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(root).ok()?;
+    let metadata = directory.metadata().ok()?;
+    metadata.is_dir().then(|| windows_save_version(&directory, &metadata)).flatten()
+}
+
+#[cfg(not(any(windows, unix)))]
+fn save_directory_version(_: &Path) -> Option<SaveVersion> { None }
+
+#[derive(Debug)]
+struct SaveDirectory {
+    version: SaveVersion,
+    names: Option<HashSet<String>>,
+}
+
+impl SaveDirectory {
+    fn observed_names<'a>(cache: &'a mut Option<Arc<Self>>, root: &Path) -> Option<&'a HashSet<String>> {
+        let version = save_directory_version(root)?;
+        if cache.as_ref().is_none_or(|cached| cached.version != version) {
+            let names = Self::scan(root);
+            if save_directory_version(root).as_ref() != Some(&version) {
+                *cache = None;
+                return None;
+            }
+            *cache = Some(Arc::new(Self { version, names }));
+        }
+        cache.as_ref()?.names.as_ref()
+    }
+
+    fn scan(root: &Path) -> Option<HashSet<String>> {
+        let mut names = HashSet::new();
+        for (index, entry) in fs::read_dir(root).ok()?.enumerate() {
+            if index == MAX_QUERY_DIRECTORY_ENTRIES { return None; }
+            let mut name = entry.ok()?.file_name().into_string().ok()?;
+            if !name.is_ascii() { return None; }
+            name.make_ascii_lowercase();
+            if name.starts_with("save") && name.ends_with(".dat") { names.insert(name); }
+        }
+        Some(names)
+    }
+}
 
 impl LoggingHost<'_> {
     /// SAVEPANEL shares the original FES CSS reader, save-path boundary and
     /// allocation limit with saveexist. It never reads a second save format.
-    pub(crate) fn read_fes_css_save(&self, filename: &str) -> Result<Option<CssFile>> {
-        read_css(self.storage.save_root, filename)
+    pub(crate) fn read_fes_css_save(&mut self, filename: &str) -> Result<Option<Arc<CssReadView>>> {
+        self.data_services.fes_save_cache.read(self.storage.save_root, filename)
+    }
+
+    pub(crate) fn warm_fes_save_neighbors(&mut self, slot: i32) {
+        self.data_services.fes_save_cache.warm_neighbors(self.storage.save_root, slot);
     }
 }
 
@@ -34,6 +281,8 @@ pub(super) struct FileCommand {
     numbers: Vec<i32>,
     preparation_error: Option<String>,
     operation: Option<Operation>,
+    #[serde(skip)]
+    save_directory: Option<Arc<SaveDirectory>>,
 }
 
 #[derive(Clone, Debug, cs2_runtime::graph_serde::Serialize, cs2_runtime::graph_serde::Deserialize)]
@@ -89,6 +338,7 @@ impl FesScriptDriver {
     pub(crate) fn apply_file_effect(
         &mut self,
         host: &mut LoggingHost<'_>,
+        owner: u32,
         effect: &FesDriverEffect,
         shared: &mut ExpressionState,
     ) -> Result<Option<bool>> {
@@ -117,10 +367,11 @@ impl FesScriptDriver {
             numbers: Vec::new(),
             preparation_error: None,
             operation: None,
+            save_directory: None,
         });
         let result = (|| {
             pending.prepare(self, shared)?;
-            pending.step(host, shared)
+            pending.step(host, owner, shared)
         })();
         if !matches!(&result, Ok(true)) {
             self.pending_file = Some(pending);
@@ -308,15 +559,17 @@ impl FileCommand {
         Ok(())
     }
 
-    fn step(&mut self, host: &mut LoggingHost<'_>, shared: &mut ExpressionState) -> Result<bool> {
+    fn step(&mut self, host: &mut LoggingHost<'_>, owner: u32, shared: &mut ExpressionState) -> Result<bool> {
         match self.operation.as_mut().context("FES file command is not prepared")? {
             Operation::Skipped => Ok(true),
             Operation::NewSave { destination, next, last, selected, latest } => {
+                let root = host.storage.save_root;
+                let names = SaveDirectory::observed_names(&mut self.save_directory, root);
                 for _ in 0..QUERY_BATCH {
                     let Some(slot) = *next else { break };
                     // Advance only after a successful service response.
                     // An I/O failure retries this file and no earlier file.
-                    if let Some(time) = modified_time(host.storage.save_root, slot)? {
+                    if let Some(time) = modified_time(root, slot, names)? {
                         // -1 doubles as a real slot and the unselected marker.
                         if *selected == -1 || time > *latest {
                             *selected = slot;
@@ -334,10 +587,12 @@ impl FileCommand {
                 Ok(true)
             }
             Operation::SortSave { destination, first, last, slots } => {
+                let root = host.storage.save_root;
+                let names = SaveDirectory::observed_names(&mut self.save_directory, root);
                 let count = (i64::from(*last) - i64::from(*first) + 1) as usize;
                 for index in slots.len()..count.min(slots.len() + QUERY_BATCH) {
                     let slot = *first + index as i32;
-                    let time = match modified_time(host.storage.save_root, slot) {
+                    let time = match modified_time(root, slot, names) {
                         Ok(time) => time.unwrap_or(0),
                         Err(error) => {
                             record_file_result(host, "sortsave", format!("slot={slot}"), Err(error));
@@ -355,10 +610,11 @@ impl FileCommand {
             }
             Operation::SaveExist { destination, filename, lower, upper } => {
                 let filename = host.execution.text_encoding.decode(filename);
-                let found = match read_css(host.storage.save_root, &filename) {
+                if save_operation_pending(host, &filename) { return Ok(false); }
+                let found = match host.read_fes_css_save(&filename) {
                     Ok(None) => 0,
                     Ok(Some(file)) if *lower == u32::MAX
-                        || (*lower <= file.tag && file.tag <= *upper) => 1,
+                        || (*lower <= file.tag() && file.tag() <= *upper) => 1,
                     Ok(Some(_)) => -1,
                     Err(error) => {
                         record_file_result(host, "saveexist", format!("file={filename:?}"), Err(error));
@@ -372,14 +628,33 @@ impl FileCommand {
                 if *container == 0 {
                     return Ok(true);
                 }
-                let file = host.storage.css_handles.get(container)
-                    .context("FES datasave has an invalid or wrong-type CSS container")?;
-                let bytes = file.to_css().context("FES datasave CSS serialization failed")?;
                 let filename = slot_filename(*slot);
+                let write = match host.data_services.save_writes.take_fes_result(owner) {
+                    Some(Poll::Pending) => return Ok(false),
+                    Some(Poll::Ready(write)) => write.context("FES datasave CSS serialization failed")?,
+                    None => {
+                        let file = host.storage.css_handles.get(container)
+                            .context("FES datasave has an invalid or wrong-type CSS container")?;
+                        if host.data_services.save_writes.enabled() {
+                            match crate::save_path(host.storage.save_root, &filename) {
+                                Ok(path) => {
+                                    if !host.data_services.save_writes.busy(&path) {
+                                        let encoding = file.encoding().context("FES datasave CSS serialization failed")?;
+                                        host.data_services.save_writes.submit_fes(owner, host.storage.save_root, path, encoding);
+                                    }
+                                    return Ok(false);
+                                }
+                                Err(error) => Err(error),
+                            }
+                        } else {
+                            let bytes = file.to_css().context("FES datasave CSS serialization failed")?;
+                            crate::write_save_css(host.storage.save_root, &filename, &bytes)
+                        }
+                    }
+                };
                 // The file-service contract distinguishes ordinary write
                 // failure from protocol/serialization errors. Record the
                 // former while completing the command as documented.
-                let write = crate::write_save_css(host.storage.save_root, &filename, &bytes);
                 host.observation.events.push(LogicEvent {
                     frame: host.observation.frame,
                     kind: "fes-datasave".into(),
@@ -393,17 +668,20 @@ impl FileCommand {
                 Ok(true)
             }
             Operation::SaveAppendString { slot, record, text } => {
+                if save_operation_pending(host, &slot_filename(*slot)) { return Ok(false); }
                 if let Err(error) = append_save_string(host.storage.save_root, *slot, *record, text) {
                     record_file_result(host, "saveapend_str", format!("slot={slot} record={record:#x}"), Err(error));
                 }
                 Ok(true)
             }
             Operation::SaveGetString { slot, record, destination } => {
+                if save_operation_pending(host, &slot_filename(*slot)) { return Ok(false); }
                 read_save_string(host, shared, *slot, *record, *destination);
                 Ok(true)
             }
             Operation::DeleteSave { slot } => {
                 let path = crate::save_path(host.storage.save_root, &slot_filename(*slot))?;
+                if host.data_services.save_writes.busy(&path) { return Ok(false); }
                 let result = remove_slot(&path);
                 record_file_result(host, "savedelete", format!("slot={slot}"), result);
                 Ok(true)
@@ -411,6 +689,9 @@ impl FileCommand {
             Operation::CopySave { from, to, exchange } => {
                 let source = crate::save_path(host.storage.save_root, &slot_filename(*from))?;
                 let destination = crate::save_path(host.storage.save_root, &slot_filename(*to))?;
+                if host.data_services.save_writes.busy(&source) || host.data_services.save_writes.busy(&destination) {
+                    return Ok(false);
+                }
                 let verb = if *exchange { "saveexchg" } else { "savecopy" };
                 let result = copy_slots(&source, &destination, *exchange);
                 record_file_result(host, verb, format!("from={from} to={to}"), result);
@@ -418,6 +699,11 @@ impl FileCommand {
             }
         }
     }
+}
+
+fn save_operation_pending(host: &LoggingHost<'_>, name: &str) -> bool {
+    host.data_services.save_writes.has_pending()
+        && crate::save_path(host.storage.save_root, name).is_ok_and(|path| host.data_services.save_writes.busy(&path))
 }
 
 fn record_file_result(host: &mut LoggingHost<'_>, verb: &str, slots: String, result: Result<bool>) {
@@ -529,7 +815,7 @@ fn read_save_string(host: &mut LoggingHost<'_>, shared: &mut ExpressionState,
     slot: i32, record: u32, destination: u32,
 ) {
     let result = (|| -> Result<()> {
-        let Some(file) = read_css(host.storage.save_root, &slot_filename(slot))? else { return Ok(()) };
+        let Some(file) = host.read_fes_css_save(&slot_filename(slot))? else { return Ok(()) };
         let Some(text) = file.try_record(record)?.map(nul) else { return Ok(()) };
         shared.strings.insert(destination, text.to_vec());
         host.data_services.cst_text_origins.invalidate_shared(destination);
@@ -587,14 +873,16 @@ fn sort_save_slots(mut slots: &mut [(i32, u64)]) {
     }
 }
 
-fn modified_time(root: &Path, slot: i32) -> Result<Option<u64>> {
-    let path = crate::save_path(root, &slot_filename(slot))?;
-    let metadata = match fs::metadata(&path) {
+fn modified_time(root: &Path, slot: i32, names: Option<&HashSet<String>>) -> Result<Option<u64>> {
+    let name = slot_filename(slot);
+    // Directory timestamps track membership. Individual files may change in place.
+    if names.is_some_and(|names| !names.contains(&name)) { return Ok(None); }
+    let path = root.join(name);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => bail!("save path contains a symbolic link"),
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).with_context(|| format!(
-            "FES newsave could not query {}", path.display(),
-        )),
+        Err(error) => return Err(error).context("inspect save path"),
     };
     if !metadata.is_file() {
         return Ok(None);
@@ -633,6 +921,11 @@ fn read_css(root: &Path, name: &str) -> Result<Option<CssFile>> {
         Ok(file) => file,
         Err(_) => return Ok(None),
     };
+    read_css_bytes(&path, &mut file)?.map(|bytes| CssFile::parse(&bytes)
+        .with_context(|| format!("invalid FES CSS save {}", path.display()))).transpose()
+}
+
+fn read_css_bytes(path: &Path, file: &mut File) -> Result<Option<Vec<u8>>> {
     let mut signature = [0; 4];
     let mut count = 0;
     while count < signature.len() {
@@ -650,8 +943,7 @@ fn read_css(root: &Path, name: &str) -> Result<Option<CssFile>> {
     if bytes.len() as u64 > MAX_SAVE_BYTES {
         bail!("FES save file exceeds 64 MiB");
     }
-    Ok(Some(CssFile::parse(&bytes)
-        .with_context(|| format!("invalid FES CSS save {}", path.display()))?))
+    Ok(Some(bytes))
 }
 
 fn nul(bytes: &[u8]) -> &[u8] {
@@ -662,6 +954,87 @@ fn nul(bytes: &[u8]) -> &[u8] {
 mod tests {
     use super::*;
     use cs2_script::{FesInterpreter, FesProgram, FesStep};
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn cached_fes_css_rechecks_file_identity_with_preserved_mtime() -> Result<()> {
+        let scratch = crate::tests::TempDir::new();
+        let name = slot_filename(1);
+        let path = scratch.0.join(&name);
+        let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let old = CssFile::new(1).to_css()?;
+        let new = CssFile::new(2).to_css()?;
+        assert_eq!(old.len(), new.len());
+        cs2_runtime::write_private_file_with_modified_time(&path, &old, modified)?;
+        let mut cache = FesSaveCache::default();
+        let original = cache.read(&scratch.0, &name)?.context("initial save missing")?;
+        let hit = cache.read(&scratch.0, &name)?.context("cached save missing")?;
+        assert!(Arc::ptr_eq(&original, &hit));
+
+        cs2_runtime::write_private_file_with_modified_time(&path, &new, modified)?;
+        let replaced = cache.read(&scratch.0, &name)?.context("replacement save missing")?;
+        assert_eq!(modified, fs::metadata(&path)?.modified()?);
+        assert_eq!((original.tag(), replaced.tag()), (1, 2));
+        Ok(())
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn adjacent_save_preparation_is_reused_only_for_the_current_file() -> Result<()> {
+        let scratch = crate::tests::TempDir::new();
+        let mut cache = FesSaveCache::default();
+        let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        for (slot, replace) in [(1, false), (2, true)] {
+            let name = slot_filename(slot);
+            let path = scratch.0.join(&name);
+            cs2_runtime::write_private_file_with_modified_time(&path, &CssFile::new(1).to_css()?, modified)?;
+            let (worker_send, worker_result) = mpsc::channel();
+            warm_save((path.clone(), worker_send));
+            let prepared = worker_result.recv()?.context("worker did not parse adjacent save")?;
+            let original = Arc::clone(&prepared.file);
+            let (send, receive) = mpsc::channel();
+            send.send(Some(prepared)).map_err(|_| anyhow::anyhow!("could not queue prepared save"))?;
+            cache.warming.push((path.clone(), receive));
+            if replace {
+                cs2_runtime::write_private_file_with_modified_time(&path, &CssFile::new(2).to_css()?, modified)?;
+            }
+            let result = cache.read(&scratch.0, &name)?.context("adjacent save is missing")?;
+            assert_eq!(Arc::ptr_eq(&original, &result), !replace);
+            assert_eq!(result.tag(), if replace { 2 } else { 1 });
+        }
+        Ok(())
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn save_slot_inventory_observes_membership_and_live_file_timestamps() -> Result<()> {
+        use std::fs::FileTimes;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let scratch = crate::tests::TempDir::new();
+        let root = &scratch.0;
+        let mut directory = None;
+        let first = root.join(slot_filename(1));
+        let second = root.join(slot_filename(2));
+        let initial = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let later = initial + Duration::from_secs(60);
+        cs2_runtime::write_private_file_with_modified_time(&first, b"one", initial)?;
+        let names = SaveDirectory::observed_names(&mut directory, root).context("save inventory is unavailable")?;
+        let initial_filetime = modified_time(root, 1, Some(names))?.context("first slot is absent")?;
+        assert_eq!(modified_time(root, 2, Some(names))?, None);
+
+        File::options().write(true).open(&first)?.set_times(FileTimes::new().set_modified(later))?;
+        let names = SaveDirectory::observed_names(&mut directory, root).context("save inventory is unavailable")?;
+        assert!(modified_time(root, 1, Some(names))?.is_some_and(|time| time > initial_filetime));
+
+        fs::write(second, b"two")?;
+        let names = SaveDirectory::observed_names(&mut directory, root).context("save inventory is unavailable")?;
+        assert!(modified_time(root, 2, Some(names))?.is_some());
+        fs::remove_file(first)?;
+        let names = SaveDirectory::observed_names(&mut directory, root).context("save inventory is unavailable")?;
+        assert_eq!(modified_time(root, 1, Some(names))?, None);
+        Ok(())
+    }
 
     #[test]
     fn fes_save_slot_operations_preserve_bytes_and_timestamps() -> Result<()> {

@@ -370,6 +370,30 @@ impl LoggingHost<'_> {
         result
     }
 
+    pub(super) fn dispatch_speech_prepare(
+        &mut self, id: u32, code: u32, record: &[u8],
+        pending: &mut super::sound_speech_load::SpeechLoad,
+    ) -> Result<NativeReturn> {
+        let Some((13, deletion, _)) = self.data_services.tasks.message_task_state(id) else {
+            return Err(audio_script_error("speech preparation has no kind13 receiver"));
+        };
+        if deletion != 0 { return Ok(NativeReturn::Value(0)); }
+        self.register_sound_task(id)?;
+        let task = self.data_services.sounds.tasks.remove(&id)
+            .ok_or_else(|| audio_script_error("speech preparation lost its sound task"))?;
+        let mut output = 0;
+        let result = if task.enabled {
+            self.receive_speech_load(id, &task, code, 0, Some(record), &mut output, Some(pending))
+        } else {
+            Ok(true)
+        };
+        self.data_services.sounds.tasks.insert(id, task);
+        if let Some(cancelled) = self.data_services.sound_async.queued_cancellations.remove(&id) {
+            self.discard_cancelled_queued_sound_load(&cancelled);
+        }
+        result.map(|done| if done { NativeReturn::Value(output) } else { NativeReturn::Retry })
+    }
+
     /// The temporary-buffer counterpart of native 70. Input is copied now,
     /// before the caller's stack buffer expires; no temporary output survives.
     pub(super) fn queue_sound_task_command(
@@ -1240,64 +1264,7 @@ impl LoggingHost<'_> {
             }
             223 => {}
             225..=227 => {
-                if self.data_services.fast_forward {
-                    *output = if code == 225 { 0 } else { u32::MAX };
-                    return Ok(());
-                }
-                if !self.data_services.legacy_sound.jtalk {
-                    if code != 225 { *output = u32::MAX; }
-                    return Ok(());
-                }
-                if code == 225 && logical >= 64 { return Ok(()); }
-                let bytes = data1.as_deref()
-                    .ok_or_else(|| audio_script_error("speech load requires an owned record"))?;
-                let grouped = code != 225;
-                let origin = if grouped {
-                    let key = read_u32(bytes, if code == 226 { 4 } else { 8 })?;
-                    let Some(group) = sound_group(task, code == 226, key) else {
-                        *output = u32::MAX;
-                        return Ok(());
-                    };
-                    let Some(selected) = self.select_task_sound_group_channel(group)? else {
-                        *output = u32::MAX;
-                        return Ok(());
-                    };
-                    selected
-                } else { read_u32(bytes, 0)? };
-                let mode = read_u32(bytes, 280)?;
-                let physical = if mode == 0 { origin } else { origin.wrapping_add(32) };
-                if origin >= 64 || physical >= 64 {
-                    return Err(audio_script_error("speech primary/alternate channel exceeds0..63"));
-                }
-                let text = super::sound_speech_load::speech_record_text(bytes)?;
-                let loaded = matches!(self.load_sound_speech_pcm(
-                    physical, text, read_u32(bytes, 276)?,
-                )?, NativeReturn::Value(1));
-                if let Some(state) = self.media.sound_channels.get_mut(&physical) {
-                    state.task.owner = Some(id);
-                    state.task.grouped = grouped && loaded;
-                    state.task.load_mode = mode as i32;
-                    state.task.load_duration = read_u32(bytes, 284)?;
-                    state.task.alternate_origin = (mode != 0).then_some(origin);
-                    if grouped && mode != 0 { state.task.linked = Some(physical); }
-                }
-                let name = &bytes[12..272];
-                let name_end = name.iter().position(|&byte| byte == 0)
-                    .ok_or_else(|| audio_script_error("speech metadata name lacks boundedNUL"))?;
-                if name_end != 0 {
-                    let name = super::sound_native::decode_name(self.execution.text_encoding, &name[..name_end])?;
-                    let sidecars = self.load_sound_sidecars(&name)?;
-                    if let Some(state) = self.media.sound_channels.get_mut(&physical) {
-                        state.task.sidecars = sidecars;
-                    }
-                }
-                if mode != 0 && !grouped {
-                    let state = self.media.sound_channels.entry(origin).or_default();
-                    state.task.owner = Some(id);
-                    state.task.linked = Some(physical);
-                }
-                *output = if grouped { if loaded { physical } else { u32::MAX } }
-                    else { u32::from(loaded) };
+                self.receive_speech_load(id, task, code, logical, data1.as_deref(), output, None)?;
             }
             228 if logical != 0 && value != 0 => {
                 let record = data1.as_deref().ok_or_else(|| {
@@ -1544,6 +1511,115 @@ impl LoggingHost<'_> {
         }
     }
 
+    fn receive_speech_load(
+        &mut self, id: u32, task: &SoundTask, code: u32, logical: u32,
+        bytes: Option<&[u8]>, output: &mut u32,
+        mut pending: Option<&mut super::sound_speech_load::SpeechLoad>,
+    ) -> Result<bool> {
+        let grouped = code != 225;
+        if self.data_services.fast_forward {
+            *output = if grouped { u32::MAX } else { 0 };
+            return Ok(true);
+        }
+        if !self.data_services.legacy_sound.jtalk {
+            if grouped { *output = u32::MAX; }
+            return Ok(true);
+        }
+        if !grouped && logical >= 64 { return Ok(true); }
+        let bytes = bytes.ok_or_else(|| audio_script_error("speech load requires an owned record"))?;
+        let caller = self.execution.current_task_id;
+        if pending.as_ref().is_some_and(|load| load.reclaim_state.is_some())
+            && self.data_services.sound_async.cancelled.remove(&caller)
+        {
+            *output = u32::MAX;
+            return Ok(true);
+        }
+        let origin = if let Some(origin) = pending.as_ref().and_then(|pending| pending.origin) {
+            origin
+        } else if grouped {
+            let key = read_u32(bytes, if code == 226 { 4 } else { 8 })?;
+            let Some(group) = sound_group(task, code == 226, key) else {
+                *output = u32::MAX;
+                return Ok(true);
+            };
+            let Some(selected) = self.select_task_sound_group_channel(group)? else {
+                *output = u32::MAX;
+                return Ok(true);
+            };
+            selected
+        } else {
+            read_u32(bytes, 0)?
+        };
+        let mode = read_u32(bytes, 280)?;
+        let physical = if mode == 0 { origin } else { origin.wrapping_add(32) };
+        if origin >= 64 || physical >= 64 {
+            return Err(audio_script_error("speech primary/alternate channel exceeds0..63"));
+        }
+        let text = super::sound_speech_load::speech_record_text(bytes)?;
+        let silence = read_u32(bytes, 276)?;
+        if grouped && let Some(load) = pending.as_mut() {
+            if load.reclaim_state.is_none()
+                && let Some(state) = self.media.sound_channels.get(&origin)
+                && state.pending_start.as_ref().is_some_and(|operation| {
+                    operation.owner == caller
+                        && matches!(operation.operation, crate::sound_async::Operation::Release(_))
+                })
+            {
+                load.reclaim_state = Some((state.task.last_tick, state.task.loop_range[1], state.task.linked));
+            }
+            if let Some((last_tick, loop_end, linked)) = load.reclaim_state {
+                if self.poll_task_audio_start(caller)? == Some(NativeReturn::Retry) {
+                    load.origin = Some(origin);
+                    return Ok(false);
+                }
+                load.reclaim_state = None;
+                if let Some(state) = self.media.sound_channels.get_mut(&origin) {
+                    state.task.last_tick = last_tick;
+                    state.task.loop_range[1] = loop_end;
+                    state.task.linked = linked;
+                }
+            }
+        }
+        let pcm = if let Some(pending) = pending {
+            pending.origin = None;
+            match pending.poll(self, text)? {
+                std::task::Poll::Pending => {
+                    pending.origin = Some(origin);
+                    return Ok(false);
+                }
+                std::task::Poll::Ready(pcm) => pcm,
+            }
+        } else {
+            self.synthesize_sound_speech(text)?
+        };
+        self.install_sound_speech_pcm(physical, pcm, silence)?;
+        if let Some(state) = self.media.sound_channels.get_mut(&physical) {
+            state.task.owner = Some(id);
+            state.task.grouped = grouped;
+            state.task.load_mode = mode as i32;
+            state.task.load_duration = read_u32(bytes, 284)?;
+            state.task.alternate_origin = (mode != 0).then_some(origin);
+            if grouped && mode != 0 { state.task.linked = Some(physical); }
+        }
+        let name = &bytes[12..272];
+        let name_end = name.iter().position(|&byte| byte == 0)
+            .ok_or_else(|| audio_script_error("speech metadata name lacks boundedNUL"))?;
+        if name_end != 0 {
+            let name = super::sound_native::decode_name(self.execution.text_encoding, &name[..name_end])?;
+            let sidecars = self.load_sound_sidecars(&name)?;
+            if let Some(state) = self.media.sound_channels.get_mut(&physical) {
+                state.task.sidecars = sidecars;
+            }
+        }
+        if mode != 0 && !grouped {
+            let state = self.media.sound_channels.entry(origin).or_default();
+            state.task.owner = Some(id);
+            state.task.linked = Some(physical);
+        }
+        *output = if grouped { physical } else { 1 };
+        Ok(true)
+    }
+
     fn select_task_sound_group_channel(&mut self, group: &SoundGroup) -> Result<Option<u32>> {
         let first = group.range[0].clamp(0, 64) as u32;
         let last = group.range[1].clamp(0, 64) as u32;
@@ -1558,7 +1634,10 @@ impl LoggingHost<'_> {
             // A suspended load reserves the logical group slot even when its
             // actual material is preparing in logical+32's alternate buffer.
             let reserved = self.media.sound_channels.get(&channel).is_some_and(|state| state.pending_start.is_some())
-                || self.data_services.sound_async.task_loads.values().any(|load| load.logical == channel);
+                || self.data_services.sound_async.task_loads.values().any(|load| load.logical == channel)
+                || self.data_services.messages.sound_prepare_natives.values().any(|load| {
+                    load.pending_speech_channel() == Some(channel)
+                });
             if reserved { continue; }
             available.push(channel);
             if self.sound_playing(channel)? == 0 { return Ok(Some(channel)); }

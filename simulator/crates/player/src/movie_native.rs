@@ -2,8 +2,34 @@
 //! The EX movie controls add pause, resume, and playback rate to the original ABI.
 use cs2_runtime::engine_identity_quirks::ReviewedEngine;
 use crate::{LoggingHost, expand_kcs_format, native_state_error, read_u32};
-use cs2_runtime::{MovieHost, MovieLoadResult, MovieRequest};
+use cs2_runtime::{MovieHost, MovieLoadResult, MovieRequest, RuntimeError};
 use cs2_script::{NativeReturn, Vm};
+
+pub(super) struct PendingMovieControl {
+    index: u32,
+    arguments: Vec<u8>,
+    resource: u32,
+    playback: u64,
+    operation: MovieControl,
+}
+
+enum MovieControl {
+    Pause(crate::movie::MoviePauseTicket),
+    Stop { was_playing: bool },
+    Release,
+    Load(MovieLoadControl),
+    Start(MovieStartControl),
+}
+
+enum MovieLoadControl {
+    Unload(Option<String>),
+    Probe(crate::movie::MovieProbeTicket),
+}
+
+enum MovieStartControl {
+    Probe { ticket: crate::movie::MovieProbeTicket, request: MovieRequest, count: u32 },
+    Playback(crate::movie::MovieStartTicket),
+}
 
 impl LoggingHost<'_> {
     pub(super) fn decode_movie_name(&self, bytes: &[u8]) -> cs2_script::Result<String> {
@@ -140,44 +166,89 @@ impl LoggingHost<'_> {
                 "native 265 requires exactly one name-format address",
             ));
         }
-        let source = vm.read_string(read_u32(arguments, 0)?)?;
-        let expanded = expand_kcs_format(vm, &source, 0)?;
-        let name = self.decode_movie_name(&expanded)?;
-        let candidates = self.movie_resource_candidates(b"movie", "movie", &name)?;
+        let owner = self.execution.current_task_id;
+        let asynchronous = self.async_image_records();
+        let mut pending = self.data_services.movie_controls.remove(&owner);
+        if pending.as_ref().is_some_and(|pending| pending.index != 265 || pending.arguments != arguments) {
+            if let Some(pending) = pending { self.data_services.movie_controls.insert(owner, pending); }
+            return Err(native_state_error("movie load continuation changed its invocation"));
+        }
+        let new_resource = if pending.is_none() {
+            if asynchronous && self.data_services.movie_controls.values().any(|pending| {
+                matches!(pending.operation, MovieControl::Load(_))
+                    || matches!(pending.operation, MovieControl::Release | MovieControl::Start(_))
+                    && self.media.movie_host.as_deref().is_some_and(|host| !host.is_plane_movie(pending.resource))
+            }) {
+                return Ok(NativeReturn::Retry);
+            }
+            let source = vm.read_string(read_u32(arguments, 0)?)?;
+            let expanded = expand_kcs_format(vm, &source, 0)?;
+            let name = self.decode_movie_name(&expanded)?;
+            self.movie_resource_candidates(b"movie", "movie", &name)?.into_iter().next()
+        } else {
+            None
+        };
         let events = &mut *self.observation.events;
         let host = self
             .media.movie_host
             .as_deref_mut()
             .ok_or_else(|| native_state_error("native 265 has no real movie host"))?;
-        host.unload()
-            .map_err(|cause| record_host_error(events, cause))?;
-        self.media.movie_playbacks
-            .retain(|handle, _| host.is_plane_movie(*handle));
-        self.media.movie_resources
-            .retain(|handle, _| host.is_plane_movie(*handle));
-        if !host.enabled() {
-            return Ok(NativeReturn::Value(0));
-        }
-        // Source absence is reported by the actual movie host after routing.
-        // Probing candidates here would swallow routing errors and could make
-        // a configured miss succeed through an unrelated guessed filename.
-        let resource = candidates.into_iter().next();
-        let Some(resource) = resource else {
-            return Ok(NativeReturn::Value(0));
+        let load = if let Some(PendingMovieControl { operation: MovieControl::Load(MovieLoadControl::Probe(ticket)), .. }) = &mut pending {
+            match host.poll_load(ticket).map_err(|cause| record_host_error(events, cause))? {
+                Some(load) => load,
+                None => {
+                    self.data_services.movie_controls.extend(pending.map(|pending| (owner, pending)));
+                    return Ok(NativeReturn::Retry);
+                }
+            }
+        } else {
+            let resource = if let Some(pending) = pending {
+                let MovieControl::Load(MovieLoadControl::Unload(resource)) = pending.operation else {
+                    return Err(native_state_error("movie load continuation has an invalid phase"));
+                };
+                if !host.poll_unload() {
+                    self.data_services.movie_controls.insert(owner, PendingMovieControl {
+                        operation: MovieControl::Load(MovieLoadControl::Unload(resource)), ..pending
+                    });
+                    return Ok(NativeReturn::Retry);
+                }
+                resource
+            } else {
+                if asynchronous && host.begin_unload() {
+                    self.data_services.movie_controls.insert(owner, PendingMovieControl {
+                        index: 265, arguments: arguments.to_vec(), resource: 0, playback: 0,
+                        operation: MovieControl::Load(MovieLoadControl::Unload(new_resource)),
+                    });
+                    return Ok(NativeReturn::Retry);
+                }
+                new_resource
+            };
+            host.unload().map_err(|cause| record_host_error(events, cause))?;
+            self.media.movie_playbacks.retain(|handle, _| host.is_plane_movie(*handle));
+            self.media.movie_resources.retain(|handle, _| host.is_plane_movie(*handle));
+
+            let Some(resource) = resource.filter(|_| host.enabled()) else { return Ok(NativeReturn::Value(0)) };
+            let request = MovieRequest { resource, looped: false, muted: false };
+            if asynchronous {
+                let mut ticket = host.begin_load(request);
+                host.poll_load(&mut ticket).map_err(|cause| record_host_error(events, cause))?;
+                self.data_services.movie_controls.insert(owner, PendingMovieControl {
+                    index: 265, arguments: arguments.to_vec(), resource: 0, playback: 0,
+                    operation: MovieControl::Load(MovieLoadControl::Probe(ticket)),
+                });
+                return Ok(NativeReturn::Retry);
+            }
+            host.load(request).map_err(|cause| record_host_error(events, cause))?
         };
-        match host
-            .load(MovieRequest {
-                resource: resource.clone(),
-                looped: false,
-                muted: false,
-            })
-            .map_err(|cause| record_host_error(events, cause))?
-        {
+        match load {
             MovieLoadResult::Missing | MovieLoadResult::Disabled => {
                 return Ok(NativeReturn::Value(0));
             }
             MovieLoadResult::Ready(_) => {}
         }
+        let (resource, _) = host.loaded_metadata()
+            .ok_or_else(|| native_state_error("movie probe lost its loaded resource"))?;
+        let resource = resource.to_owned();
         let handle = *self.storage.next_xml_handle;
         *self.storage.next_xml_handle = handle
             .checked_add(1)
@@ -210,7 +281,76 @@ impl LoggingHost<'_> {
                 _ => "native movie control requires 0 or 4 argument bytes",
             }));
         }
-        let handle = if implicit {
+        let owner = self.execution.current_task_id;
+        let async_controls = self.async_image_records();
+        let mut ready_release = None;
+        let mut ready_start = None;
+        if let Some(mut pending) = self.data_services.movie_controls.remove(&owner) {
+            if pending.index != index || pending.arguments != arguments {
+                self.data_services.movie_controls.insert(owner, pending);
+                return Err(native_state_error("movie control continuation changed its invocation"));
+            }
+            if !self.media.movie_resources.contains_key(&pending.resource) {
+                return Ok(NativeReturn::Value(match pending.operation {
+                    MovieControl::Pause(_) => 0,
+                    MovieControl::Stop { was_playing } => u32::from(was_playing),
+                    MovieControl::Release => 1,
+                    MovieControl::Start(_) | MovieControl::Load(_) => 0,
+                }));
+            }
+            let host = self.media.movie_host.as_deref_mut()
+                .ok_or_else(|| native_state_error("movie control lost its movie host"))?
+                .movie_player_mut(pending.resource);
+            match &mut pending.operation {
+                MovieControl::Release if host.poll_unload() => ready_release = Some(pending.resource),
+                MovieControl::Start(start) => {
+                    let events = &mut *self.observation.events;
+                    match start {
+                        MovieStartControl::Probe { ticket, request, count } => {
+                            let probed = host.poll_load(ticket).map_err(|cause| record_host_error(events, cause))?;
+                            if let Some(probed) = probed {
+                                match probed {
+                                    MovieLoadResult::Ready(_) => {}
+                                    MovieLoadResult::Missing => return Err(record_host_error(events,
+                                        RuntimeError::ResourceNotFound(request.resource.clone()))),
+                                    MovieLoadResult::Disabled => return Err(record_host_error(events,
+                                        crate::media_process::error("movie has no supported video dimensions"))),
+                                }
+                                *start = MovieStartControl::Playback(host.begin_play(request.clone(), *count)
+                                    .map_err(|cause| record_host_error(events, cause))?);
+                            }
+                        }
+                        MovieStartControl::Playback(ticket) => {
+                            if let Some(started) = host.poll_play(ticket).map_err(|cause| record_host_error(events, cause))? {
+                                ready_start = Some((pending.resource, started.handle));
+                            }
+                        }
+                    }
+                    if ready_start.is_none() {
+                        self.data_services.movie_controls.insert(owner, pending);
+                        return Ok(NativeReturn::Retry);
+                    }
+                }
+                _ => {
+                    let result = match &pending.operation {
+                        MovieControl::Pause(ticket) => host.poll_pause(pending.playback, ticket),
+                        MovieControl::Stop { was_playing } => host.finished(pending.playback)
+                            .map(|finished| finished.then_some(*was_playing)),
+                        MovieControl::Release | MovieControl::Start(_) | MovieControl::Load(_) => Ok(None),
+                    }.map_err(|cause| record_host_error(self.observation.events, cause))?;
+                    if let Some(value) = result {
+                        return Ok(NativeReturn::Value(u32::from(value)));
+                    }
+                    self.data_services.movie_controls.insert(owner, pending);
+                    return Ok(NativeReturn::Retry);
+                }
+            }
+        }
+        let handle = if let Some((handle, _)) = ready_start {
+            handle
+        } else if let Some(handle) = ready_release {
+            handle
+        } else if implicit {
             self.media.movie_host.as_deref().map_or(0, |host| {
                 self.media.movie_resources
                     .keys()
@@ -236,6 +376,24 @@ impl LoggingHost<'_> {
                 NativeReturn::Value(u32::from(index == 268))
             });
         }
+        if self.media.movie_host.as_deref().is_some_and(|host| host.replacing_plane_movie(handle)) {
+            return Ok(match index {
+                268 => NativeReturn::Retry,
+                270 => NativeReturn::Continue,
+                _ => NativeReturn::Value(0),
+            });
+        }
+        if self.data_services.movie_controls.values().any(|pending| {
+            pending.resource == handle && matches!(pending.operation, MovieControl::Release | MovieControl::Start(_))
+                || matches!(pending.operation, MovieControl::Load(_))
+                    && self.media.movie_host.as_deref().is_some_and(|host| !host.is_plane_movie(handle))
+        }) {
+            return Ok(match index {
+                268 => NativeReturn::Retry,
+                270 => NativeReturn::Continue,
+                _ => NativeReturn::Value(0),
+            });
+        }
         if matches!(index, 1083 | 1084) {
             let Some(playback) = self.media.movie_playbacks.get(&handle).copied() else {
                 return Ok(NativeReturn::Value(0));
@@ -243,6 +401,24 @@ impl LoggingHost<'_> {
             let host = self.media.movie_host.as_deref_mut()
                 .ok_or_else(|| native_state_error("movie pause/resume has no real movie host"))?
                 .movie_player_mut(handle);
+            if async_controls {
+                let events = &mut *self.observation.events;
+                if host.finished(playback).map_err(|cause| record_host_error(events, cause))? {
+                    return Ok(NativeReturn::Value(0));
+                }
+                let ticket = match host.begin_pause(playback, index == 1083) {
+                    Ok(ticket) => ticket,
+                    Err(_) if host.finished(playback).map_err(|cause| record_host_error(events, cause))? => {
+                        return Ok(NativeReturn::Value(0));
+                    }
+                    Err(cause) => return Err(record_host_error(events, cause)),
+                };
+                self.data_services.movie_controls.insert(owner, PendingMovieControl {
+                    index, arguments: arguments.to_vec(), resource: handle, playback,
+                    operation: MovieControl::Pause(ticket),
+                });
+                return Ok(NativeReturn::Retry);
+            }
             let changed = host.pause_active_playback(playback, index == 1083)
                 .map_err(|cause| record_host_error(self.observation.events, cause))?;
             return Ok(NativeReturn::Value(u32::from(changed)));
@@ -287,6 +463,13 @@ impl LoggingHost<'_> {
             .as_deref_mut()
             .ok_or_else(|| native_state_error("movie control has no real movie host"))?;
         if index == 268 {
+            if ready_release.is_none() && async_controls && host.movie_player_mut(handle).begin_unload() {
+                self.data_services.movie_controls.insert(owner, PendingMovieControl {
+                    index, arguments: arguments.to_vec(), resource: handle, playback: 0,
+                    operation: MovieControl::Release,
+                });
+                return Ok(NativeReturn::Retry);
+            }
             let playback = self.media.movie_playbacks.remove(&handle);
             let opening = self.data_services.story_trace && !host.is_plane_movie(handle)
                 && self.media.movie_resources.get(&handle).is_some_and(|resource| {
@@ -340,38 +523,46 @@ impl LoggingHost<'_> {
         let playback = self.media.movie_playbacks.get(&handle).copied();
         match index {
             266 => {
-                if let Some(playback) = playback
-                    && !host
-                        .finished(playback)
-                        .map_err(|cause| record_host_error(events, cause))?
-                {
-                    return Ok(NativeReturn::Value(0));
-                }
-                if let Some(playback) = self.media.movie_playbacks.remove(&handle) {
-                    host.release(playback)
-                        .map_err(|cause| record_host_error(events, cause))?;
-                }
                 let count = if implicit { 1 } else { read_u32(arguments, 4)? };
-                let resource = self
-                    .media.movie_resources
-                    .get(&handle)
-                    .expect("checked above")
-                    .clone();
-                let started = host
-                    .play_count(
-                        MovieRequest {
-                            resource,
-                            looped: count == 0 || count == u32::MAX,
-                            muted: false,
-                        },
-                        count,
-                    )
-                    .map_err(|cause| record_host_error(events, cause))?;
-                self.media.movie_playbacks.insert(handle, started.handle);
+                let started = if let Some((_, playback)) = ready_start {
+                    playback
+                } else {
+                    if let Some(playback) = playback
+                        && !host.finished(playback).map_err(|cause| record_host_error(events, cause))?
+                    {
+                        return Ok(NativeReturn::Value(0));
+                    }
+                    if let Some(playback) = self.media.movie_playbacks.remove(&handle) {
+                        host.release(playback).map_err(|cause| record_host_error(events, cause))?;
+                    }
+                    let resource = self.media.movie_resources.get(&handle)
+                        .ok_or_else(|| native_state_error("movie start lost its resource"))?.clone();
+                    let request = MovieRequest { resource, looped: count == 0 || count == u32::MAX, muted: false };
+                    if async_controls {
+                        if !host.ready_for_start().map_err(|cause| record_host_error(events, cause))? {
+                            return Ok(NativeReturn::Retry);
+                        }
+                        let start = if host.loaded_metadata().is_some_and(|(resource, _)| resource == request.resource) {
+                            MovieStartControl::Playback(host.begin_play(request, count)
+                                .map_err(|cause| record_host_error(events, cause))?)
+                        } else {
+                            let mut ticket = host.begin_load(request.clone());
+                            host.poll_load(&mut ticket).map_err(|cause| record_host_error(events, cause))?;
+                            MovieStartControl::Probe { ticket, request, count }
+                        };
+                        self.data_services.movie_controls.insert(owner, PendingMovieControl {
+                            index, arguments: arguments.to_vec(), resource: handle, playback: 0,
+                            operation: MovieControl::Start(start),
+                        });
+                        return Ok(NativeReturn::Retry);
+                    }
+                    host.play_count(request, count).map_err(|cause| record_host_error(events, cause))?.handle
+                };
+                self.media.movie_playbacks.insert(handle, started);
                 if let Some(name) = neko_movie {
                     events.push(super::LogicEvent {
                         frame: self.observation.frame, kind: "neko-film-start".into(),
-                        detail: format!("{name} handle={handle} playback={} count={count}", started.handle),
+                        detail: format!("{name} handle={handle} playback={started} count={count}"),
                     });
                 }
                 if neko_movie == Some("ed") && let Some(value) = self.execution.shared_values.get(550) {
@@ -395,6 +586,15 @@ impl LoggingHost<'_> {
                         event.detail.push_str(&format!(" movie_daydream_end1_interrupted handle={handle}"));
                     }
                     if playing || !implicit {
+                        if async_controls && playing {
+                            host.begin_stop_preserving_frame(playback)
+                                .map_err(|cause| record_host_error(events, cause))?;
+                            self.data_services.movie_controls.insert(owner, PendingMovieControl {
+                                index, arguments: arguments.to_vec(), resource: handle, playback,
+                                operation: MovieControl::Stop { was_playing: playing },
+                            });
+                            return Ok(NativeReturn::Retry);
+                        }
                         host.stop(playback)
                             .map_err(|cause| record_host_error(events, cause))?;
                     }

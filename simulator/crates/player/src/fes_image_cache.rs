@@ -16,9 +16,9 @@ type Decoded = (RgbaFrame, [i32; 2], [i32; 2]);
 static PREFETCH_BYTES: AtomicUsize = AtomicUsize::new(0);
 struct PrefetchCharge(usize);
 impl PrefetchCharge {
-    fn reserve(bytes: usize) -> Option<Self> {
+    fn reserve(bytes: usize, budget: usize) -> Option<Self> {
         PREFETCH_BYTES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |used|
-            used.checked_add(bytes).filter(|&next| next <= MAX_BYTES)).ok().map(|_| Self(bytes))
+            used.checked_add(bytes).filter(|&next| next <= budget)).ok().map(|_| Self(bytes))
     }
 }
 impl Drop for PrefetchCharge { fn drop(&mut self) { PREFETCH_BYTES.fetch_sub(self.0, Ordering::AcqRel); } }
@@ -48,6 +48,21 @@ impl Default for HgFrameCache { fn default() -> Self { Self::with_budget(MAX_BYT
 impl HgFrameCache {
     fn with_budget(budget: usize) -> Self {
         Self { sources: VecDeque::new(), leases: VecDeque::new(), retained_bytes: 0, budget }
+    }
+    fn set_budget(&mut self, budget: usize) {
+        let budget = budget.min(MAX_BYTES);
+        if budget < self.budget {
+            for source in &mut self.sources {
+                // These entries are speculative only. Active frames have their
+                // own shared pixels, independent of the reusable source cache.
+                source.ahead.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            }
+            while self.retained_bytes > budget {
+                let Some(oldest) = self.sources.pop_front() else { break; };
+                self.retained_bytes -= oldest.retained_bytes;
+            }
+        }
+        self.budget = budget;
     }
     fn read(&mut self, resources: &ResourceIndex, candidate: &ResourceCandidate) -> Result<Arc<Vec<u8>>> {
         let before = EmoteArchiveVersion::observe(candidate).context("FES source version unavailable")?;
@@ -123,7 +138,7 @@ impl HgFrameCache {
             let Some(cost) = (frame.width as usize).checked_mul(frame.height as usize).and_then(|n| n.checked_mul(4)) else { continue; };
             let Some(reserve) = source.bytes.len().checked_add(cost).and_then(|n| n.checked_add(directory_bytes(&source.directory))) else { continue; };
             if reserve > budget { continue; }
-            let Some(charge) = PrefetchCharge::reserve(reserve).map(Arc::new) else { continue; };
+            let Some(charge) = PrefetchCharge::reserve(reserve, budget).map(Arc::new) else { continue; };
             ahead.push(Prefetched { id: frame.id, finished: false, decoded: None, _charge: charge.clone() });
             let job = PrefetchJob { bytes: source.bytes.clone(), frame: frame.clone(), slot: Arc::downgrade(&source.ahead), _charge: charge };
             if super::resource_workers::submit(super::resource_workers::Priority::Prefetch, job, run_prefetch).is_err() { ahead.pop(); }
@@ -140,10 +155,14 @@ impl HgFrameCache {
 fn decoded_bytes(decoded: &Decoded) -> usize { decoded.0.pixels().len() + 4 * size_of::<(u32, Decoded)>() }
 fn directory_bytes(file: &HgFile) -> usize {
     size_of::<HgFile>() + file.frames.capacity() * size_of::<cs2_formats::HgFrame>() + file.frames.iter().map(|frame|
-        frame.pixels_rgba.capacity() + frame.tags.capacity() * size_of::<cs2_formats::hg::HgTag>()
+        frame.tags.capacity() * size_of::<cs2_formats::hg::HgTag>()
         + frame.attributes.capacity() * size_of::<cs2_formats::hg::HgAttribute>()).sum::<usize>()
 }
 thread_local! { static CACHE: RefCell<HgFrameCache> = RefCell::default(); }
+
+pub(super) fn set_cache_budget(bytes: usize) {
+    CACHE.with(|cache| cache.borrow_mut().set_budget(bytes));
+}
 
 /// Resolve the same FES media and fallback order as the uncached loader. Route
 /// lookup and physical-file observation occur on every call; only immutable

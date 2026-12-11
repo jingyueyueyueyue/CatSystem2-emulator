@@ -201,6 +201,12 @@ impl OggVorbis {
         Self::probe(data, false)
     }
 
+    /// Check page boundaries and stream structure before a packet decoder reads
+    /// the same bytes. The packet decoder must verify each page's CRC.
+    pub fn validate_entry_structure(data: &[u8]) -> Result<(), OggVorbisError> {
+        validate_page_structure(data, false, false)
+    }
+
     fn probe(data: &[u8], require_eos: bool) -> Result<AudioMetadata, OggVorbisError> {
         validate_pages(data, require_eos)?;
         let reader = OggStreamReader::new(Cursor::new(data)).map_err(map_decode_error)?;
@@ -296,6 +302,14 @@ fn validate_metadata(metadata: AudioMetadata) -> Result<(), OggVorbisError> {
 }
 
 fn validate_pages(data: &[u8], require_eos: bool) -> Result<(), OggVorbisError> {
+    validate_page_structure(data, require_eos, true)
+}
+
+fn validate_page_structure(
+    data: &[u8],
+    require_eos: bool,
+    check_crc: bool,
+) -> Result<(), OggVorbisError> {
     if data.len() < 27 {
         return Err(OggVorbisError::Truncated);
     }
@@ -380,14 +394,16 @@ fn validate_pages(data: &[u8], require_eos: bool) -> Result<(), OggVorbisError> 
             previous_granule = Some(granule);
         }
 
-        let expected_crc = u32::from_le_bytes(header[22..26].try_into().unwrap());
-        let actual_crc = ogg_crc32_page(&data[offset - (27 + segment_count + body_len)..offset]);
-        if actual_crc != expected_crc {
-            return Err(OggVorbisError::PageChecksum {
-                page: page_index,
-                expected: expected_crc,
-                actual: actual_crc,
-            });
+        if check_crc {
+            let expected_crc = u32::from_le_bytes(header[22..26].try_into().unwrap());
+            let actual_crc = ogg_crc32_page(&data[offset - (27 + segment_count + body_len)..offset]);
+            if actual_crc != expected_crc {
+                return Err(OggVorbisError::PageChecksum {
+                    page: page_index,
+                    expected: expected_crc,
+                    actual: actual_crc,
+                });
+            }
         }
         saw_end = flags & 0x04 != 0;
         page_index += 1;

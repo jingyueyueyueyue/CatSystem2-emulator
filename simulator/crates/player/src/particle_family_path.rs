@@ -1021,61 +1021,50 @@ impl PathFamily {
     pub(super) fn snapshot(&self, canvas: ParticleCanvas, active: bool, submitted: bool,
         elapsed: u32, previous_elapsed: u32, opacity: u32) -> ParticleRenderSnapshot {
         let [w,h] = self.image;
+        use PathKind::*;
+        let render_mode = match self.profile.kind {
+            Mirror => self.orbit_render_mode(),
+            PrismOrbit => self.prism_orbit_render_mode(),
+            Firebase => self.firebase_stream_render_mode(),
+            Firebase2 | Firebase3 | Firebase4 => self.firebase_render_mode(),
+            Tiles => self.tiles_render_mode(),
+            Windball => self.wind_render_mode(),
+            Fireball | Fireball2 => self.fire_render_mode(),
+            Volt | Volt2 | Volt3 | Volt4 | Slash => self.volt_render_mode(),
+            Protect | Protect2 | FirePattern | Pond | Vortex | SwordSpark | Smoke | Ice
+            | BlurStrips | Bubble | Number | Message | MessageRandom | FloatingSpark
+            | SteamAligned | StreamArrow | TextWords => self.stream_render_mode,
+            Splash | PrismPath | PrismTrail | Radiate | Thunder | FallSpark | Arrow | BaselineSpark
+            | Torch | ConcentOriginal | CreateSquare | EarlySquare | WindTrail | Ribbon | Light
+            | Rolling | CircleLight | CircleLightTuned | Photon | Heart | Dust | Twinkle | ASpark
+            | Star | StarLegacy | Erase | EraseAtlas | RoundY | RoundZ | Shy | Steam | Kirakira
+            | Concent | Hotaru | Energy | Dash | Rising3 | Rising4 | Hadou | HotaruMove
+            | HotaruStay => 1,
+            _ => 0,
+        };
         ParticleRenderSnapshot { active, frame_complete: true, elapsed, previous_elapsed,
             current_quad: self.drops.len() as u32,
-            render_mode: if self.profile.kind==PathKind::Mirror {self.orbit_render_mode()}
-                else if matches!(self.profile.kind,PathKind::Protect|PathKind::Protect2|PathKind::FirePattern|PathKind::Pond|PathKind::Vortex) {self.stream_render_mode}
-                else if self.profile.kind==PathKind::PrismOrbit {self.prism_orbit_render_mode()}
-                else if self.profile.kind==PathKind::Firebase {self.firebase_stream_render_mode()}
-                else if matches!(self.profile.kind,PathKind::Firebase2|PathKind::Firebase3|PathKind::Firebase4) {self.firebase_render_mode()}
-                else if self.profile.kind==PathKind::Tiles {self.tiles_render_mode()}
-                else if self.profile.kind==PathKind::Splash {1}
-                else if matches!(self.profile.kind,PathKind::PrismPath|PathKind::PrismTrail) {1}
-                else if self.profile.kind==PathKind::Radiate {1}
-                else if self.profile.kind==PathKind::Thunder {1}
-                else if self.profile.kind==PathKind::FallSpark {1}
-                else if self.profile.kind==PathKind::Arrow {1}
-                else if self.profile.kind==PathKind::BaselineSpark {1}
-                else if self.profile.kind==PathKind::Torch {1}
-                else if self.profile.kind==PathKind::ConcentOriginal {1}
-                else if self.profile.kind==PathKind::SwordSpark {self.stream_render_mode}
-                else if self.profile.kind==PathKind::CreateSquare {1}
-                else if self.profile.kind==PathKind::EarlySquare {1}
-                else if matches!(self.profile.kind,PathKind::WindTrail|PathKind::Ribbon|PathKind::Light) {1}
-                else if self.profile.kind==PathKind::Rolling {1}
-                else if self.profile.kind==PathKind::Smoke {self.stream_render_mode}
-                else if self.profile.kind==PathKind::Ice {self.stream_render_mode}
-                else if matches!(self.profile.kind,PathKind::CircleLight|PathKind::CircleLightTuned) {1}
-                else if self.profile.kind==PathKind::Photon {1}
-                else if self.profile.kind==PathKind::Heart {1}
-                else if self.profile.kind==PathKind::BlurStrips {self.stream_render_mode}
-                else if matches!(self.profile.kind,PathKind::Bubble|PathKind::Number) {self.stream_render_mode}
-                else if matches!(self.profile.kind,PathKind::Message|PathKind::MessageRandom) {self.stream_render_mode}
-                else if matches!(self.profile.kind,PathKind::Dust|PathKind::Twinkle|PathKind::ASpark) {1}
-                else if self.profile.kind==PathKind::FloatingSpark {self.stream_render_mode}
-                else if matches!(self.profile.kind,PathKind::Star|PathKind::StarLegacy) {1}
-                else if matches!(self.profile.kind,PathKind::Erase|PathKind::EraseAtlas) {1}
-                else if matches!(self.profile.kind,PathKind::RoundY|PathKind::RoundZ) {1}
-                else if self.profile.kind==PathKind::Windball {self.wind_render_mode()}
-                else if matches!(self.profile.kind,PathKind::Fireball|PathKind::Fireball2) {self.fire_render_mode()}
-                else if matches!(self.profile.kind,PathKind::Volt|PathKind::Volt2|PathKind::Volt3|PathKind::Volt4|PathKind::Slash) {self.volt_render_mode()}
-                else if matches!(self.profile.kind,PathKind::SteamAligned|PathKind::StreamArrow|PathKind::TextWords) {self.stream_render_mode}
-                else if matches!(self.profile.kind,PathKind::Shy|PathKind::Steam|PathKind::Kirakira|PathKind::Concent|PathKind::Hotaru|PathKind::Energy|PathKind::Dash|PathKind::Rising3|PathKind::Rising4|PathKind::Hadou|PathKind::HotaruMove|PathKind::HotaruStay) {1} else {0}, opacity, canvas,
+            render_mode, opacity, canvas,
             quads: self.drops.iter().enumerate().map(|(index,d)| {
                 let positions = if submitted && d.centered_geometry {
                     // note252b..2567: vertex2.Y is half WIDTH, no pivot write.
                     [[-w*0.5,-h*0.5],[w*0.5,-h*0.5],[-w*0.5,w*0.5],[w*0.5,h*0.5]]
                 } else {[[0.,0.],[w,0.],[0.,h],[w,h]]};
                 let uv = if submitted {d.uv} else {[[0.,0.],[1.,0.],[0.,1.],[1.,1.]]};
-                let (s,c) = f64::from(d.rotation).sin_cos(); let (s,c) = (s as f32,c as f32);
-                let (sx,cx)=f64::from(d.rotation_xy[0]).sin_cos();let (sx,cx)=(sx as f32,cx as f32);
-                let (sy,cy)=f64::from(d.rotation_xy[1]).sin_cos();let (sy,cy)=(sy as f32,cy as f32);
+                let (s, c) = if submitted { f64::from(d.rotation).sin_cos() } else { (0.0, 1.0) };
+                let (s, c) = (s as f32, c as f32);
+                let rotation_xy = (submitted && d.rotation_xy != [0.; 2]).then(|| {
+                    d.rotation_xy.map(|angle| {
+                        let (sin, cos) = f64::from(angle).sin_cos();
+                        (sin as f32, cos as f32)
+                    })
+                });
                 let vertices = std::array::from_fn(|i| {
                     let [mut x,mut y] = positions[i];let mut z=0.;
                     if submitted {
                         if let Some(geometry)=d.geometry {[x,y,z]=geometry[i];}
                         x = (x-d.pivot[0])*(d.scale*d.stretch[0]); y = (y-d.pivot[1])*(d.scale*d.stretch[1]);
-                        if d.rotation_xy != [0.;2] {
+                        if let Some([(sx, cx), (sy, cy)]) = rotation_xy {
                             let b=y;y=b*cx-z*sx;z=b*sx+z*cx;
                             let a=x;x=a*cy+z*sy;z=-a*sy+z*cy;
                         }

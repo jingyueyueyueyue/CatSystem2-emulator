@@ -19,8 +19,9 @@ struct SurfaceStorage {
 }
 
 impl RenderSurface {
-    pub(crate) fn from_canvas(canvas: Canvas) -> Self {
+    pub(crate) fn from_canvas(mut canvas: Canvas) -> Self {
         let size = [canvas.width(), canvas.height()];
+        let canvas = canvas.share_snapshot();
         Self(Arc::new(SurfaceStorage { canvas: Some(canvas), frame: OnceLock::new(), size }))
     }
 
@@ -60,6 +61,7 @@ pub(super) struct SurfacePass<'a> {
     sources: [Option<&'a RenderSurface>; 2],
     writes: [Option<RenderSurface>; 2],
     count: u32,
+    pub(super) canvas: Option<Canvas>,
 }
 
 impl<'a> SurfacePass<'a> {
@@ -68,6 +70,7 @@ impl<'a> SurfacePass<'a> {
             sources,
             writes: [None, None],
             count,
+            canvas: None,
         }
     }
 
@@ -92,8 +95,8 @@ impl<'a> SurfacePass<'a> {
         Ok(())
     }
 
-    pub(super) fn finish(self) -> [Option<RenderSurface>; 2] {
-        self.writes
+    pub(super) fn finish(self) -> ([Option<RenderSurface>; 2], Option<Canvas>) {
+        (self.writes, self.canvas)
     }
 }
 
@@ -124,9 +127,11 @@ mod tests {
         let mut pass = SurfacePass::new(sources, 1);
         pass.replace(0, captured.clone())?;
         assert_eq!(pass.source(0, [1, 1])?.dimensions(), (1, 1));
-        let [Some(completed), _] = pass.finish() else { panic!("missing completed target"); };
+        let ([Some(completed), _], _) = pass.finish() else { panic!("missing completed target"); };
         assert_eq!(reads.load(Ordering::Relaxed), 0);
         assert_eq!(completed.try_frame()?.pixels(), &[11, 22, 33, 255]);
+        let canvas = completed.try_canvas()?.context("feedback canvas is absent")?;
+        assert!(std::ptr::eq(completed.try_frame()?.pixels(), canvas.try_pixels()?));
         assert_eq!(captured.try_frame()?.pixels(), &[11, 22, 33, 255]);
         assert_eq!(reads.load(Ordering::Relaxed), 1);
         Ok(())

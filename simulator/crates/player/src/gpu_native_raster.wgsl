@@ -2,11 +2,11 @@
 // values; integer blend equations preserve the engine's observable rounding.
 struct RasterJob {
     output_rect: vec4u,
-    args: array<u32, 1020>,
+    args: array<u32>,
 }
 @group(0) @binding(0) var<storage, read> seed_pixels: array<u32>;
 @group(0) @binding(1) var source: texture_2d<f32>;
-@group(0) @binding(2) var<storage, read> jobs: array<RasterJob>;
+@group(0) @binding(2) var<storage, read> job: RasterJob;
 @group(0) @binding(3) var previous: texture_2d<f32>;
 @group(0) @binding(4) var wipe_mask: texture_2d<f32>;
 @group(0) @binding(5) var linear_sampler: sampler;
@@ -19,8 +19,10 @@ struct PoseParameters {
     enabled: u32,
     padding: vec2u,
 }
-@group(0) @binding(8) var<uniform> poses: array<PoseParameters, 2>;
-@group(0) @binding(10) var<storage, read> next_pose_pixels: array<u32>;
+@group(0) @binding(8) var<uniform> poses: array<PoseParameters, 4>;
+@group(0) @binding(10) var<storage, read> second_pose_pixels: array<u32>;
+@group(0) @binding(11) var<storage, read> third_pose_pixels: array<u32>;
+@group(0) @binding(12) var<storage, read> fourth_pose_pixels: array<u32>;
 struct SceneParameters {
     size: vec2u,
     blend: u32,
@@ -30,7 +32,7 @@ struct SceneParameters {
     padding: vec2u,
 }
 @group(0) @binding(9) var<uniform> scene: SceneParameters;
-var<private> job: u32;
+
 
 fn unpack(value: u32) -> vec4u {
     return (vec4u(value) >> vec4u(0u, 8u, 16u, 24u)) & vec4u(255u);
@@ -66,18 +68,18 @@ fn retained_block_sample(point: u32, extent: u32, destination: u32, block: u32, 
 // Recovered format32 equations: fixed-point weights and both historical box
 // receivers keep their integer truncation, wrap and boundary behavior.
 fn frame_resample(dst: vec4u, point: vec2u) -> vec4u {
-    let source_size = vec2u(jobs[job].args[5], jobs[job].args[6]);
-    let dimensions = vec2u(jobs[job].args[3], jobs[job].args[4]);
-    let mode = jobs[job].args[7];
+    let source_size = vec2u(job.args[5], job.args[6]);
+    let dimensions = vec2u(job.args[3], job.args[4]);
+    let mode = job.args[7];
     if mode == 0u { return sample_source(point); }
     if mode == 4u {
-        let block = jobs[job].args[10];
+        let block = job.args[10];
         let at = vec2u(retained_block_sample(point.x, source_size.x, dimensions.x, block, false),
             retained_block_sample(point.y, source_size.y, dimensions.y, block, true));
         return vec4u(sample_source(at).rgb, 255u);
     }
     if mode == 1u {
-        let fixed = point * vec2u(jobs[job].args[8], jobs[job].args[9]);
+        let fixed = point * vec2u(job.args[8], job.args[9]);
         let at = fixed >> vec2u(15u);
         let fraction = fixed & vec2u(32767u);
         let inverse = vec2u(32768u) - fraction;
@@ -100,7 +102,7 @@ fn frame_resample(dst: vec4u, point: vec2u) -> vec4u {
         start = point * source_size / dimensions;
         kernel = max((point + vec2u(1u)) * source_size / dimensions - start, vec2u(1u));
     } else {
-        let ratio = vec2f(bitcast<f32>(jobs[job].args[8]), bitcast<f32>(jobs[job].args[9]));
+        let ratio = vec2f(bitcast<f32>(job.args[8]), bitcast<f32>(job.args[9]));
         start = vec2u(vec2f(point) * ratio);
         kernel = max(vec2u(ratio), vec2u(1u));
     }
@@ -113,56 +115,15 @@ fn frame_resample(dst: vec4u, point: vec2u) -> vec4u {
     return (sums / count) & vec4u(255u);
 }
 
-fn blend_list(dst: vec4u, src: vec4u, opacity: u32) -> vec4u {
-    let a = (((opacity & 65535u) * (src.a + 1u)) >> 8u) & 255u;
-    if a == 255u || dst.a == 0u {
-        return vec4u(src.rgb, a);
-    }
-    if a == 0u {
-        return dst;
-    }
-    if dst.a == 255u {
-        let rgb = vec3i(dst.rgb) + (((vec3i(src.rgb) - vec3i(dst.rgb)) * i32(a)) >> vec3u(8u));
-        return vec4u(vec3u(rgb), 255u);
-    }
-    let overlap = (a * dst.a) >> 8u;
-    let dw = ((256u - a) * dst.a) >> 8u;
-    let sw = (((256u - dst.a) * a) >> 8u) + overlap;
-    let out_alpha = (sw + dw) | 1u;
-    let rgb = ((src.rgb * sw + dst.rgb * dw) * (65536u / out_alpha)) >> vec3u(16u);
-    return vec4u(rgb, out_alpha);
-}
-
-fn blend_canvas(dst: vec4u, src: vec4u, mode: u32) -> vec4u {
-    if mode >= 6u {
-        return vec4u(dst.rgb, ((dst.a + 1u) * (src[mode - 6u] + 1u) - 1u) >> 8u);
-    }
-    if src.a == 0u {
-        return dst;
-    }
-    if mode == 0u {
-        return blend_list(dst, src, 255u);
-    }
-    var product: vec4u;
-    switch mode {
-        case 1u: { product = src * src.a + dst * 255u; }
-        case 2u: { product = src * 255u + dst * (255u - src.a); }
-        case 3u: { product = src * dst; }
-        case 4u: { product = src * (vec4u(255u) - dst); }
-        default: { product = dst * (src + vec4u(255u)); }
-    }
-    return min((product + vec4u(127u)) / vec4u(255u), vec4u(255u));
-}
-
 fn plane_span(dst: vec4u, point: vec2u) -> vec4u {
-    let origin = vec2u(jobs[job].args[7], jobs[job].args[8]);
-    let dimensions = vec2u(jobs[job].args[5], jobs[job].args[6]);
+    let origin = vec2u(job.args[7], job.args[8]);
+    let dimensions = vec2u(job.args[5], job.args[6]);
     if any(origin >= dimensions) || any(point >= dimensions - origin) {
         return dst;
     }
     var src = sample_source(point + origin);
-    src.a = (src.a * jobs[job].args[9]) / 255u;
-    return blend_canvas(dst, src, jobs[job].args[10]);
+    src.a = (src.a * job.args[9]) / 255u;
+    return blend_canvas(dst, src, job.args[10]);
 }
 
 struct Vertex {
@@ -173,9 +134,9 @@ struct Vertex {
 
 fn triangle_vertex(index: u32) -> Vertex {
     return Vertex(
-        vec2f(bitcast<f32>(jobs[job].args[index]), bitcast<f32>(jobs[job].args[index + 1u])),
-        bitcast<f32>(jobs[job].args[index + 3u]),
-        vec2f(bitcast<f32>(jobs[job].args[index + 4u]), bitcast<f32>(jobs[job].args[index + 5u])),
+        vec2f(bitcast<f32>(job.args[index]), bitcast<f32>(job.args[index + 1u])),
+        bitcast<f32>(job.args[index + 3u]),
+        vec2f(bitcast<f32>(job.args[index + 4u]), bitcast<f32>(job.args[index + 5u])),
     );
 }
 
@@ -190,10 +151,10 @@ fn covered(a: vec2f, b: vec2f, weight: f32) -> bool {
 }
 
 fn plane_triangles(dst: vec4u, point: vec2f) -> vec4u {
-    let argb = unpack(jobs[job].args[7]);
+    let argb = unpack(job.args[7]);
     let tint = argb.bgra;
     var result = dst;
-    for (var triangle = 0u; triangle < jobs[job].args[9]; triangle += 1u) {
+    for (var triangle = 0u; triangle < job.args[9]; triangle += 1u) {
         let offset = 12u + triangle * 18u;
         let a = triangle_vertex(offset);
         let b = triangle_vertex(offset + 6u);
@@ -205,17 +166,17 @@ fn plane_triangles(dst: vec4u, point: vec2f) -> vec4u {
             continue;
         }
         var src = tint;
-        if jobs[job].args[5] != 0u {
+        if job.args[5] != 0u {
             let reciprocal_w = dot(w, vec3f(a.reciprocal_w, b.reciprocal_w, c.reciprocal_w));
             let uv = floor((a.uv_over_w * w.x + b.uv_over_w * w.y + c.uv_over_w * w.z) / reciprocal_w);
-            let origin = vec2u(jobs[job].args[10], jobs[job].args[11]);
-            let dimensions = vec2u(jobs[job].args[5], jobs[job].args[6]);
+            let origin = vec2u(job.args[10], job.args[11]);
+            let dimensions = vec2u(job.args[5], job.args[6]);
             if any(uv < vec2f(0.0)) || any(uv >= vec2f(dimensions - origin)) {
                 continue;
             }
             src = (sample_source(vec2u(uv) + origin) * tint) / vec4u(255u);
         }
-        result = blend_canvas(result, src, jobs[job].args[8]);
+        result = blend_canvas(result, src, job.args[8]);
     }
     return result;
 }
@@ -224,9 +185,9 @@ fn list_span(dst: vec4u, point: vec2u) -> vec4u {
     // Neighbour RGB at zero alpha is observable during later filtering.
     // A previous pixel's write cannot affect blending into a zero-alpha
     // destination, so each invocation can reproduce both edge writes locally.
-    let column = i32(point.x) - i32(jobs[job].args[10]);
-    let width = i32(jobs[job].args[9]);
-    let start = vec2u(jobs[job].args[7], jobs[job].args[8] + point.y);
+    let column = i32(point.x) - i32(job.args[10]);
+    let width = i32(job.args[9]);
+    let start = vec2u(job.args[7], job.args[8] + point.y);
     if column < 0 || column >= width {
         if pack(dst) == 0u {
             let neighbor = start + vec2u(u32(clamp(column, 0, width - 1)), 0u);
@@ -235,7 +196,7 @@ fn list_span(dst: vec4u, point: vec2u) -> vec4u {
         return dst;
     }
     let sample_at = start + vec2u(u32(column), 0u);
-    let result = blend_list(dst, sample_source(sample_at), jobs[job].args[11]);
+    let result = blend_list(dst, sample_source(sample_at), job.args[11]);
     if pack(result) == 0u && column + 1 < width {
         return vec4u(sample_source(sample_at + vec2u(1u, 0u)).rgb, 0u);
     }
@@ -252,7 +213,7 @@ fn multiply15(left: i32, right: i32) -> i32 {
 }
 
 fn arg_i(index: u32) -> i32 {
-    return bitcast<i32>(jobs[job].args[index]);
+    return bitcast<i32>(job.args[index]);
 }
 
 fn list_affine(dst: vec4u, point: vec2u) -> vec4u {
@@ -262,7 +223,7 @@ fn list_affine(dst: vec4u, point: vec2u) -> vec4u {
         multiply15(arg_i(9u), relative.x) + multiply15(arg_i(10u), relative.y),
     );
     let p = (transformed >> vec2u(15u)) + vec2i(arg_i(13u), arg_i(14u));
-    let limit = vec2i(i32(jobs[job].args[5]), i32(jobs[job].args[6]));
+    let limit = vec2i(i32(job.args[5]), i32(job.args[6]));
     if any(p < vec2i(0)) || any(p >= limit) {
         return dst;
     }
@@ -282,16 +243,16 @@ fn list_affine(dst: vec4u, point: vec2u) -> vec4u {
                   + right * u32(multiply15(frac.x, inv.y))
                   + bottom * u32(multiply15(inv.x, frac.y))
                   + diagonal * u32(multiply15(frac.x, frac.y))) >> vec4u(15u);
-    if jobs[job].args[1018] != 0u {
+    if job.args[17] != 0u {
         // Interactive scaling uses the native bilinear texture unit. The
         // exact-raster switch retains the engine's truncated fixed-point sum.
         let uv = (vec2f(p) + vec2f(frac) / 32768.0 + vec2f(0.5)) / vec2f(limit);
         blended = normalized(textureSampleLevel(source, linear_sampler, uv, 0.0));
     }
-    if jobs[job].args[16] >= 6u {
-        return blend_canvas(dst, blended, jobs[job].args[16]);
+    if job.args[16] >= 6u {
+        return blend_canvas(dst, blended, job.args[16]);
     }
-    return blend_list(dst, blended, jobs[job].args[15]);
+    return blend_list(dst, blended, job.args[15]);
 }
 
 // Render-task quads use normalized, wrapping power-of-two coordinates,
@@ -316,23 +277,23 @@ fn effect_quad(dst: vec4u, point: vec2f) -> vec4u {
         if !covered(b.point, c.point, weights.x) || !covered(c.point, a.point, weights.y)
             || !covered(a.point, b.point, weights.z) { continue; }
         let bary = weights / area;
-        let z = (bary.x * bitcast<f32>(jobs[job].args[13u + indices.x * 6u])
-            + bary.y * bitcast<f32>(jobs[job].args[13u + indices.y * 6u]))
-            + bary.z * bitcast<f32>(jobs[job].args[13u + indices.z * 6u]);
+        let z = (bary.x * bitcast<f32>(job.args[13u + indices.x * 6u])
+            + bary.y * bitcast<f32>(job.args[13u + indices.y * 6u]))
+            + bary.z * bitcast<f32>(job.args[13u + indices.z * 6u]);
         if z < 0.0 || z > 1.0 { continue; }
         let w = bary * vec3f(a.reciprocal_w, b.reciprocal_w, c.reciprocal_w);
         let denominator = (w.x + w.y) + w.z;
         if denominator == 0.0 { continue; }
         let uv = ((a.uv_over_w * w.x + b.uv_over_w * w.y) + c.uv_over_w * w.z) / denominator;
-        let extent = vec2u(jobs[job].args[7], jobs[job].args[8]);
+        let extent = vec2u(job.args[7], job.args[8]);
         let wrapped = uv - floor(uv);
         let at = vec2u(floor(wrapped * vec2f(extent))) % extent;
-        let dimensions = vec2u(jobs[job].args[5], jobs[job].args[6]);
+        let dimensions = vec2u(job.args[5], job.args[6]);
         var sample = vec4u(0u);
         if all(at < dimensions) { sample = sample_source(at); }
-        let tint = unpack(jobs[job].args[9]).bgra;
+        let tint = unpack(job.args[9]).bgra;
         sample = (sample * tint + vec4u(127u)) / vec4u(255u);
-        if jobs[job].args[10] != 0u { sample.a = tint.a; }
+        if job.args[10] != 0u { sample.a = tint.a; }
         result = (sample * sample.a + result * (255u - sample.a) + 127u) / 255u;
     }
     return result;
@@ -348,16 +309,16 @@ fn vertex(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
 @fragment
 fn seed(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let point = vec2u(position.xy);
-    return vec4f(unpack(seed_pixels[point.y * jobs[0].output_rect.z + point.x])) / 255.0;
+    return vec4f(unpack(seed_pixels[point.y * job.output_rect.z + point.x])) / 255.0;
 }
 
 // Copy and proven-opaque spans need no destination fetch or ping-pong pass.
 @fragment
 fn span_fragment_stage(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    let point = vec2u(position.xy) - vec2u(jobs[0].args[1], jobs[0].args[2]);
-    let origin = vec2u(jobs[0].args[7], jobs[0].args[8]);
-    let size = vec2u(jobs[0].args[5], jobs[0].args[6]);
-    if jobs[0].args[0] != 4u && (any(origin >= size) || any(point >= size - origin)) { discard; }
+    let point = vec2u(position.xy) - vec2u(job.args[1], job.args[2]);
+    let origin = vec2u(job.args[7], job.args[8]);
+    let size = vec2u(job.args[5], job.args[6]);
+    if job.args[0] != 4u && (any(origin >= size) || any(point >= size - origin)) { discard; }
     return vec4f(sample_source(point + origin)) / 255.0;
 }
 
@@ -369,7 +330,7 @@ struct TriangleVertexOutput {
 @vertex
 fn triangle_vertex_stage(@location(0) point: vec2f, @location(1) reciprocal_w: f32,
     @location(2) uv_over_w: vec2f) -> TriangleVertexOutput {
-    let size = vec2f(f32(jobs[0].output_rect.z), f32(jobs[0].output_rect.y));
+    let size = vec2f(f32(job.output_rect.z), f32(job.output_rect.y));
     let clip_w = 1.0 / reciprocal_w;
     let ndc = vec2f(point.x * 2.0 / size.x - 1.0, 1.0 - point.y * 2.0 / size.y);
     var result: TriangleVertexOutput;
@@ -383,16 +344,16 @@ fn triangle_vertex_stage(@location(0) point: vec2f, @location(1) reciprocal_w: f
 fn triangle_fragment_stage(input: TriangleVertexOutput) -> @location(0) vec4f {
     let point = vec2u(input.position.xy);
     let dst = normalized(textureLoad(previous, vec2i(point), 0));
-    let tint = unpack(jobs[0].args[7]).bgra;
+    let tint = unpack(job.args[7]).bgra;
     var sample = tint;
-    if jobs[0].args[5] != 0u {
-        let origin = vec2u(jobs[0].args[10], jobs[0].args[11]);
-        let size = vec2u(jobs[0].args[5], jobs[0].args[6]);
+    if job.args[5] != 0u {
+        let origin = vec2u(job.args[10], job.args[11]);
+        let size = vec2u(job.args[5], job.args[6]);
         let uv = floor(input.uv);
         if any(uv < vec2f(0.0)) || any(uv >= vec2f(size - origin)) { discard; }
         sample = (sample_source(vec2u(uv) + origin) * tint) / vec4u(255u);
     }
-    return vec4f(blend_canvas(dst, sample, jobs[0].args[8])) / 255.0;
+    return vec4f(blend_canvas(dst, sample, job.args[8])) / 255.0;
 }
 
 struct SceneVertexOutput {
@@ -443,67 +404,76 @@ fn scene_fragment_stage(input: SceneVertexOutput) -> @location(0) vec4f {
     return vec4f(blend_canvas(destination, sample, scene.blend)) / 255.0;
 }
 
+fn blend_pose(destination: vec4u, pixel: vec2u, index: u32) -> vec4u {
+    let pose = poses[index];
+    if pose.enabled == 0u { return destination; }
+    let point = pixel - bitcast<vec2u>(pose.origin);
+    if all(point < pose.size) {
+        let offset = point.y * pose.size.x + point.x;
+        var sample: u32;
+        switch index {
+            case 0u: { sample = pose_pixels[offset]; }
+            case 1u: { sample = second_pose_pixels[offset]; }
+            case 2u: { sample = third_pose_pixels[offset]; }
+            default: { sample = fourth_pose_pixels[offset]; }
+        }
+        return blend_canvas(destination, unpack(sample), pose.blend);
+    }
+    if pose.blend >= 6u {
+        return blend_canvas(destination, vec4u(0u), pose.blend);
+    }
+    return destination;
+}
+
 @fragment
 fn pose_fragment_stage(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let point = vec2u(position.xy);
-    let first = poses[0];
-    let first_point = point - bitcast<vec2u>(first.origin);
     var result = normalized(textureLoad(previous, vec2i(point), 0));
-    if all(first_point < first.size) {
-        result = blend_canvas(result, unpack(pose_pixels[first_point.y * first.size.x + first_point.x]), first.blend);
-    } else if first.blend >= 6u {
-        result = blend_canvas(result, vec4u(0u), first.blend);
-    }
-    let second = poses[1];
-    if second.enabled != 0u {
-        let second_point = point - bitcast<vec2u>(second.origin);
-        if all(second_point < second.size) {
-            result = blend_canvas(result, unpack(next_pose_pixels[second_point.y * second.size.x + second_point.x]), second.blend);
-        } else if second.blend >= 6u {
-            result = blend_canvas(result, vec4u(0u), second.blend);
-        }
-    }
+    result = blend_pose(result, point, 0u);
+    result = blend_pose(result, point, 1u);
+    result = blend_pose(result, point, 2u);
+    result = blend_pose(result, point, 3u);
     return vec4f(result) / 255.0;
 }
 
 fn image_sampled(dst: vec4u, point: vec2u) -> vec4u {
-    let at = vec2u(jobs[job].args[12u + point.x],
-        jobs[job].args[12u + jobs[job].args[7] + point.y]);
-    let tint = unpack(jobs[job].args[9]).bgra;
+    let at = vec2u(job.args[12u + point.x],
+        job.args[12u + job.args[7] + point.y]);
+    let tint = unpack(job.args[9]).bgra;
     var src = (sample_source(at) * tint + vec4u(127u)) / vec4u(255u);
-    if jobs[job].args[11] < 6u {
-        src.a = (src.a * jobs[job].args[10] + 127u) / 255u;
+    if job.args[11] < 6u {
+        src.a = (src.a * job.args[10] + 127u) / 255u;
     }
-    return blend_canvas(dst, src, jobs[job].args[11]);
+    return blend_canvas(dst, src, job.args[11]);
 }
 
 @fragment
 fn fragment(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let canvas_point = vec2u(position.xy);
-    let id = vec3u(canvas_point - vec2u(jobs[0].args[1], jobs[0].args[2]), 0u);
+    let id = vec3u(canvas_point - vec2u(job.args[1], job.args[2]), 0u);
     let dst = normalized(textureLoad(previous, vec2i(canvas_point), 0));
     var result: vec4u;
-    switch jobs[job].args[0] {
+    switch job.args[0] {
         case 0u: { result = plane_span(dst, id.xy); }
         case 1u: { result = plane_triangles(dst, vec2f(canvas_point) + vec2f(0.5)); }
         case 2u: { result = list_span(dst, id.xy); }
         case 3u: { result = list_affine(dst, canvas_point); }
-        case 4u: { result = sample_source(id.xy + vec2u(jobs[job].args[7], jobs[job].args[8])); }
+        case 4u: { result = sample_source(id.xy + vec2u(job.args[7], job.args[8])); }
         case 5u: {
-            var src = sample_source(id.xy + vec2u(jobs[job].args[7], jobs[job].args[8]));
-            src.a = (src.a * jobs[job].args[9] + 127u) / 255u;
+            var src = sample_source(id.xy + vec2u(job.args[7], job.args[8]));
+            src.a = (src.a * job.args[9] + 127u) / 255u;
             result = blend_canvas(dst, src, 0u);
         }
         case 6u: {
-            let alpha = jobs[job].args[7];
+            let alpha = job.args[7];
             let sample = vec4u(sample_source(id.xy).rgb, alpha);
             result = (sample * alpha + dst * (255u - alpha) + 127u) / 255u;
         }
         case 7u: {
-            let step = jobs[job].args[8];
+            let step = job.args[8];
             let blue = normalized(textureLoad(wipe_mask, vec2i(id.xy), 0)).b;
             var sample = sample_source(id.xy);
-            if jobs[job].args[7] == 0u {
+            if job.args[7] == 0u {
                 if blue >= step { sample.a = 0u; }
             } else {
                 sample.a = 255u - u32(clamp(i32(step) + i32(blue) - 256, 0, 255));
@@ -512,13 +482,13 @@ fn fragment(@builtin(position) position: vec4f) -> @location(0) vec4f {
         }
         case 8u: {
             result = dst;
-            let extent = vec2i(i32(jobs[job].args[5]), i32(jobs[job].args[6]));
-            for (var tap = 0u; tap < jobs[job].args[7]; tap += 1u) {
+            let extent = vec2i(i32(job.args[5]), i32(job.args[6]));
+            for (var tap = 0u; tap < job.args[7]; tap += 1u) {
                 let arg = 8u + tap * 3u;
                 let position = vec2i(id.xy) - vec2i(arg_i(arg), arg_i(arg + 1u));
                 if any(position < vec2i(0)) || any(position >= extent) { continue; }
                 var sample = sample_source(vec2u(position));
-                sample.a = (sample.a * jobs[job].args[arg + 2u] + 127u) / 255u;
+                sample.a = (sample.a * job.args[arg + 2u] + 127u) / 255u;
                 result = (sample * sample.a + result * (255u - sample.a) + 127u) / 255u;
             }
         }

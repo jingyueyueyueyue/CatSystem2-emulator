@@ -76,7 +76,8 @@ pub use control::{
     CpuSceneEnableOverride,
 };
 pub use cpu::{
-    CpuEmoteBackend, CpuEmoteResources, CpuMotionModel, CpuPlayer, CpuPlayerRenderState, CpuTexture, CpuViewport,
+    CpuEmoteBackend, CpuEmoteResources, CpuMotionModel, CpuPlayer, CpuPlayerRenderState, CpuTexture, CpuTextureKey,
+    CpuTextures, CpuViewport,
     DiagnosticFrame, EmoteDrawDiagnostics, EmoteDrawTarget, EmoteSpriteMesh, EmoteSpritePass,
     EmoteRepairScratch, EmoteTextureSpan, OwnedEmoteSpriteMesh, decode_rgba_rle, rasterize_emote_stencil_triangle, repair_emote_raster,
     visit_emote_texture_spans,
@@ -214,6 +215,13 @@ pub struct EmoteArchiveVersion {
 }
 
 impl EmoteArchiveVersion {
+    pub fn payload_size(&self) -> u64 {
+        match &self.location {
+            ResourceLocation::File { .. } => self.len,
+            ResourceLocation::Archive { size, .. } => *size,
+        }
+    }
+
     pub fn observe(candidate: &ResourceCandidate) -> Option<Self> {
         let path = match &candidate.location {
             ResourceLocation::Archive { path, .. } | ResourceLocation::File { path } => path,
@@ -422,13 +430,24 @@ struct EmotePixels {
     alpha_bounds: OnceLock<Option<[u32; 4]>>,
 }
 
-/// Weak storage identity for diagnostics: never retains textures or reads pixels.
+/// A frame identity that can reacquire a live result without keeping its pixels alive.
 #[derive(Debug, Clone)]
-pub struct EmoteFrameIdentity(std::sync::Weak<EmotePixels>);
+pub struct EmoteFrameIdentity {
+    pixels: std::sync::Weak<EmotePixels>,
+    width: u32,
+    height: u32,
+    origin: [i32; 2],
+}
 
 impl EmoteFrameIdentity {
     pub fn matches(&self, frame: &EmoteRasterFrame) -> bool {
-        self.0.ptr_eq(&Arc::downgrade(&frame.pixels))
+        std::ptr::eq(self.pixels.as_ptr(), Arc::as_ptr(&frame.pixels))
+    }
+
+    pub fn upgrade(&self) -> Option<EmoteRasterFrame> {
+        Some(EmoteRasterFrame {
+            pixels: self.pixels.upgrade()?, width: self.width, height: self.height, origin: self.origin,
+        })
     }
 }
 
@@ -484,7 +503,9 @@ impl EmoteRasterFrame {
         Arc::ptr_eq(&self.pixels, &other.pixels)
     }
     pub fn diagnostic_identity(&self) -> EmoteFrameIdentity {
-        EmoteFrameIdentity(Arc::downgrade(&self.pixels))
+        EmoteFrameIdentity {
+            pixels: Arc::downgrade(&self.pixels), width: self.width, height: self.height, origin: self.origin,
+        }
     }
     pub fn is_valid(&self) -> bool {
         self.pixels.rgba.get().is_some() || self.pixels.device.as_ref().is_some_and(|device| device.is_valid())
@@ -574,6 +595,8 @@ impl EmoteRasterFrame {
 /// The backend must own a real evaluator/resource decoder and renderer.
 /// No default success or state-only implementation is provided.
 pub trait EmoteBackend: Send {
+    fn set_model_cache_budget(&mut self, _bytes: usize) {}
+
     fn set_m2_force_position(&mut self, _task: u32, _position: [f32; 2], _linked: bool) -> Result<()> {
         Err(EmoteError::Unsupported { native: 84, reason: "backend has no M2 force position receiver" })
     }
@@ -790,6 +813,12 @@ pub struct EmoteServices {
 }
 
 impl EmoteServices {
+    pub fn set_model_cache_budget(&mut self, bytes: usize) {
+        if let Some(backend) = &mut self.backend {
+            backend.set_model_cache_budget(bytes);
+        }
+    }
+
     pub fn status(&self) -> EmoteServiceStatus {
         EmoteServiceStatus {
             identified_profile: self.bound,
@@ -1297,13 +1326,18 @@ mod tests {
 
     #[test]
     fn visual_progress_frame_identity_does_not_retain_pixels_or_alias_new_results() {
-        let frame = EmoteRasterFrame::new(1, 1, [0, 0], vec![1, 2, 3, 255]).unwrap();
+        let frame = EmoteRasterFrame::new(1, 1, [-4, 7], vec![1, 2, 3, 255]).unwrap();
         let identity = frame.diagnostic_identity();
         assert_eq!(Arc::strong_count(&frame.pixels), 1);
         assert!(identity.matches(&frame.clone()));
+        let upgraded = identity.upgrade().unwrap();
+        assert_eq!((upgraded.width(), upgraded.height(), upgraded.origin()), (1, 1, [-4, 7]));
+        assert!(upgraded.shares_pixels(&frame));
+        drop(upgraded);
         let pixels = Arc::downgrade(&frame.pixels);
         drop(frame);
         assert!(pixels.upgrade().is_none(), "diagnostics must not pin frame/texture resources");
+        assert!(identity.upgrade().is_none());
         let next = EmoteRasterFrame::new(1, 1, [0, 0], vec![1, 2, 3, 255]).unwrap();
         assert!(!identity.matches(&next), "equal pixels in a new result have a different storage identity");
     }

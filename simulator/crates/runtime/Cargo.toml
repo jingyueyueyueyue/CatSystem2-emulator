@@ -11,7 +11,8 @@ encoding_rs.workspace = true
 flate2.workspace = true
 cs2-formats = { path = "../formats" }
 cs2-script = { path = "../script" }
-serde.workspace = true
+rayon-core = "1.13"
+serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 thiserror.workspace = true
 

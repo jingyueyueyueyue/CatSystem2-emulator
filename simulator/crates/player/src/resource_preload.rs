@@ -1,9 +1,11 @@
 //! Ordinary 434..438's explicit resource queue and cached bytes.
-//! A portable synchronous worker completes a requested batch at 436. It keeps
-//! real resource failures distinct from a completed, missing-file attempt.
+//! Interactive hosts run explicit reads on the bounded resource workers.
+//! Offline replay completes the batch synchronously at native 436.
 use cs2_runtime::{ResourceCandidate, ResourceIndex, RuntimeError, resource_router::ResourceMode};
 use cs2_runtime::emote::{CpuMotionModel, EmoteArchiveVersion, EmoteResource};
 use cs2_script::{NativeReturn, Result, Vm};
+use cs2_runtime::compatibility_policy::{CompatibilityContext, CompatibilityDiagnostic, CompatibilityMode, OptionalOperation};
+use std::cell::Cell;
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -12,9 +14,11 @@ use super::{cp932_to_utf8, expand_kcs_format, native_state_error, read_u32};
 
 #[path = "image_predecode.rs"]
 mod images;
+pub(super) use images::WarmFrame;
 #[path = "resource_read_ahead.rs"]
 mod read_ahead;
 pub(super) use read_ahead::AheadRequest;
+pub(crate) use read_ahead::ResourceStamp;
 
 const MAX_LIVE: usize = 256 * 1024 * 1024;
 const MAX_ENTRIES: usize = 1_000_000;
@@ -22,16 +26,163 @@ const MAX_MODEL_BYTES: usize = 256 * 1024 * 1024;
 const MAX_MODEL_POOL_BYTES: usize = 512 * 1024 * 1024;
 const MAX_PACKED_MODEL_BYTES: usize = 32 * 1024 * 1024;
 const MAX_MODELS: usize = 4;
+const MAX_FES_IMAGES: usize = 48;
+const MAX_FES_IMAGE: usize = 16 * 1024 * 1024;
+const MAX_FES_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+
+type ExplicitReadResult = Option<Option<PreparedResource>>;
+
+#[derive(Debug, Clone)]
+struct ExplicitRead {
+    name: String,
+    result: Arc<Mutex<ExplicitReadResult>>,
+}
+
+struct ExplicitJob {
+    resources: Arc<ResourceIndex>,
+    name: String,
+    limit: usize,
+    result: Weak<Mutex<ExplicitReadResult>>,
+}
+
+fn read_explicit(job: ExplicitJob) {
+    if job.result.strong_count() == 0 { return; }
+    let resource = read_optional(&job.resources, &job.name, job.limit).ok().and_then(|(resource, _)| resource);
+    if let Some(result) = job.result.upgrade() && let Ok(mut slot) = result.lock() {
+        *slot = Some(resource);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct FesPreloadRequest {
+    pub name: String,
+    pub owner: u32,
+    pub offset: usize,
+    pub mode: CompatibilityMode,
+}
+
+type FesReadResult = std::result::Result<Option<PreparedResource>, String>;
+
+#[derive(Debug, Clone)]
+struct FesImageRead {
+    request: FesPreloadRequest,
+    result: Arc<Mutex<Option<FesReadResult>>>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct FesImages {
+    queued: VecDeque<FesPreloadRequest>,
+    active: Option<FesImageRead>,
+    ready: Vec<(PreparedResource, Cell<u64>)>,
+    bytes: usize,
+    host_budget: Option<usize>,
+    clock: Cell<u64>,
+    diagnostics: Vec<(u32, CompatibilityDiagnostic)>,
+}
+
+impl FesImages {
+    fn set_host_budget(&mut self, bytes: usize) {
+        let limit = bytes.min(MAX_FES_IMAGE_BYTES);
+        self.host_budget = Some(limit);
+        while self.bytes > limit && self.evict_oldest() {}
+    }
+
+    fn evict_oldest(&mut self) -> bool {
+        let Some((index, _)) = self.ready.iter().enumerate().min_by_key(|(_, (_, used))| used.get()) else {
+            return false;
+        };
+        self.bytes -= self.ready.swap_remove(index).0.bytes.capacity();
+        true
+    }
+
+    fn mark_used(&self, last_used: &Cell<u64>) {
+        let now = self.clock.get().saturating_add(1);
+        self.clock.set(now);
+        last_used.set(now);
+    }
+
+    fn cached(&self, name: &str) -> Option<&PreparedResource> {
+        let (resource, last_used) = self.ready.iter().find(|(resource, _)|
+            resource.name.eq_ignore_ascii_case(name) && resource.is_current())?;
+        self.mark_used(last_used);
+        Some(resource)
+    }
+
+    fn insert(&mut self, resource: PreparedResource) {
+        let limit = self.host_budget.unwrap_or(MAX_FES_IMAGE_BYTES);
+        if resource.bytes.capacity() > limit || limit == 0 { return; }
+        if let Some(index) = self.ready.iter().position(|(existing, _)| existing.name.eq_ignore_ascii_case(&resource.name)) {
+            self.bytes -= self.ready.swap_remove(index).0.bytes.capacity();
+        }
+        while self.ready.len() >= MAX_FES_IMAGES || self.bytes + resource.bytes.capacity() > limit {
+            if !self.evict_oldest() { return; }
+        }
+        self.bytes += resource.bytes.capacity();
+        let last_used = Cell::new(0);
+        self.mark_used(&last_used);
+        self.ready.push((resource, last_used));
+    }
+
+    fn failure(&mut self, request: &FesPreloadRequest, reason: &str) {
+        let mut diagnostic = request.mode.optional_failure(OptionalOperation::FesPreloadCache,
+            format!("owner={} resource={:?} cache not primed: {reason}; actual load remains required", request.owner, request.name));
+        diagnostic.context = CompatibilityContext { task_kind: Some(34), fes_command: Some("PRELOAD".into()),
+            script_offset: Some(request.offset), parameter_count: Some(1), ..Default::default() };
+        self.diagnostics.push((request.owner, diagnostic));
+    }
+
+    fn service(&mut self, resources: &ResourceIndex, shared_index: &mut Option<Arc<ResourceIndex>>, fast_forward: bool) {
+        if let Some(read) = &self.active {
+            let Some(result) = read.result.try_lock().ok().and_then(|mut slot| slot.take()) else { return; };
+            let Some(FesImageRead { request, .. }) = self.active.take() else { return; };
+            match result {
+                Ok(Some(resource)) if resource.is_current() && resource.bytes.capacity() <= MAX_FES_IMAGE_BYTES => self.insert(resource),
+                Ok(_) => self.failure(&request, "resource absent or unavailable within preload budget"),
+                Err(error) => self.failure(&request, &error),
+            }
+        }
+        let limit = self.host_budget.unwrap_or(MAX_FES_IMAGE_BYTES).min(MAX_FES_IMAGE);
+        if fast_forward || limit == 0 { return; }
+        use crate::resource_workers::{Priority, submit};
+        let Some(request) = self.queued.pop_front() else { return; };
+        let result = Arc::new(Mutex::new(None));
+        let index = shared_index.get_or_insert_with(|| Arc::new(resources.clone()));
+        let job = (Arc::clone(index), request.name.clone(), limit, Arc::downgrade(&result));
+        if submit(Priority::Explicit, job, read_fes_image).is_ok() {
+            self.active = Some(FesImageRead { request, result });
+        } else {
+            self.queued.push_front(request);
+        }
+    }
+}
+
+fn read_fes_image((resources, name, limit, result): (Arc<ResourceIndex>, String, usize, Weak<Mutex<Option<FesReadResult>>>)) {
+    if result.strong_count() == 0 { return; }
+    let resource = (|| {
+        let names = resources.category_names(b"image", &name).map_err(|error| error.to_string())?;
+        for name in names {
+            let (resource, _) = read_optional(&resources, &name, limit).map_err(|error| error.to_string())?;
+            if resource.is_some() { return Ok(resource); }
+        }
+        Ok(None)
+    })();
+    if let Some(result) = result.upgrade() && let Ok(mut slot) = result.lock() { *slot = Some(resource); }
+}
 
 type ModelResult = std::result::Result<ReadyModel, &'static str>;
 
-#[derive(Debug, Default)]
-struct ModelBudget(AtomicUsize);
+#[derive(Debug)]
+struct ModelBudget(AtomicUsize, AtomicUsize);
+impl Default for ModelBudget {
+    fn default() -> Self {
+        Self(AtomicUsize::new(0), AtomicUsize::new(MAX_MODEL_POOL_BYTES))
+    }
+}
 impl ModelBudget {
     fn reserve(budget: &Arc<Self>, maximum: usize) -> Option<ModelCharge> {
         let mut used = budget.0.load(Ordering::Acquire);
         loop {
-            let allowed = MAX_MODEL_POOL_BYTES.saturating_sub(used).min(maximum);
+            let allowed = budget.1.load(Ordering::Acquire).saturating_sub(used).min(maximum);
             if allowed == 0 { return None; }
             match budget.0.compare_exchange_weak(used,used+allowed,Ordering::AcqRel,Ordering::Acquire) {
                 Ok(_) => return Some(ModelCharge { budget: budget.clone(), bytes: allowed }),
@@ -169,7 +320,7 @@ fn submit_model(
         return None;
     }
     let expanded = u32::from_le_bytes(bytes.get(8..12)?.try_into().ok()?) as usize;
-    if !(8..=MAX_MODEL_BYTES).contains(&expanded) {
+    if !(8..=MAX_MODEL_BYTES.min(budget.1.load(Ordering::Acquire))).contains(&expanded) {
         return None;
     }
     if worker.is_none() {
@@ -204,7 +355,20 @@ fn submit_model(
 #[derive(Debug, Clone)]
 pub(super) struct SourcedResource {
     pub source: ResourceCandidate,
-    pub bytes: Vec<u8>,
+    pub bytes: Arc<Vec<u8>>,
+}
+
+pub(super) struct PreparedRead {
+    source: ResourceCandidate,
+    stamp: read_ahead::ResourceStamp,
+    bytes: Weak<Vec<u8>>,
+}
+
+impl PreparedRead {
+    pub(super) fn current_bytes(&self, candidate: &ResourceCandidate, stamp: &ResourceStamp) -> Option<Arc<Vec<u8>>> {
+        if candidate != &self.source || stamp != &self.stamp { return None; }
+        self.bytes.upgrade()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -230,16 +394,23 @@ struct Request {
     priority: i32,
     age: i32,
     attempted: bool,
+    scheduled: bool,
     resource: Option<PreparedResource>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct ResourcePreloads {
     fast_forward: bool,
+    async_enabled: bool,
+    explicit_active: bool,
+    explicit: Option<ExplicitRead>,
+    explicit_index: Option<Arc<ResourceIndex>>,
+    fes_images: FesImages,
     enabled: Option<bool>,
     requests: Vec<Request>,
     completed_through: i32,
     bytes: usize,
+    host_explicit_budget: Option<usize>,
     images: images::ImagePredecode,
     model_worker: Option<ModelWorker>,
     models: VecDeque<ModelPreload>,
@@ -253,6 +424,86 @@ pub(super) struct ResourcePreloads {
 }
 
 impl ResourcePreloads {
+    pub(super) fn set_host_budgets(&mut self, explicit: usize, fes_images: usize, images: usize, ahead: usize, models: usize) {
+        self.host_explicit_budget = Some(explicit.min(MAX_LIVE));
+        self.fes_images.set_host_budget(fes_images);
+        self.images.set_host_budget(images);
+        self.ahead.set_host_budget(ahead);
+        let models = models.min(MAX_MODEL_POOL_BYTES);
+        let previous = self.model_budget.1.swap(models, Ordering::AcqRel);
+        if models < previous {
+            // Active demand holds its own subscription and still receives the
+            // result even after the optional retention window is removed.
+            self.models.retain(|model| Arc::strong_count(&model.subscription.inbox) > 1);
+        }
+    }
+
+    pub(super) fn enable_async(&mut self) {
+        self.async_enabled = true;
+        crate::resource_workers::start();
+    }
+
+    pub(super) fn preload_fes_image(&mut self, request: FesPreloadRequest, resources: &ResourceIndex) -> bool {
+        if !self.async_enabled || request.mode == CompatibilityMode::Strict { return false; }
+        if self.fes_images.queued.iter().any(|entry| entry.name.eq_ignore_ascii_case(&request.name))
+            || self.fes_images.active.as_ref().is_some_and(|entry| entry.request.name.eq_ignore_ascii_case(&request.name)) {
+            return true;
+        }
+        if self.fes_images.queued.len() >= MAX_FES_IMAGES { self.fes_images.queued.pop_front(); }
+        self.fes_images.queued.push_back(request);
+        self.fes_images.service(resources, &mut self.explicit_index, self.fast_forward);
+        true
+    }
+
+    pub(super) fn drain_fes_preload_diagnostics(&mut self) -> Vec<(u32, CompatibilityDiagnostic)> {
+        std::mem::take(&mut self.fes_images.diagnostics)
+    }
+
+    fn service_explicit(&mut self, resources: &ResourceIndex) {
+        if !self.explicit_active { return; }
+        if let Some(read) = &self.explicit {
+            let Some(result) = read.result.try_lock().ok().and_then(|mut slot| slot.take()) else { return; };
+            if let Some(request) = self.requests.iter_mut().find(|request| request.name == read.name) {
+                // The dispatch reservation predates a pressure notification.
+                // Let that explicit read complete under its original cap.
+                let resource = result.filter(|resource| resource.is_current()
+                    && resource.bytes.capacity() <= MAX_LIVE.saturating_sub(self.bytes));
+                if let Some(resource) = &resource {
+                    self.bytes += resource.bytes.capacity();
+                    self.images.submit_shared(&resource.bytes);
+                    if let Some(version) = resource.version.clone()
+                        && !self.models.iter().any(|model| model.version == version)
+                        && let Some(model) = submit_model(&mut self.model_worker, &request.name, version, &resource.bytes, &self.model_budget)
+                    {
+                        if self.models.len() >= MAX_MODELS { self.models.pop_front(); }
+                        self.models.push_back(model);
+                    }
+                }
+                request.resource = resource;
+                request.attempted = true;
+                self.completed_through = request.priority;
+            }
+            self.explicit = None;
+        }
+        if self.fast_forward { return; }
+        let Some(request) = self.requests.iter().find(|request| request.scheduled && !request.attempted) else {
+            self.completed_through = i32::MAX;
+            self.explicit_active = false;
+            return;
+        };
+        let result = Arc::new(Mutex::new(None));
+        let index = self.explicit_index.get_or_insert_with(|| Arc::new(resources.clone()));
+        let job = ExplicitJob {
+            resources: Arc::clone(index),
+            name: request.name.clone(),
+            limit: self.host_explicit_budget.unwrap_or(MAX_LIVE).saturating_sub(self.bytes),
+            result: Arc::downgrade(&result),
+        };
+        if crate::resource_workers::submit(crate::resource_workers::Priority::Explicit, job, read_explicit).is_ok() {
+            self.explicit = Some(ExplicitRead { name: request.name.clone(), result });
+        }
+    }
+
     pub(super) fn set_fast_forward(&mut self, active: bool) {
         self.fast_forward = active;
     }
@@ -265,6 +516,7 @@ impl ResourcePreloads {
     pub(super) fn cached_with_source(&self, name: &str) -> Option<&SourcedResource> {
         self.requests.iter().find(|request| request.name.eq_ignore_ascii_case(name))
             .and_then(|request| request.resource.as_ref()).filter(|resource| resource.is_current())
+            .or_else(|| self.fes_images.cached(name))
             .or_else(|| self.ahead.cached(name)).map(|resource| &resource.resource)
     }
 
@@ -312,6 +564,8 @@ impl ResourcePreloads {
 
     pub(super) fn update_prefetch(&mut self, resources: &ResourceIndex,
         requests: &[AheadRequest], boundaries: &[&'static str]) {
+        self.service_explicit(resources);
+        self.fes_images.service(resources, &mut self.explicit_index, self.fast_forward);
         self.ahead.update_requests(resources, requests);
         self.poll_models();
         self.models.retain(|model|
@@ -321,7 +575,7 @@ impl ResourcePreloads {
         // Each source version generates one warm event. Never compare/copy HG3
         // sources again just because another logical frame elapsed.
         for resource in self.ahead.newly_ready().take(2) {
-            self.images.submit(&resource.bytes);
+            self.images.submit_shared(&resource.bytes);
             if let Some(version) = resource.version.clone() {
                 if self.models.len() >= MAX_MODELS || self.models.iter().any(|model| model.version == version) { continue; }
                 if let Some(model) = submit_model(&mut self.model_worker, &resource.name, version, &resource.bytes, &self.model_budget) {
@@ -338,7 +592,7 @@ impl ResourcePreloads {
             self.previous_stats = current;
             self.diagnostics_remaining += 1;
             self.notes.push(format!("prefetch scan_limit=20 candidates={} ready={} reserved_bytes={} models={} model_bytes={} model_pool_limit={}",
-                current.0,current.1,current.2,current.3,current.4,MAX_MODEL_POOL_BYTES));
+                current.0,current.1,current.2,current.3,current.4,self.model_budget.1.load(Ordering::Acquire)));
         }
         for note in self.ahead.drain_notes() { self.note(note); }
         for reason in boundaries.iter().copied() {
@@ -358,8 +612,18 @@ impl ResourcePreloads {
         if !self.fast_forward { self.images.submit(bytes); }
     }
 
-    pub(super) fn image_predecode_snapshot(&self) -> Vec<(Arc<[u8]>, cs2_renderer::RgbaFrame)> {
+    pub(super) fn image_predecode_snapshot(&self) -> Vec<WarmFrame> {
         self.images.snapshot()
+    }
+
+    pub(super) fn image_ahead_snapshot(&self) -> Vec<PreparedRead> {
+        self.requests.iter().filter_map(|request| request.resource.as_ref()).take(20)
+            .chain(self.fes_images.ready.iter().map(|(resource, _)| resource))
+            .chain(self.ahead.resources()).map(|resource| PreparedRead {
+            source: resource.source.clone(),
+            stamp: resource.stamp.clone(),
+            bytes: Arc::downgrade(&resource.bytes),
+        }).collect()
     }
 
     pub(super) fn take_predecoded_image(&mut self, bytes: &[u8], id: u32) -> Option<cs2_renderer::RgbaFrame> {
@@ -373,6 +637,8 @@ impl ResourcePreloads {
         match index {
             434 => {
                 if self.enabled == Some(true) {
+                    self.explicit = None;
+                    self.explicit_active = false;
                     self.requests.clear();
                     self.images.clear();
                     self.models.clear();
@@ -411,7 +677,7 @@ impl ResourcePreloads {
                         }
                         self.requests.push(Request {
                             name: resolved.clone(), priority, age: priority,
-                            attempted: false, resource: None,
+                            attempted: false, scheduled: false, resource: None,
                         });
                     }
                 }
@@ -424,6 +690,12 @@ impl ResourcePreloads {
                     // +0x214 priority (0x52ac20..0x52ac2c).
                     self.requests.sort_by_key(|request| request.age);
                     self.completed_through = 0;
+                    if self.async_enabled && !self.fast_forward {
+                        for request in &mut self.requests { request.scheduled = true; }
+                        self.explicit_active = true;
+                        self.service_explicit(resources);
+                        return Ok(NativeReturn::Continue);
+                    }
                     for request in &mut self.requests {
                         if request.attempted { continue; }
                         if self.fast_forward {
@@ -432,7 +704,7 @@ impl ResourcePreloads {
                             self.completed_through = request.priority;
                             continue;
                         }
-                        let remaining = MAX_LIVE - self.bytes;
+                        let remaining = self.host_explicit_budget.unwrap_or(MAX_LIVE).saturating_sub(self.bytes);
                         let (resource, version) = if let Some(prepared) = self.ahead.cached(&request.name) {
                             if prepared.bytes.capacity() <= remaining {
                                 (Some(prepared.clone()), prepared.version.clone())
@@ -440,7 +712,7 @@ impl ResourcePreloads {
                         } else { read_optional(resources, &request.name, remaining)? };
                         let total = self.bytes + resource.as_ref().map_or(0, |resource| resource.bytes.capacity());
                         if let Some(resource) = &resource {
-                            self.images.submit(&resource.bytes);
+                            self.images.submit_shared(&resource.bytes);
                             if let Some(version) = version
                                 && !self.models.iter().any(|model| model.version == version)
                                 && let Some(model) = submit_model(&mut self.model_worker, &request.name, version, &resource.bytes, &self.model_budget) {
@@ -459,6 +731,11 @@ impl ResourcePreloads {
             }
             437 => {
                 let priority = read_u32(args, 0)? as i32;
+                self.service_explicit(resources);
+                if self.explicit_active {
+                    return Ok(NativeReturn::Value(u32::from(!self.requests.iter()
+                        .any(|request| request.scheduled && request.priority <= priority && !request.attempted))));
+                }
                 Ok(NativeReturn::Value(u32::from(
                     self.enabled != Some(true) || priority <= self.completed_through,
                 )))
@@ -477,6 +754,10 @@ impl ResourcePreloads {
                         } else { true }
                     });
                     self.bytes -= reclaimed;
+                    if self.explicit.as_ref().is_some_and(|read| !self.requests.iter()
+                        .any(|request| request.name == read.name)) {
+                        self.explicit = None;
+                    }
                     self.models.retain(|model| self.requests.iter().any(|request| request.name == model.name)
                         || self.ahead.resources().any(|resource| resource.name == model.name));
                     self.completed_through = self.completed_through.wrapping_sub(1);
@@ -489,7 +770,7 @@ impl ResourcePreloads {
 
     fn initialize(&mut self, resources: &ResourceIndex) -> Result<()> {
         if self.enabled.is_some() { return Ok(()); }
-        if let Some(config) = resources.startup_configuration()
+        if let Some(config) = resources.startup_configuration_ref()
             .map_err(|_| native_state_error("resource preload startup configuration failed"))? {
             self.enabled = Some(config.integer(&[b"document", b"ETC", b"cache"], 1) != 0);
             return Ok(());
@@ -511,16 +792,18 @@ fn formatted(vm: &Vm, address: u32) -> Result<Vec<u8>> {
 fn read_optional(
     resources: &ResourceIndex, name: &str, remaining: usize,
 ) -> Result<(Option<PreparedResource>, Option<EmoteArchiveVersion>)> {
-    let Some(candidate) = resources.resolve_mode_candidate(name, ResourceMode::LooseFirst)
+    let Some(((candidate, stamp), bytes)) = resources.read_mode_bounded_observed(
+        name, ResourceMode::LooseFirst, remaining, |candidate, metadata| {
+            ResourceStamp::observe_metadata(candidate, metadata).map(|stamp| (candidate.clone(), stamp))
+        },
+    )
         .map_err(|_| native_state_error("native 436 resource routing failed"))? else { return Ok((None, None)); };
-    let Some(stamp) = read_ahead::ResourceStamp::observe(candidate) else { return Ok((None, None)); };
-    let version = name.rsplit_once('.').filter(|(_, ext)| ext.eq_ignore_ascii_case("psz"))
-        .and_then(|_| EmoteArchiveVersion::observe(candidate));
-    match resources.read_candidate_bounded(candidate, remaining) {
+    match bytes {
         Ok(bytes) => {
-            let version = version.filter(|before| Some(before) == EmoteArchiveVersion::observe(candidate).as_ref());
-            if read_ahead::ResourceStamp::observe(candidate).as_ref() != Some(&stamp) { return Ok((None, None)); }
-            Ok((bytes.map(|bytes| PreparedResource { resource: SourcedResource { source: candidate.clone(), bytes }, name: name.into(), stamp,
+            if ResourceStamp::observe(&candidate).as_ref() != Some(&stamp) { return Ok((None, None)); }
+            let version = name.rsplit_once('.').filter(|(_, ext)| ext.eq_ignore_ascii_case("psz"))
+                .map(|_| stamp.clone());
+            Ok((bytes.map(|bytes| PreparedResource { resource: SourcedResource { source: candidate, bytes: Arc::new(bytes) }, name: name.into(), stamp,
                 version: version.clone() }), version))
         }
         Err(RuntimeError::ResourceNotFound(_)) => Ok((None, None)),
@@ -534,6 +817,63 @@ fn read_optional(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fes_preload_publishes_encoded_bytes_and_rejects_replaced_sources() -> anyhow::Result<()> {
+        let scratch = crate::tests::TempDir::new();
+        std::fs::create_dir(scratch.0.join("image"))?;
+        std::fs::write(scratch.0.join("startup.xml"), b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><document><INT><int00><name>image</name><int>image.int</int><ext>hg3</ext><dir>image</dir></int00></INT></document>")?;
+        let image = scratch.0.join("image/bg.hg3");
+        std::fs::write(&image, b"prepared background")?;
+        let resources = ResourceIndex::scan(&scratch.0)?;
+        let mut preloads = ResourcePreloads::default();
+        preloads.enable_async();
+        assert!(preloads.preload_fes_image(FesPreloadRequest { name: "bg".into(),
+            owner: 1, offset: 10, mode: CompatibilityMode::Tolerant }, &resources));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while preloads.cached("image.int/bg.hg3").is_none() {
+            assert!(std::time::Instant::now() < deadline, "FES resource read did not complete");
+            preloads.update_prefetch(&resources, &[], &[]);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(preloads.cached("image.int/bg.hg3"), Some(b"prepared background".as_slice()));
+        preloads.set_host_budgets(0, 0, 0, 0, 0);
+        assert!(preloads.cached("image.int/bg.hg3").is_none());
+        let (demand, _) = read_optional(&resources, "image.int/bg.hg3", 128)?;
+        assert_eq!(demand.as_ref().map(|resource| resource.bytes.as_slice()), Some(b"prepared background".as_slice()));
+        std::fs::write(&image, b"changed")?;
+        assert!(demand.is_some_and(|resource| !resource.is_current()));
+        assert!(preloads.cached("image.int/bg.hg3").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_async_read_is_visible_to_437_and_can_be_cancelled() -> anyhow::Result<()> {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+        let directory = std::env::temp_dir().join(format!("cs2-explicit-preload-{stamp}"));
+        std::fs::create_dir_all(&directory)?;
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+        let directory = Scratch(directory);
+        std::fs::write(directory.0.join("bg.hg3"), b"prepared background")?;
+        let resources = ResourceIndex::scan(&directory.0)?;
+        let mut preloads = ResourcePreloads { enabled: Some(true), ..ResourcePreloads::default() };
+        preloads.enable_async();
+        preloads.requests.push(Request { name: "bg.hg3".into(), priority: 1, age: 1, attempted: false,
+            scheduled: false, resource: None });
+        let vm = Vm::new();
+        assert_eq!(preloads.call(436, &[], &vm, &resources)?, NativeReturn::Continue);
+        preloads.set_host_budgets(0, 0, 0, 0, 0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while preloads.call(437, &1u32.to_le_bytes(), &vm, &resources)? != NativeReturn::Value(1) {
+            assert!(std::time::Instant::now() < deadline, "explicit resource read did not complete");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(preloads.cached("bg.hg3"), Some(b"prepared background".as_slice()));
+        assert_eq!(preloads.call(434, &[], &vm, &resources)?, NativeReturn::Continue);
+        assert!(preloads.cached("bg.hg3").is_none());
+        Ok(())
+    }
 
     #[test]
     fn demanded_model_moves_ahead_of_queued_speculation() {
@@ -623,7 +963,7 @@ mod tests {
         let resource = read_optional(&resources, "resource.bin", 100).unwrap().0;
         let mut cache = ResourcePreloads::default();
         cache.requests.push(Request { name: "resource.bin".into(), priority: 0, age: 0,
-            attempted: true, resource });
+            attempted: true, scheduled: false, resource });
         assert_eq!(cache.cached("resource.bin"), Some(b"old".as_slice()));
         std::fs::write(root.join("resource.bin"), b"new content").unwrap();
         assert!(cache.cached("resource.bin").is_none(), "stale bytes must never be paired with a new model version");
@@ -669,7 +1009,7 @@ mod tests {
 
         assert!(read_optional(&resources, "resource.bin", 4).unwrap().0.is_none());
         assert!(read_optional(&resources, "missing.bin", 5).unwrap().0.is_none());
-        assert_eq!(read_optional(&resources, "resource.bin", 5).unwrap().0.unwrap().bytes, b"grown");
+        assert_eq!(read_optional(&resources, "resource.bin", 5).unwrap().0.unwrap().bytes.as_slice(), b"grown");
         assert_eq!(resources.read("resource.bin").unwrap(), b"grown");
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -429,7 +429,7 @@ impl CpuEmoteResources for EmoteArchiveResources {
 #[derive(Default)]
 pub(super) struct EmoteNativeServices {
     pub(super) state: EmoteServices,
-    model_cache_budget: usize,
+    model_cache_budget: Option<usize>,
     target_size: Option<[u32; 2]>,
     sound_links: BTreeMap<u32, EmoteSoundLink>,
     placements: BTreeMap<u32, geometry::Placement>,
@@ -464,8 +464,12 @@ impl SceneEmoteFrame {
     }
 
     #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
-    pub(super) fn draw_pair(&self, next: &Self, canvas: &mut Canvas) -> std::result::Result<Option<[usize; 2]>, EmoteError> {
-        submit_rgba_pair(canvas, (&self.frame, self.blend), (&next.frame, next.blend))
+    pub(super) fn draw_group(canvas: &mut Canvas, frames: &[&Self])
+        -> std::result::Result<Option<(usize, [usize; crate::gpu_raster::MAX_SCENE_EMOTE_POSES])>, EmoteError> {
+        let Some(first) = frames.first() else { return Ok(None); };
+        let mut sources = [(&first.frame, first.blend); crate::gpu_raster::MAX_SCENE_EMOTE_POSES];
+        for (source, frame) in sources.iter_mut().zip(frames) { *source = (&frame.frame, frame.blend); }
+        submit_rgba_group(canvas, &sources[..frames.len()])
     }
 }
 
@@ -819,7 +823,10 @@ struct Plan {
 }
 
 impl EmoteNativeServices {
-    pub(super) fn set_model_cache_budget(&mut self, bytes: usize) { self.model_cache_budget = bytes; }
+    pub(super) fn set_model_cache_budget(&mut self, bytes: usize) {
+        self.model_cache_budget = Some(bytes);
+        self.state.set_model_cache_budget(bytes);
+    }
     #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
     pub(super) fn enable_pose_jobs(&mut self) {
         self.pose_jobs.get_or_insert_with(Default::default);
@@ -852,18 +859,21 @@ impl EmoteNativeServices {
             jobs.retain(&[]);
             return Ok(true);
         }
-        let mut tasks = Vec::new();
+        let mut tasks = [0; crate::gpu_raster::PoseScheduler::MAX_ACTORS];
+        let mut count = 0;
         for node in nodes.values().filter(|node| node.kind == 54 && node.visible && node.initialized) {
             if self.state.scene_raster_player(node.id).is_some() {
-                tasks.push(node.id);
+                let Some(task) = tasks.get_mut(count) else {
+                    jobs.retain(&[]);
+                    return Ok(true);
+                };
+                *task = node.id;
+                count += 1;
             }
         }
-        if tasks.len() > 16 {
-            jobs.retain(&[]);
-            return Ok(true);
-        }
-        jobs.retain(&tasks);
-        for &task in &tasks {
+        let tasks = &mut tasks[..count];
+        jobs.retain(tasks);
+        for &task in tasks.iter() {
             let node = &nodes[&task];
             self.state.set_base_argb(task, node.color)?;
             let Some((player, viewport)) = self.state.scene_raster_player(task) else {
@@ -881,9 +891,9 @@ impl EmoteNativeServices {
             let revision = self.progress.request(task, Some((player, viewport)));
             jobs.request(task, tick, revision, context, player, viewport, exact);
         }
-        jobs.dispatch(&tasks);
+        jobs.dispatch(tasks);
         if !exact {
-            self.prepare_interactive_scene_poses(&tasks, tick)?;
+            self.prepare_interactive_scene_poses(tasks, tick)?;
         }
         if tasks.iter().all(|&task| self.pose_jobs.as_ref().unwrap().scene_ready(task)) {
             self.sampled_scene_tick = Some(tick);
@@ -894,21 +904,20 @@ impl EmoteNativeServices {
 
     #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
     fn prepare_interactive_scene_poses(
-        &mut self, tasks: &[u32], tick: u64,
+        &mut self, tasks: &mut [u32], tick: u64,
     ) -> std::result::Result<(), EmoteError> {
         // Finish first poses before updating actors that already have a valid
         // display. This also lets a scene larger than the queue make progress
         // across retries while its last complete canvas remains untouched.
-        let mut ordered = tasks.to_vec();
-        ordered.sort_by_key(|&task| self.pose_jobs.as_ref().unwrap().has_displayed(task));
-        let allow_background = ordered.first()
-            .is_some_and(|&task| self.pose_jobs.as_ref().unwrap().has_displayed(task));
+        let Some(jobs) = self.pose_jobs.as_ref() else { return Ok(()); };
+        let allow_background = !tasks.is_empty() && tasks.iter().all(|&task| jobs.has_displayed(task));
         let Some(batch) = super::gpu_raster::try_begin_emote_batch(tasks.iter().filter_map(|&task| {
             self.state.scene_raster_player(task).map(|(player, _)| player.shared_motion_model())
-        }))
+        }), allow_background)
             .map_err(|error| EmoteError::Backend(error.to_string()))? else { return Ok(()); };
+        tasks.sort_unstable_by_key(|&task| (jobs.has_displayed(task), task));
         let result = (|| {
-            for task in ordered {
+            for &task in tasks.iter() {
                 let Some(pose) = self.pose_jobs.as_mut().unwrap().take_interactive_ready(task) else { continue; };
                 if !pose.can_render_without_waiting() {
                     self.pose_jobs.as_mut().unwrap().restore_ready(task, pose);
@@ -983,7 +992,9 @@ impl EmoteNativeServices {
         let size = [dimension(&rows[0][0])?, dimension(&rows[0][1])?];
         let viewport = CpuViewport::original_neko_target(size[0], size[1]).map_err(error)?;
         let mut backend = CpuEmoteBackend::new_original_task_clock(viewport).map_err(error)?;
-        backend.set_m2_retention_budget(self.model_cache_budget);
+        if let Some(bytes) = self.model_cache_budget {
+            cs2_runtime::emote::EmoteBackend::set_model_cache_budget(&mut backend, bytes);
+        }
         #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
         if crate::gpu_raster::emote_requested() {
             backend.set_rasterizer(crate::gpu_raster::draw_emote);
@@ -1200,16 +1211,24 @@ impl EmoteNativeServices {
     }
 
     #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
-    pub(super) fn submit_scene_task_pair(
-        &mut self, canvas: &mut Canvas, first: (u32, EmoteRasterFrame), second: (u32, EmoteRasterFrame),
+    pub(super) fn submit_scene_task_group(
+        &mut self, canvas: &mut Canvas, pending: &mut Vec<(u32, EmoteRasterFrame)>,
     ) -> std::result::Result<(), EmoteError> {
-        let blend = |task| self.placements.get(&task).map(|placement| placement.blend).ok_or(EmoteError::UnknownTask(task));
-        if let Some([a, b]) = submit_rgba_pair(canvas, (&first.1, blend(first.0)?), (&second.1, blend(second.0)?))? {
-            self.record_scene_submission(first.0, &first.1, a)?;
-            self.record_scene_submission(second.0, &second.1, b)?;
-        } else {
-            self.submit_frame(first.0, canvas, first.1)?;
-            self.submit_frame(second.0, canvas, second.1)?;
+        while let Some((_, first)) = pending.first() {
+            let mut sources = [(first, BlendMode::SourceOver); crate::gpu_raster::MAX_SCENE_EMOTE_POSES];
+            for (source, (task, frame)) in sources.iter_mut().zip(pending.iter()) {
+                let placement = self.placements.get(task).ok_or(EmoteError::UnknownTask(*task))?;
+                *source = (frame, placement.blend);
+            }
+            if let Some((count, areas)) = submit_rgba_group(canvas, &sources[..pending.len()])? {
+                for ((task, frame), area) in pending.drain(..count).zip(areas) {
+                    self.record_scene_submission(task, &frame, area)?;
+                }
+            } else {
+                let (task, frame) = pending.remove(0);
+                let _scope = crate::gpu_raster::scene_draw_scope(task, 54);
+                self.submit_frame(task, canvas, frame)?;
+            }
         }
         Ok(())
     }
@@ -1741,12 +1760,21 @@ fn gpu_blend_error(error: anyhow::Error) -> EmoteError {
 }
 
 #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
-fn submit_rgba_pair(canvas: &mut Canvas, first: (&EmoteRasterFrame, BlendMode), second: (&EmoteRasterFrame, BlendMode))
-    -> std::result::Result<Option<[usize; 2]>, EmoteError> {
-    let area = |frame| visible_pose_rect(canvas, frame).map(|[left, top, right, bottom]|
-        ((right - left) * (bottom - top)) as usize);
-    let (Some(a), Some(b)) = (area(first.0), area(second.0)) else { return Ok(None); };
-    Ok(crate::gpu_raster::blend_scene_emote_pair(canvas, first, second).map_err(gpu_blend_error)?.then_some([a, b]))
+fn submit_rgba_group(canvas: &mut Canvas, frames: &[(&EmoteRasterFrame, BlendMode)])
+    -> std::result::Result<Option<(usize, [usize; crate::gpu_raster::MAX_SCENE_EMOTE_POSES])>, EmoteError> {
+    let mut areas = [0; crate::gpu_raster::MAX_SCENE_EMOTE_POSES];
+    let mut count = 0;
+    for (area, &(frame, _)) in areas.iter_mut().zip(frames) {
+        let Some([left, top, right, bottom]) = visible_pose_rect(canvas, frame) else { break };
+        *area = ((right - left) * (bottom - top)) as usize;
+        count += 1;
+    }
+    for length in (2..=count).rev() {
+        if crate::gpu_raster::blend_scene_emote_group(canvas, &frames[..length]).map_err(gpu_blend_error)? {
+            return Ok(Some((length, areas)));
+        }
+    }
+    Ok(None)
 }
 
 fn submit_rgba_with_workers(

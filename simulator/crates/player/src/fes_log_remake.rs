@@ -5,11 +5,78 @@ use super::*;
 use cs2_formats::CstlTable;
 use cs2_script::CstDocument;
 use crate::cst_context_native::repair_routed_scene_text;
+use std::{cell::RefCell, sync::Arc};
 
+#[derive(Clone)]
 struct Scene {
-    document: CstDocument,
-    localization: Option<CstlTable>,
+    document: Arc<CstDocument>,
+    localization: Option<Arc<CstlTable>>,
     encoding: ScriptTextEncoding,
+}
+
+type ParsedResources<T> = RefCell<VecDeque<(Arc<Vec<u8>>, Arc<T>)>>;
+
+#[derive(Default)]
+pub(crate) struct RemakeCache {
+    documents: ParsedResources<CstDocument>,
+    localization: ParsedResources<CstlTable>,
+}
+
+#[derive(Clone, cs2_runtime::graph_serde::Serialize, cs2_runtime::graph_serde::Deserialize)]
+#[serde(crate = "cs2_runtime::graph_serde")]
+pub(in crate::fes_text) struct PendingRemake {
+    offset: usize,
+    block: Vec<u8>,
+    banks: VecDeque<Key>,
+    current: Option<RemakeBank>,
+}
+
+impl PendingRemake {
+    pub(in crate::fes_text) fn valid_for(&self, owner: u32) -> bool {
+        self.banks.len() <= MAX_BANKS && self.banks.iter().all(|(id, name, index)| {
+            *id == owner && (1..=31).contains(&name.len()) && !name.contains(&0) && *index >= 0
+        }) && self.current.as_ref().is_none_or(|current| {
+            current.handle != 0 && current.language.as_deref().is_none_or(valid_language)
+        })
+    }
+}
+
+#[derive(Clone, cs2_runtime::graph_serde::Serialize, cs2_runtime::graph_serde::Deserialize)]
+#[serde(crate = "cs2_runtime::graph_serde")]
+struct RemakeBank {
+    handle: u32,
+    language: Option<String>,
+    // A checkpoint retains the already evaluated language and bank. On
+    // restore the uncommitted rows are rebuilt from the restored Backlog.
+    #[serde(skip)]
+    stage: Option<Arc<BacklogRemake>>,
+}
+
+#[derive(Clone)]
+struct BacklogRemake {
+    history_identity: Arc<()>,
+    rows: Vec<Option<Vec<u8>>>,
+    names: BTreeMap<usize, Vec<u8>>,
+    scenes: BTreeMap<u32, Scene>,
+    first_rows: BTreeMap<usize, usize>,
+    total: usize,
+}
+
+// Compare selected bytes so a new explicit preload, fallback candidate or
+// loose replacement takes effect without introducing another content digest.
+fn parse_cached<T, E>(
+    cache: &ParsedResources<T>, bytes: Arc<Vec<u8>>, parse: impl FnOnce(&[u8]) -> std::result::Result<T, E>,
+) -> std::result::Result<Arc<T>, E> {
+    let mut cache = cache.borrow_mut();
+    if let Some((_, parsed)) = cache.iter().find(|(source, _)| Arc::ptr_eq(source, &bytes) || **source == *bytes) {
+        return Ok(Arc::clone(parsed));
+    }
+    let value = Arc::new(parse(&bytes)?);
+    if bytes.len() <= 1024 * 1024 {
+        if cache.len() == 8 { cache.pop_front(); }
+        cache.push_back((bytes, Arc::clone(&value)));
+    }
+    Ok(value)
 }
 
 /// Called with the live text store taken out of DataServices. Bank and language
@@ -18,55 +85,83 @@ pub(crate) fn apply(
     host: &mut LoggingHost<'_>, store: &mut FesTextStore, owner: u32,
     command: &FesDriverCommand, driver: &mut FesScriptDriver,
     shared: &mut ExpressionState,
-) -> Result<bool> {
+) -> Result<Option<bool>> {
     if command.parameters.get(1).map(Vec::as_slice) != Some(b"remake".as_slice()) {
-        return Ok(false);
+        return Ok(None);
     }
-    let Some(target) = command.parameters.first() else { return Ok(false) };
-    let (name, selection) = split_target(target)?;
-    let all = store.keys(owner, name, None);
-    if !all.iter().any(|key| store.banks[key].log.is_some()) { return Ok(false); }
-    let selection = selection.map(|source|
-        driver.evaluate_parameter(source, command.context.current, shared)).transpose()?;
-    let keys = store.keys(owner, name, selection);
-    if keys.is_empty() {
-        driver.fallback_command(command, shared)?;
-        return Ok(true);
-    }
-    for key in keys {
-        let bank = &store.banks[&key];
-        // The recovered callback checks kind38 before fetching either argument.
-        // CP932 LOGSTRING and unrelated banks have no remake side effect.
-        if bank.log.is_none() || bank.message.encoding() != MessageEncoding::Unicode { continue; }
-        let handle = bank.log.as_ref().unwrap().handle;
-        let main = language_argument(host, command.parameters.get(2), driver, shared)?;
-        let subtitle = language_argument(host, command.parameters.get(3), driver, shared)?;
-        let unavailable = if subtitle.is_some() {
-            Some("independent subtitle row surfaces are unavailable")
-        } else if main.as_deref().is_some_and(|name| {
-            let (bytes, _, errors) = encoding_rs::SHIFT_JIS.encode(name);
-            errors || bytes.len() >= 64 || bytes.contains(&0)
-        }) {
-            Some("language name exceeds its CP932 buffer")
-        } else {
-            None
-        };
-        if let Some(reason) = unavailable {
-            host.data_services.note_text_decode(host.observation.events, host.observation.frame,
-                format!("LOGSTRING remake skipped offset={:#x}: {reason}", command.offset));
-            continue;
+    let mut pending = if let Some(pending) = store.remakes.remove(&owner) {
+        if pending.offset != command.offset || pending.block != command.context.block {
+            bail!("LOGSTRING remake continuation changed its invocation");
         }
-        if handle == 0 { continue; }
-        remake_backlog(host, handle, main.as_deref())?;
-        // Every observer of the same unique Backlog sees the new bytes. Keep
-        // row ids, scroll, drawing, palette selection and voice/path metadata.
-        for bank in store.banks.values_mut() {
-            if let Some(log) = &mut bank.log {
-                if log.handle == handle { log.redraw = true; }
+        pending
+    } else {
+        let Some(target) = command.parameters.first() else { return Ok(None) };
+        let (name, selection) = split_target(target)?;
+        let all = store.keys(owner, name, None);
+        if !all.iter().any(|key| store.banks[key].log.is_some()) { return Ok(None); }
+        let selection = selection.map(|source|
+            driver.evaluate_parameter(source, command.context.current, shared)).transpose()?;
+        let keys = store.keys(owner, name, selection);
+        if keys.is_empty() {
+            driver.fallback_command(command, shared)?;
+            return Ok(Some(true));
+        }
+        PendingRemake {
+            offset: command.offset, block: command.context.block.clone(), banks: keys.into(), current: None,
+        }
+    };
+    loop {
+        if let Some(current) = &mut pending.current {
+            if !remake_backlog(host, current)? {
+                store.remakes.insert(owner, pending);
+                return Ok(Some(false));
             }
+            let handle = current.handle;
+            // Preserve projection and voice metadata while invalidating every
+            // view of the same Backlog once its new rows are committed.
+            for bank in store.banks.values_mut() {
+                if let Some(log) = &mut bank.log && log.handle == handle { log.redraw = true; }
+            }
+            pending.current = None;
+        } else {
+            let Some(key) = pending.banks.pop_front() else { return Ok(Some(true)) };
+            pending.current = select_bank(host, store, &key, command, driver, shared)?;
+        }
+        if (pending.current.is_some() || !pending.banks.is_empty()) && crate::host_work_budget::should_yield() {
+            store.remakes.insert(owner, pending);
+            return Ok(Some(false));
         }
     }
-    Ok(true)
+}
+
+fn select_bank(
+    host: &mut LoggingHost<'_>, store: &FesTextStore, key: &Key,
+    command: &FesDriverCommand, driver: &mut FesScriptDriver, shared: &mut ExpressionState,
+) -> Result<Option<RemakeBank>> {
+    // The receiver checks kind38 before fetching either argument.
+    let Some(bank) = store.banks.get(key).filter(|bank| bank.message.encoding() == MessageEncoding::Unicode)
+        else { return Ok(None) };
+    let Some(log) = &bank.log else { return Ok(None) };
+    let language = language_argument(host, command.parameters.get(2), driver, shared)?;
+    let subtitle = language_argument(host, command.parameters.get(3), driver, shared)?;
+    let unavailable = if subtitle.is_some() {
+        Some("independent subtitle row surfaces are unavailable")
+    } else if language.as_deref().is_some_and(|name| !valid_language(name)) {
+        Some("language name exceeds its CP932 buffer")
+    } else {
+        None
+    };
+    if let Some(reason) = unavailable {
+        host.data_services.note_text_decode(host.observation.events, host.observation.frame,
+            format!("LOGSTRING remake skipped offset={:#x}: {reason}", command.offset));
+        return Ok(None);
+    }
+    Ok((log.handle != 0).then_some(RemakeBank { handle: log.handle, language, stage: None }))
+}
+
+fn valid_language(name: &str) -> bool {
+    let (bytes, _, errors) = encoding_rs::SHIFT_JIS.encode(name);
+    !errors && bytes.len() < 64 && !bytes.contains(&0)
 }
 
 fn language_argument(
@@ -80,73 +175,96 @@ fn language_argument(
     host.data_services.language.platform.declared_cstl_name(value)
 }
 
-fn remake_backlog(host: &mut LoggingHost<'_>, handle: u32, language: Option<&str>) -> Result<()> {
-    let log = host.storage.backlogs.get(&handle)
+fn remake_backlog(host: &mut LoggingHost<'_>, bank: &mut RemakeBank) -> Result<bool> {
+    let log = host.storage.backlogs.get(&bank.handle)
         .context("LOGSTRING remake requires its original live Backlog handle")?;
-    let mut rows = vec![None; log.lines().len()];
-    let mut names = BTreeMap::new();
-    // Only resource identities/indices are copied for borrowing, never a second
-    // Backlog or a new append history. Original cumulative indices are retained.
-    let sources = log.sources().to_vec();
-    let segments = log.segments().iter().map(|segment|
-        (segment.source, segment.input)).collect::<Vec<_>>();
-    let segment_start = log.segment_start();
-    let references = log.lines().iter().map(|line| line.segment).collect::<Vec<_>>();
-    let mut scenes = BTreeMap::new();
-    let mut translated = BTreeMap::<usize, (Vec<u8>, Option<Vec<u8>>)>::new();
-    let mut total = 0usize;
-    for (index, absolute_segment) in references.into_iter().enumerate() {
-        if absolute_segment == u32::MAX { continue; } // Existing spacer.
-        let segment = absolute_segment.wrapping_sub(segment_start) as usize;
-        let &(source, input) = segments.get(segment)
-            .context("LOGSTRING remake row has no retained segment")?;
-        if !translated.contains_key(&segment) {
-            let translated_row = if let Some(language) = language {
-                if !scenes.contains_key(&source) {
-                    let source_name = sources.get(source as usize)
-                        .context("LOGSTRING remake segment has no retained source")?;
-                    scenes.insert(source, load_scene(host, source_name)?);
+    let mut progress = bank.stage.take().map(Arc::unwrap_or_clone).unwrap_or_else(|| BacklogRemake {
+        history_identity: Arc::clone(log.history_identity()), rows: Vec::new(), names: BTreeMap::new(),
+        scenes: BTreeMap::new(), first_rows: BTreeMap::new(), total: 0,
+    });
+    if !Arc::ptr_eq(&progress.history_identity, log.history_identity()) {
+        bail!("LOGSTRING remake Backlog history changed before the rows were committed");
+    }
+    let line_count = log.lines().len();
+    while progress.rows.len() < line_count {
+        let index = progress.rows.len();
+        let log = &host.storage.backlogs[&bank.handle];
+        let absolute_segment = log.lines()[index].segment;
+        let row = if absolute_segment == u32::MAX {
+            None
+        } else {
+            let segment = absolute_segment.wrapping_sub(log.segment_start()) as usize;
+            let text = if let Some(&first) = progress.first_rows.get(&segment) {
+                progress.rows[first].as_ref().context("LOGSTRING remake row was not staged")?.clone()
+            } else if let Some(language) = &bank.language {
+                let entry = log.segments().get(segment).context("LOGSTRING remake row has no retained segment")?;
+                let (source, input) = (entry.source, entry.input);
+                let source_name = log.sources().get(source as usize)
+                    .context("LOGSTRING remake segment has no retained source")?;
+                if let std::collections::btree_map::Entry::Vacant(scene) = progress.scenes.entry(source) {
+                    scene.insert(load_scene(host, source_name)?);
                 }
-                read_input_with_recovery(&scenes[&source], input as usize, language, |record, codec, bad_at| {
-                    host.data_services.note_text_decode(host.observation.events, host.observation.frame, format!(
-                        "LOGSTRING remake source={:?} input={input} record={record} codec={codec:?} bad_at={bad_at}",
-                        sources.get(source as usize).map(|name| String::from_utf8_lossy(name)),
-                    ));
-                })?
+                let (text, name) = read_input_with_recovery(&progress.scenes[&source], input as usize, language,
+                    |record, codec, bad_at| {
+                        host.data_services.note_text_decode(host.observation.events, host.observation.frame, format!(
+                            "LOGSTRING remake source={:?} input={input} record={record} codec={codec:?} bad_at={bad_at}",
+                            String::from_utf8_lossy(source_name),
+                        ));
+                    })?;
+                if let Some(name) = name { progress.names.insert(segment, name); }
+                progress.first_rows.insert(segment, index);
+                text
             } else {
                 // Null main clears the existing main row. No scene-language
                 // index or current global language is substituted for it.
-                (Vec::new(), None)
+                Vec::new()
             };
-            translated.insert(segment, translated_row);
+            progress.total = progress.total.checked_add(text.len()).filter(|&n| n <= MAX_TEXT_BYTES)
+                .context("LOGSTRING remade rows exceed 64 MiB")?;
+            Some(text)
+        };
+        progress.rows.push(row);
+        // Loading a new scene is one boundary. Long sequences of rows from
+        // a cached scene also give the interactive host a scheduling point.
+        if crate::host_work_budget::should_yield() {
+            bank.stage = Some(Arc::new(progress));
+            return Ok(false);
         }
-        let (text, name) = &translated[&segment];
-        total = total.checked_add(text.len()).filter(|&n| n <= MAX_TEXT_BYTES)
-            .context("LOGSTRING remade rows exceed 64 MiB")?;
-        rows[index] = Some(text.clone());
-        if let Some(name) = name { names.insert(segment, name.clone()); }
     }
-    host.storage.backlogs.get_mut(&handle).unwrap().replace_remade_rows(rows, names.into_iter().collect())?;
-    Ok(())
+    host.storage.backlogs.get_mut(&bank.handle).context("LOGSTRING remake lost its live Backlog")?
+        .replace_remade_rows(progress.rows, progress.names.into_iter().collect())?;
+    Ok(true)
 }
 
 fn load_scene(host: &LoggingHost<'_>, source: &[u8]) -> Result<Scene> {
     let (resolved, resource) = host.cst_resource_with_source(b"scene", source)?
         .context("LOGSTRING remake source CST is unavailable; retained history is unchanged")?;
-    let encoding = host.cst_scene_encoding_override(&resource).unwrap_or(host.execution.text_encoding);
-    let mut document = CstDocument::parse(&resource.bytes).context("LOGSTRING remake source CST is malformed")?;
-    repair_routed_scene_text(host.resources, &resource, &mut document);
+    let cache = &host.data_services.fes_log_remake;
+    let mut document = parse_cached(&cache.documents, Arc::clone(&resource.bytes), CstDocument::parse)
+        .context("LOGSTRING remake source CST is malformed")?;
+    let encoding = host.cst_scene_encoding_override_with_document(&resource, Some(&document))
+        .unwrap_or(host.execution.text_encoding);
+    if matches!(resource.source.location, cs2_runtime::ResourceLocation::Archive { .. })
+        && document.records.iter().any(|record| (0x81..=0xfe).contains(&record.kind))
+    {
+        repair_routed_scene_text(host.resources, &resource, Arc::make_mut(&mut document));
+    }
     let mut adjacent = resolved;
     if let Some(dot) = adjacent.rfind('.').filter(|&dot|
         adjacent[..dot].rfind(['/', '\\']).is_none_or(|slash| slash < dot)) {
         adjacent.truncate(dot);
     }
     adjacent.push_str(".cstl");
+    let parse_localization = |bytes| parse_cached(&cache.localization, bytes,
+        |bytes| CstlTable::parse_prefix(bytes).map(|(table, _)| table));
     let localization = if host.resources.game_language() == cs2_runtime::resource_router::GameLanguage::Automatic {
-        host.cst_read_localization(&adjacent)?.map(|(_, table)| table)
+        host.cst_read_localization_with(&adjacent, |resource| {
+            parse_localization(Arc::clone(&resource.bytes))
+                .map_err(|_| crate::native_state_error("CST adjacent localization table is malformed"))
+        })?.map(|(_, table)| table)
     } else {
         host.backlog_read(&adjacent, false)?
-            .map(|bytes| CstlTable::parse_prefix(&bytes).map(|(table, _)| table))
+            .map(|bytes| parse_localization(Arc::new(bytes)))
             .transpose().context("LOGSTRING remake adjacent CSTL is malformed")?
     };
     Ok(Scene { document, localization, encoding })
@@ -218,23 +336,75 @@ fn read_input(scene: &Scene, input: usize, language: &str) -> Result<(Vec<u8>, O
 }
 
 #[test]
+fn log_remake_slices_keep_live_history_atomic_and_restore_the_evaluated_bank() -> Result<()> {
+    use cs2_runtime::backlog::{Backlog, Settings};
+    use cs2_runtime::object_graph::{decode_component, encode_component};
+    use std::{path::Path, time::Duration};
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let saves = crate::tests::TempDir::new();
+    let mut player = crate::HeadlessPlayer::open_with_save_root(root, &saves.0)?;
+    let handle = 12;
+    let mut history = Backlog::new(Settings { space: 1, ..Settings::default() })?;
+    history.append_utf8(b"source.cst", 0, b"Anna", b"first", 1, 1, 47)?;
+    history.append_utf8(b"source.cst", 1, b"Anna", b"second", 1, 1, 49)?;
+    let before = history.clone();
+    let mut bank = RemakeBank { handle, language: None, stage: None };
+    player.with_host(|host| {
+        host.storage.backlogs.insert(handle, history);
+        {
+            let slice = crate::host_work_budget::Scope::enter(Duration::ZERO);
+            assert!(!remake_backlog(host, &mut bank)?);
+            assert!(slice.yielded());
+        }
+        assert_eq!(host.storage.backlogs[&handle], before);
+        assert_eq!(bank.stage.as_ref().unwrap().rows.len(), 1);
+
+        let mut saved = FesTextStore::default();
+        let old: FesTextStore = decode_component(&encode_component(&saved)?)?;
+        assert!(old.remakes.is_empty());
+        saved.remakes.insert(1, PendingRemake {
+            offset: 24, block: b"main".to_vec(), banks: VecDeque::new(), current: Some(bank.clone()),
+        });
+        let mut restored: FesTextStore = decode_component(&encode_component(&saved)?)?;
+        let mut restored_bank = restored.remakes.remove(&1).unwrap().current.unwrap();
+        assert_eq!(restored_bank.handle, handle);
+        assert_eq!(restored_bank.language, None);
+        assert!(restored_bank.stage.is_none());
+        assert!(remake_backlog(host, &mut restored_bank)?);
+        let remade = &host.storage.backlogs[&handle];
+        assert_eq!(remade.lines().len(), before.lines().len());
+        assert!(remade.lines().iter().zip(before.lines()).all(|(new, old)| {
+            new.segment == old.segment && if old.segment == u32::MAX { new.text == old.text } else { new.text.is_empty() }
+        }));
+        assert_eq!(remade.segments().iter().map(|s| s.extra).collect::<Vec<_>>(), [47, 49]);
+
+        host.storage.backlogs.get_mut(&handle).unwrap().restore(&before.serialize()?)?;
+        assert!(remake_backlog(host, &mut bank).is_err());
+        assert!(bank.stage.is_none());
+        assert_eq!(host.storage.backlogs[&handle].serialize()?, before.serialize()?);
+        Ok(())
+    })
+}
+
+#[test]
 fn log_remake_keeps_declared_base_codec_and_bound_utf8_overrides() {
     use cs2_formats::CstlMessage;
     use cs2_script::CstRecord;
 
     let mut scene = Scene {
-        document: CstDocument {
+        document: Arc::new(CstDocument {
             records: vec![
                 CstRecord { kind: 0x21, text: b"\xc2\xa9".to_vec() },
                 CstRecord { kind: 0x20, text: b"\\r\xc2\xa9".to_vec() },
                 CstRecord { kind: 0x20, text: b"\\r!".to_vec() },
             ],
             inputs: std::iter::once(0..3).collect(),
-        },
-        localization: Some(CstlTable {
+        }),
+        localization: Some(Arc::new(CstlTable {
             languages: vec!["bound".into()],
             messages: vec![vec![CstlMessage { name: String::new(), content: "\u{65e5}\u{1f}".into() }]],
-        }),
+        })),
         encoding: ScriptTextEncoding::Cp932,
     };
     for (codec, expected) in [
@@ -248,10 +418,10 @@ fn log_remake_keeps_declared_base_codec_and_bound_utf8_overrides() {
         assert_eq!(read_input(&scene, 0, "bound").unwrap(),
             ("\u{65e5}".as_bytes().to_vec(), Some(Vec::new())));
     }
-    scene.document.records[1].text = b"\x81".to_vec();
+    Arc::make_mut(&mut scene.document).records[1].text = b"\x81".to_vec();
     assert_eq!(read_input(&scene, 0, "unbound").unwrap().0, "\u{fffd}!".as_bytes());
 
-    let table = scene.localization.as_mut().unwrap();
+    let table = Arc::make_mut(scene.localization.as_mut().unwrap());
     table.messages[0][0].name = "A\0B".into();
     table.messages[0][0].content = "\u{65e5}".repeat(800);
     let mut warnings = Vec::new();

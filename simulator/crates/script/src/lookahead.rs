@@ -2,28 +2,46 @@
 use super::*;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StaticNativeCall { pub index: u32, pub arguments: Vec<u8> }
+
+pub(super) struct StaticNativePlan { index: u32, bytes: usize, pushed: Vec<u8> }
+
 impl Vm {
     /// Inspect one native boundary; every call is a barrier because its result
     /// or callbacks can affect subsequent argument construction.
     pub fn static_native_lookahead(&self) -> Option<StaticNativeCall> {
+        let available = self.sp.checked_sub(self.frame_top)?;
+        let mut cached = self.static_lookahead.borrow_mut();
+        if cached.as_ref().is_none_or(|(pc, _)| *pc != self.instruction_pointer) {
+            *cached = Some((self.instruction_pointer, self.static_native_plan()));
+        }
+        let plan = cached.as_ref()?.1.as_ref()?;
+        let total = available.checked_add(plan.pushed.len())?;
+        if available > 4096 || (!plan.pushed.is_empty() && total - 4 >= 4096) || plan.bytes > total { return None; }
+        let mut arguments = Vec::with_capacity(plan.bytes);
+        if plan.bytes > plan.pushed.len() {
+            let existing = plan.bytes - plan.pushed.len();
+            if existing > available { return None; }
+            arguments.extend_from_slice(self.memory.get(self.sp - existing..self.sp)?);
+            arguments.extend_from_slice(&plan.pushed);
+        } else {
+            arguments.extend_from_slice(&plan.pushed[plan.pushed.len() - plan.bytes..]);
+        }
+        Some(StaticNativeCall { index: plan.index, arguments })
+    }
+
+    fn static_native_plan(&self) -> Option<StaticNativePlan> {
         let program = self.program.as_ref()?;
         let start = program.instructions.binary_search_by_key(&self.instruction_pointer, |i| i.offset).ok()?;
-        let available = self.sp.checked_sub(self.frame_top)?;
-        if available > 4096 { return None; }
-        let mut arguments = self.memory.get(self.frame_top..self.sp)?.to_vec();
+        let mut pushed = Vec::new();
         for instruction in program.instructions.iter().skip(start).take(128) {
             let immediate = |operand: &Operand| (operand.flags.bits() == 3).then_some(operand.payload);
             match instruction.opcode {
                 0x00 => {},
-                0x2e => {
-                    if arguments.len() >= 4096 { return None; }
-                    arguments.extend_from_slice(&immediate(instruction.operands.first()?)?.to_le_bytes());
-                }
+                0x2e => pushed.extend_from_slice(&immediate(instruction.operands.first()?)?.to_le_bytes()),
                 NATIVE_CALL_OPCODE => {
                     let index = immediate(instruction.operands.first()?)?;
                     let bytes = immediate(instruction.operands.get(1)?)? as usize;
-                    let start = arguments.len().checked_sub(bytes)?;
-                    return Some(StaticNativeCall { index, arguments: arguments[start..].to_vec() });
+                    return Some(StaticNativePlan { index, bytes, pushed });
                 }
                 _ => return None,
             }
@@ -50,7 +68,7 @@ mod tests {
         assert_eq!(vm.static_native_lookahead(), Some(StaticNativeCall { index: 435,
             arguments: [12u32.to_le_bytes(),34u32.to_le_bytes()].concat() }));
         assert_eq!(before, vm.instruction_pointer);
-        assert!(vm.stack.is_empty());
+        assert!(vm.stack_bytes().is_empty());
     }
     #[test]
     fn static_native_lookahead_stops_at_write_branch_and_nonliteral_push() {

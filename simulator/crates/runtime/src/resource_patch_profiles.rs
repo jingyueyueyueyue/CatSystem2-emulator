@@ -14,13 +14,13 @@ pub(super) const CAMPANELLA_GLYPH_PATCH: &str = "update00.int";
 
 impl MountBuilder<'_> {
     pub(super) fn record_builtin_profiles(&mut self) {
-        let identity = format!("{:?}", self.router);
+        let identity = format!("{:?}", self.router).into_bytes();
         self.router.patch_manifest_sources.push(PatchManifestSource {
             schema_version: 1, id: "cs2-installed-patches-v1".into(),
             source: "builtin://installed-patches/v1".into(),
-            sha256: cs2_script::sha256(identity.as_bytes()),
+            sha256: String::new(),
             evidence: "Verified legacy archive-member/codec/font predicates and effective routes".into(),
-        });
+        }, identity);
     }
 
     pub(super) fn installed_uif_font_family(&self) -> Option<String> {

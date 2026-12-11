@@ -84,6 +84,7 @@ final class AndroidTweetHost {
     private final ArrayDeque<Runnable> foregroundWork = new ArrayDeque<>(); // UI thread only
     private boolean foreground, browserReturnRequired, browserPaused;
     private volatile boolean closed;
+    private int idlePollMs = 32;
 
     AndroidTweetHost(PlayerEngineActivity owner, Handler engine, Handler ui, long session,
                      Consumer<Exception> failure) {
@@ -97,13 +98,18 @@ final class AndroidTweetHost {
         @Override public void run() {
             if (closed) return;
             try {
-                for (int i = 0; i < 32; i++) {
+                int received = 0;
+                for (; received < 32; received++) {
                     byte[] bytes = nativeTake(session);
                     if (bytes == null) break;
                     receive(bytes);
                 }
-                // Deliberately independent of nativeStep, Surface and onPause.
-                engine.postDelayed(this, 100);
+                int delay = received == 32 ? 0 : received != 0 ? 32 : idlePollMs;
+                int cap = owner.tweetForeground() ? 256 : 1024;
+                delay = Math.min(delay, cap);
+                idlePollMs = received != 0 ? 32 : Math.min(delay * 2, cap);
+                // Background OAuth and IO can queue work without a game tick.
+                engine.postDelayed(this, delay);
             } catch (Exception error) {
                 // Losing a bridge is fatal; do not leave a worker asleep forever.
                 close();
@@ -112,7 +118,15 @@ final class AndroidTweetHost {
         }
     };
 
+    private void wakePoll() {
+        if (closed) return;
+        idlePollMs = 32;
+        engine.removeCallbacks(poll);
+        engine.post(poll);
+    }
+
     void resumed() {
+        engine.post(this::wakePoll);
         ui.post(() -> {
             foreground = true;
             if (browserReturnRequired && browserPaused) browserReturnRequired = false;
@@ -306,8 +320,12 @@ final class AndroidTweetHost {
     private void complete(long request, int outcome, int value, byte[] result) {
         engine.post(() -> {
             try {
-                if (!closed && nativeComplete(session, request, outcome, value, result) < 0) {
-                    close(); failure.accept(new IOException("Tweet host receipt rejected"));
+                if (!closed) {
+                    if (nativeComplete(session, request, outcome, value, result) < 0) {
+                        close(); failure.accept(new IOException("Tweet host receipt rejected"));
+                    } else {
+                        wakePoll();
+                    }
                 }
             } finally { Arrays.fill(result, (byte)0); }
         });

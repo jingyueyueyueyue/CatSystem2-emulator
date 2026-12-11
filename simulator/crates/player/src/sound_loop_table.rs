@@ -101,24 +101,22 @@ impl LoggingHost<'_> {
 
     fn verified_sound_loop_executable(&self, executable: ReviewedExecutable) -> Result<bool> {
         let ReviewedExecutable { name, size, identity } = executable;
-        let Some(file) = self.resources.files().iter().find(|file| {
-            file.size == size && file.relative_path.to_str()
-                .is_some_and(|path| path.eq_ignore_ascii_case(name))
-        }) else { return Ok(false); };
-        // Read the indexed root file directly; an archive/alias with this
-        // basename must not supply executable identity.
-        let bytes = std::fs::read(self.resources.root().join(&file.relative_path))
-            .map_err(|cause| super::native_state_error_owned(format!(
-                "native400 runtime identity read failed for {name}: {cause}")))?;
-        Ok(identity.matches_sha256(super::particle_plugin_digest::sha256(&bytes)))
+        let digest = self.resources.resolve_plain_file(name).and_then(|candidate| {
+            candidate.filter(|candidate| candidate.size == size).map(|candidate| {
+                self.data_services.compatibility_digests.candidate(self.resources, candidate)
+            }).transpose()
+        }).map_err(|cause| super::native_state_error_owned(format!(
+            "native400 runtime identity read failed for {name}: {cause}")))?;
+        Ok(digest.is_some_and(|digest| identity.matches_sha256(digest)))
     }
 
     fn verified_sound_loop_producer(&self, expected_sha: &str) -> Result<bool> {
-        let producer = self.resources.read_mode("kcs.int/main.kcs", ResourceMode::LooseFirst)
-            .map_err(|cause| super::native_state_error_owned(format!(
+        let digest = self.resources.resolve_mode_candidate("kcs.int/main.kcs", ResourceMode::LooseFirst)
+            .and_then(|candidate| candidate.map(|candidate| {
+                self.data_services.compatibility_digests.candidate(self.resources, candidate)
+            }).transpose()).map_err(|cause| super::native_state_error_owned(format!(
                 "native400 startup producer identity read failed: {cause}")))?;
-        Ok(producer.is_some_and(|bytes|
-            super::particle_plugin_digest::sha256(&bytes) == expected_sha))
+        Ok(digest.is_some_and(|digest| digest.as_ref() == expected_sha))
     }
 
     fn complete_sound_loop_name(&mut self, slot: u32, source: &[u8]) -> Result<Option<String>> {

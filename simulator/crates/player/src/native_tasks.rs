@@ -2,6 +2,8 @@
 //! before resuming the root VM; merely attaching a VM does not schedule it.
 use cs2_runtime::engine_identity_quirks::ReviewedEngine;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Bound::{Excluded, Included};
+use std::sync::Arc;
 
 use cs2_runtime::language::{LanguageNotificationCache, LanguageState};
 use cs2_runtime::{OrdinaryTask, TaskClock, TaskCommand, TaskMessage};
@@ -56,7 +58,55 @@ pub(crate) use hg_window_native::HgWindowNative;
 mod state_tree_native;
 
 #[derive(Default)]
+pub(super) struct TaskParentLinks {
+    parents: BTreeMap<u32, u32>,
+    children: BTreeSet<(u32, i32)>,
+}
+
+impl TaskParentLinks {
+    pub(super) fn from_parents(parents: BTreeMap<u32, u32>) -> Self {
+        let children = parents.iter().filter_map(|(&child, &parent)| {
+            (child != parent).then_some((parent, child as i32))
+        }).collect();
+        Self { parents, children }
+    }
+
+    fn insert(&mut self, id: u32, parent: u32) {
+        if let Some(old) = self.parents.insert(id, parent) {
+            self.children.remove(&(old, id as i32));
+        }
+        if id != parent {
+            self.children.insert((parent, id as i32));
+        }
+    }
+
+    fn remove(&mut self, id: u32) {
+        if let Some(parent) = self.parents.remove(&id) {
+            self.children.remove(&(parent, id as i32));
+        }
+    }
+
+    pub(super) fn next_child(&self, parent: u32, cursor: Option<i32>) -> Option<u32> {
+        let lower = match cursor {
+            Some(i32::MAX) => return None,
+            Some(cursor) => Excluded((parent, cursor)),
+            None => Included((parent, i32::MIN)),
+        };
+        self.children.range((lower, Included((parent, i32::MAX))))
+            .next().map(|&(_, id)| id as u32)
+    }
+}
+
+impl std::ops::Deref for TaskParentLinks {
+    type Target = BTreeMap<u32, u32>;
+
+    fn deref(&self) -> &Self::Target { &self.parents }
+}
+
+#[derive(Default)]
 pub(super) struct NativeTaskStore {
+    pub(super) expression_locals: Vec<i32>,
+    pub(super) script_programs: ScriptPrograms,
     audio_deletion_waiters: BTreeMap<u32, BTreeSet<u32>>,
     pub(super) new_visible_list_sources: BTreeSet<u32>,
     graph: object_graph::GraphRequests,
@@ -81,6 +131,46 @@ pub(super) struct NativeTaskStore {
     pub(super) synchronous_callers: BTreeMap<u32, Vm>,
     buffered_commands: task_commands2::BufferedTaskCommands,
     lower_commands: BTreeMap<u32, task_controls::LowerPending>,
+}
+
+#[derive(Default)]
+pub(super) struct ScriptPrograms {
+    entries: VecDeque<(cs2_runtime::emote::EmoteArchiveVersion, Arc<KcsProgram>, usize)>,
+    bytes: usize,
+}
+
+impl ScriptPrograms {
+    pub(super) fn load(
+        &mut self, resources: &cs2_runtime::ResourceIndex, candidate: &cs2_runtime::ResourceCandidate,
+        read_error: &'static str,
+    ) -> Result<Arc<KcsProgram>> {
+        use cs2_runtime::emote::EmoteArchiveVersion;
+        const BYTE_LIMIT: usize = 16 * 1024 * 1024;
+        const ENTRY_LIMIT: usize = 32;
+        let stamp = EmoteArchiveVersion::observe(candidate);
+        if let Some(current) = &stamp
+            && let Some(index) = self.entries.iter().position(|(old, ..)| old == current)
+            && let Some(entry) = self.entries.remove(index)
+        {
+            let program = Arc::clone(&entry.1);
+            self.entries.push_back(entry);
+            return Ok(program);
+        }
+        let bytes = resources.read_candidate(candidate).map_err(|_| native_state_error(read_error))?;
+        let program = Arc::new(KcsProgram::parse(&bytes)?);
+        let retained = program.retained_bytes();
+        if let Some(stamp) = stamp.filter(|stamp| EmoteArchiveVersion::observe(candidate).as_ref() == Some(stamp))
+            && retained <= BYTE_LIMIT
+        {
+            while self.entries.len() >= ENTRY_LIMIT || self.bytes + retained > BYTE_LIMIT {
+                let Some((_, _, bytes)) = self.entries.pop_front() else { break; };
+                self.bytes -= bytes;
+            }
+            self.bytes += retained;
+            self.entries.push_back((stamp, Arc::clone(&program), retained));
+        }
+        Ok(program)
+    }
 }
 
 #[derive(Clone, Copy, cs2_runtime::graph_serde::Serialize, cs2_runtime::graph_serde::Deserialize)]
@@ -176,7 +266,7 @@ impl NativeTaskStore {
             return Err(native_state_error("direct FES context exceeds 31 bytes"));
         }
         let mut record = Record::new(id, 34, languages);
-        record.context = context.to_vec();
+        record.set_context(context);
         record.external = Some(external);
         record.clock.current = now;
         record.clock.last_update = now;
@@ -228,7 +318,7 @@ impl NativeTaskStore {
     pub(super) fn task_context(&self, id: u32) -> Option<&[u8]> {
         self.records
             .get(&id)
-            .map(|record| record.context.as_slice())
+            .map(|record| record.context.as_ref())
     }
 
     /// Global number-index occupancy. Unregister/deletion do not free an id;
@@ -262,7 +352,7 @@ impl NativeTaskStore {
                 "FES creation context target has a different type",
             ));
         }
-        record.context = context.to_vec();
+        record.set_context(context);
         Ok(())
     }
 
@@ -435,7 +525,7 @@ pub(super) struct Record {
     ordinary: Option<OrdinaryTask>,
     active: bool,
     queued: VecDeque<TaskMessage>,
-    context: Vec<u8>,
+    context: Arc<[u8]>,
     had_vm: bool,
     property: u32,
     external: Option<SharedExternalStorage>,
@@ -467,7 +557,7 @@ impl Record {
             ordinary: ordinary_kind(kind).then(|| OrdinaryTask::new(id as i32, None)),
             active: false,
             queued: VecDeque::new(),
-            context: Vec::new(),
+            context: Arc::default(),
             had_vm: false,
             property: u32::MAX,
             external: None,
@@ -476,6 +566,12 @@ impl Record {
             shared_area: None,
             message_owner: None,
             registered: true,
+        }
+    }
+
+    fn set_context(&mut self, context: &[u8]) {
+        if self.context.as_ref() != context {
+            self.context = Arc::from(context);
         }
     }
 }
@@ -499,6 +595,8 @@ struct Traversal {
     root: u32,
     now: u32,
     increment: u32,
+    #[serde(skip)]
+    host_millis: Option<u32>,
     stack: Vec<(u32, Phase)>,
 }
 
@@ -617,7 +715,7 @@ impl LoggingHost<'_> {
             }
             None => {
                 if !self.data_services.tasks.fes.is_direct_entry(root) { return Ok(true); }
-                Traversal { root, now: self.execution.task_time, increment: 0,
+                Traversal { root, now: self.execution.task_time, increment: 0, host_millis: None,
                     stack: vec![(root, Phase::Unregister)] }
             }
         };
@@ -697,6 +795,7 @@ impl LoggingHost<'_> {
                 root,
                 now,
                 increment,
+                host_millis: None,
                 stack: vec![(root, Phase::Children(None))],
             });
         let result = self.drive_ordinary_children(&mut traversal, budget);
@@ -841,7 +940,7 @@ impl LoggingHost<'_> {
                 "native 66 creation context exceeds 31 bytes",
             ));
         }
-        record.context = context.to_vec();
+        record.set_context(context);
         if matches!(kind, 34 | 55) {
             record.shared_area = self.data_services.tasks.records.get(&parent)
                 .and_then(|parent| parent.shared_area);
@@ -894,7 +993,6 @@ impl LoggingHost<'_> {
         if let Some(task) = record.ordinary.as_mut() {
             task.set_creation_context(context)
                 .map_err(|_| native_state_error("native 66 invalid creation context"))?;
-            record.context = task.creation_context().to_vec();
         }
         let fes_context = record.context.clone();
         let fes_external = record.external.clone().unwrap_or_default();
@@ -904,7 +1002,7 @@ impl LoggingHost<'_> {
             self.data_services
                 .tasks
                 .fes
-                .register(id, fes_context, fes_external)?;
+                .register(id, fes_context.to_vec(), fes_external)?;
         }
         if kind == 55 {
             self.data_services.tasks.javascript.register(id);
@@ -1106,10 +1204,8 @@ impl LoggingHost<'_> {
                 .iter()
                 .find_map(|name| self.resources.find(name))
                 .map(|candidate| {
-                    let bytes = self.resources.read_candidate(candidate).map_err(|_| {
-                        native_state_error("native 143 program resource read failed")
-                    })?;
-                    KcsProgram::parse(&bytes)
+                    self.data_services.tasks.script_programs.load(self.resources, candidate,
+                        "native 143 program resource read failed")
                 })
                 .transpose()?
         } else {
@@ -1731,11 +1827,11 @@ impl LoggingHost<'_> {
     ) -> Result<NativeReturn> {
         let destination = read_u32(arguments, 0)?;
         self.ensure_task_record(self.execution.current_task_id)?;
-        let mut bytes = self.data_services.tasks.task_context(self.execution.current_task_id)
-            .ok_or_else(|| native_state_error("current task context is unavailable"))?
-            .to_vec();
-        bytes.push(0);
-        vm.write(destination, &bytes)?;
+        let context = self.data_services.tasks.task_context(self.execution.current_task_id)
+            .ok_or_else(|| native_state_error("current task context is unavailable"))?;
+        let mut bytes = [0; 32];
+        bytes[..context.len()].copy_from_slice(context);
+        vm.write(destination, &bytes[..=context.len()])?;
         Ok(NativeReturn::Continue)
     }
 
@@ -1766,6 +1862,7 @@ impl LoggingHost<'_> {
                 root,
                 now,
                 increment,
+                host_millis: None,
                 stack: vec![(root, Phase::Children(None))],
             });
         if traversal.root != root {
@@ -1981,7 +2078,7 @@ impl LoggingHost<'_> {
                                     || kind as i32, "kcs_body");
                                 let profile = super::perf_detail::KcsBody::new(id,
                                     task.vm.as_ref().map(|vm| vm.instruction_pointer));
-                                task.system_time_ms = host.host_millis();
+                                task.system_time_ms = *traversal.host_millis.get_or_insert_with(|| host.host_millis());
                                 let result = task.update_body_with_messages(
                                     traversal.increment,
                                     host,
@@ -2095,7 +2192,7 @@ impl LoggingHost<'_> {
                     super::transition_native::release(&mut self.data_services.transitions, id);
                     let shared_area = self.data_services.tasks.records.get(&id)
                         .and_then(|record| record.shared_area);
-                    self.execution.task_parents.remove(&id);
+                    self.execution.task_parents.remove(id);
                     self.scene.scene_nodes.remove(&id);
                     self.release_scene_tool_memory(id);
                     self.execution.task_vms.remove(&id);
@@ -2191,15 +2288,7 @@ impl LoggingHost<'_> {
     }
 
     fn next_task_child(&self, parent: u32, cursor: Option<i32>) -> Option<u32> {
-        self.execution.task_parents
-            .iter()
-            .filter_map(|(&id, &actual_parent)| {
-                (actual_parent == parent
-                    && id != parent
-                    && cursor.is_none_or(|cursor| (id as i32) > cursor))
-                .then_some(id)
-            })
-            .min_by_key(|&id| id as i32)
+        self.execution.task_parents.next_child(parent, cursor)
     }
 
     fn next_task_message_child(&self, parent: u32, mut cursor: Option<i32>) -> Option<u32> {
@@ -2263,7 +2352,7 @@ impl LoggingHost<'_> {
         while let Some(message) = record.queued.pop_front() {
             task.enqueue_message(message);
         }
-        let initial_context = record.context.clone();
+        let initial_context = Arc::clone(&record.context);
         task.set_creation_context(&initial_context)
             .expect("cached task contexts are bounded at their write entry");
         let saved = (self.execution.current_task_id, self.execution.task_time, self.execution.task_origin);
@@ -2297,11 +2386,11 @@ impl LoggingHost<'_> {
         // Native 453 writes the exposed record while the object is detached;
         // preserve that write even if subsequent script execution failed.
         task.property = record.property;
-        if record.context != initial_context {
+        if !Arc::ptr_eq(&record.context, &initial_context) && record.context != initial_context {
             task.set_creation_context(&record.context)
                 .expect("task context command validates its bounded bytes");
         } else {
-            record.context = task.creation_context().to_vec();
+            record.set_context(task.creation_context());
         }
         record.had_vm = had_vm;
         record.ordinary = Some(task);

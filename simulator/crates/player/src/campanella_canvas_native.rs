@@ -280,7 +280,7 @@ impl LoggingHost<'_> {
             let position = if matches!(code, 345 | 347) { [-x, y, -z] } else { [x, y, z] };
             let scale = read_vector(12, [1.0; 3])?;
             let rotation_address = read_u32(args, 16)?;
-            let mut rotation = super::particle_canvas::identity();
+            let mut rotation = super::campanella_canvas::identity();
             if rotation_address != u32::MAX {
                 let bytes = vm.read(rotation_address, 64)?;
                 for (value, bytes) in rotation.iter_mut().flatten().zip(bytes.chunks_exact(4)) {

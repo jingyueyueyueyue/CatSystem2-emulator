@@ -174,25 +174,10 @@ pub(super) fn legacy_body_profile(pe: &str, startup: Option<&str>) -> Option<Pro
             && ReviewedEngine::SuddenCompanion.matches_sha256(pe)))
 }
 
-pub(super) fn is_04_06_profile(pe: &str, startup: Option<&str>) -> bool {
+#[cfg(test)]
+fn is_04_06_profile(pe: &str, startup: Option<&str>) -> bool {
     legacy_body_profile(pe, startup)
         .is_some_and(|profile| matches!(profile.sample, Sample::Yukikoi | Sample::Kokonatsu))
-}
-
-pub(crate) fn cst_probe_04_06(pe: Option<&str>, member: &str, bytes: &[u8]) -> Option<CstSourceProbe> {
-    let pe = pe?;
-    if !is_04_06_profile(pe, Some("kcs.int/main.kcs")) {
-        return None;
-    }
-    let profile = legacy_body_profile(pe, Some("kcs.int/main.kcs"))?;
-    let stem = member.rsplit_once('.')?;
-    let profile = profile.for_scene(stem.0);
-    if !stem.0.eq_ignore_ascii_case(profile.scene) || !stem.1.eq_ignore_ascii_case("cst")
-        || sha256(bytes) != profile.cst
-    {
-        return None;
-    }
-    Some(profile.body_probe())
 }
 
 impl Profile {
@@ -699,7 +684,7 @@ impl HeadlessPlayer {
             .and_then(|bytes| cs2_script::FesDocument::parse(&bytes).ok())
             .and_then(|document| FesProgram::from_document(&document).ok()).ok_or("body_window_source")?;
         if Some(&kcs) != self.task_vms.get(&receiver).and_then(|vm| vm.program())
-            || fes != driver.interpreter.program
+            || fes != *driver.interpreter.program
         {
             return Err("live_program");
         }
@@ -916,7 +901,7 @@ impl HeadlessPlayer {
             return None;
         }
         let document = cs2_script::FesDocument::parse(&data).ok()?;
-        (FesProgram::from_document(&document).ok()? == driver.interpreter.program).then_some(owner)
+        (FesProgram::from_document(&document).ok()? == *driver.interpreter.program).then_some(owner)
     }
 
     pub fn host_kamikaze_replay_identity(&self) -> bool {
@@ -1051,7 +1036,7 @@ impl HeadlessPlayer {
         let fes = read_winner(b"fes", "meswnd.fes", profile.fes)?;
         let fes = cs2_script::FesDocument::parse(&fes).ok()?;
         if &KcsProgram::parse(&kcs).ok()? != self.task_vms.get(&receiver)?.program()?
-            || FesProgram::from_document(&fes).ok()? != driver.interpreter.program
+            || FesProgram::from_document(&fes).ok()? != *driver.interpreter.program
         {
             return None;
         }

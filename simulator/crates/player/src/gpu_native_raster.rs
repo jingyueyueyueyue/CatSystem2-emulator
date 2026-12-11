@@ -1,7 +1,7 @@
 //! Ordered texture RenderPass backend. Integer composition matches the legacy
 //! canvas shader; RGBA8Unorm attachments keep filterable device images.
 
-use super::{Draw, RasterArgs, RasterJob, RasterRect, ARGS_BYTES};
+use super::{Draw, RasterArgs, RasterJob, RasterRect, MAX_RASTER_RECORD_BYTES};
 use cs2_renderer::{FrameAsset, FramePixelIdentity, RgbaFrame};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
@@ -11,6 +11,9 @@ const SOURCE_BYTES: usize = 48 * 1024 * 1024;
 const SOURCE_ENTRIES: usize = 48;
 const TARGET_SLOTS: usize = 12;
 const TARGET_BYTES: u64 = 96 * 1024 * 1024;
+const SHADER_SOURCE: &str = concat!(
+    include_str!("gpu_raster_blend.wgsl"), include_str!("gpu_native_raster.wgsl"),
+);
 
 struct Source {
     identity: FramePixelIdentity,
@@ -47,7 +50,7 @@ fn free_source_layer<'a>(pages: impl Iterator<Item = ([u32; 2], &'a [Weak<()>])>
 struct SourceLayers { pages: Vec<SourcePage> }
 
 impl SourceLayers {
-    fn acquire(&mut self, device: &wgpu::Device, size: [u32; 2]) -> Arc<SourceLayer> {
+    fn acquire(&mut self, device: &wgpu::Device, size: [u32; 2], budget: usize) -> Arc<SourceLayer> {
         self.pages.retain(|page| page.slots.iter().any(|slot| slot.strong_count() != 0));
         let free = free_source_layer(self.pages.iter().map(|page| (page.size, page.slots.as_slice())), size);
         let (page, slot) = free.unwrap_or_else(|| {
@@ -55,7 +58,7 @@ impl SourceLayers {
             let repeated = self.pages.iter().any(|page| page.size == size);
             let allocated = self.pages.iter().map(|page| u64::from(page.size[0]) * u64::from(page.size[1])
                 * 4 * page.slots.len() as u64).sum::<u64>();
-            let available = (SOURCE_BYTES as u64).saturating_sub(allocated);
+            let available = (budget as u64).saturating_sub(allocated);
             let layers = if repeated { (available.min(4 * 1024 * 1024) / bytes.max(1)).clamp(1, 4) as u32 }
                 else { 1 };
             crate::perf_detail::gpu_command(crate::perf_detail::GpuCommand::Texture, 1);
@@ -86,7 +89,7 @@ impl SourceLayers {
 struct SpanBindingKey {
     arguments: wgpu::Buffer,
     source: wgpu::TextureView,
-    offset: u64,
+    range: ArgumentRange,
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -95,8 +98,32 @@ struct OrderedBindingKey {
     source: wgpu::TextureView,
     previous: wgpu::TextureView,
     mask: wgpu::TextureView,
-    offset: u64,
+    range: ArgumentRange,
     triangles: bool,
+}
+
+const NATIVE_ARGS_ALIGNMENT: u64 = 256;
+const ACCELERATED_SAMPLING_OFFSET: usize = (4 + 17) * 4;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ArgumentRange {
+    offset: u64,
+    size: u64,
+}
+
+impl ArgumentRange {
+    fn binding(self, buffer: &wgpu::Buffer) -> wgpu::BindingResource<'_> {
+        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer,
+            offset: self.offset,
+            size: std::num::NonZeroU64::new(self.size),
+        })
+    }
+}
+
+pub(super) struct NativePlan {
+    pub(super) parameters: Vec<u8>,
+    ranges: Vec<ArgumentRange>,
 }
 
 #[derive(Debug)]
@@ -279,6 +306,15 @@ impl NativeCommands {
     }
 
     #[cfg(target_os = "android")]
+    fn trim_uploads(&self) {
+        let mut pending = self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.flush_locked(&mut pending, None) {
+            let mut uploads = self.uploads.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            *uploads = wgpu::util::StagingBelt::new(1024 * 1024);
+        }
+    }
+
+    #[cfg(target_os = "android")]
     pub(super) fn submit_present(&self, present: wgpu::CommandBuffer) -> bool {
         self.submit_after_pending(present)
     }
@@ -390,11 +426,17 @@ pub(super) struct NativeRaster {
     empty: wgpu::TextureView,
     sources: VecDeque<Source>,
     source_bytes: usize,
+    source_budget: usize,
+    target_budget: Option<u64>,
     source_layers: SourceLayers,
     span_bindings: HashMap<SpanBindingKey, wgpu::BindGroup>,
     ordered_bindings: HashMap<OrderedBindingKey, wgpu::BindGroup>,
 }
 
+pub(in crate) const MAX_SCENE_EMOTE_POSES: usize = 4;
+const POSE_PARAMETER_BYTES: usize = 32;
+
+#[derive(Clone, Copy)]
 pub(super) struct NativePose<'a> {
     pub(super) buffer: &'a wgpu::Buffer,
     pub(super) size: [u32; 2],
@@ -431,8 +473,19 @@ fn overwrites_destination(operation: &Draw<'_>, opaque: bool) -> bool {
 }
 
 pub(super) fn starts_with_full_copy(size: [u32; 2], draws: &[RasterJob<'_>]) -> bool {
-    draws.first().is_some_and(|draw| draw.rect.origin == [0; 2] && draw.rect.size == size
-        && matches!(draw.operation, Draw::Copy { .. }))
+    let Some(draw) = draws.first().filter(|draw| draw.rect.origin == [0; 2] && draw.rect.size == size)
+        else { return false; };
+    let source_origin = match draw.operation {
+        Draw::Copy { .. } => return true,
+        Draw::PlaneSpan { source_origin, opacity: 255, blend: cs2_renderer::BlendMode::SourceOver }
+        | Draw::ImageSpan { source_origin, opacity: 255 } => source_origin,
+        _ => return false,
+    };
+    draw.source.is_some_and(|source| {
+        let source_size = [source.width(), source.height()];
+        (0..2).all(|axis| source_origin[axis].checked_add(size[axis])
+            .is_some_and(|end| end <= source_size[axis])) && !source.has_alpha()
+    })
 }
 
 fn overwrite_run_length(overwrites: impl IntoIterator<Item = bool>) -> usize {
@@ -470,19 +523,23 @@ fn pose_region(size: [u32; 2], source_size: [u32; 2], origin: [i32; 2], blend: u
 /// Complete preflight precedes texture allocation, uploads and encoder writes.
 /// Every job either belongs to this ordered pass sequence or the whole group
 /// stays with the existing compute backend, including virtual canvas atlases.
+#[cfg(test)]
 pub(super) fn plan(size: [u32; 2], draws: &[RasterJob<'_>], max_texture: u32,
-    max_arguments: u64) -> Option<Vec<u8>> {
-    plan_with_source(size, draws, max_texture, max_arguments, None)
+    max_arguments: u64) -> Option<NativePlan> {
+    plan_with_source(size, draws, max_texture, max_arguments, NATIVE_ARGS_ALIGNMENT, None)
 }
 
-fn plan_with_source(size: [u32; 2], draws: &[RasterJob<'_>], max_texture: u32,
-    max_arguments: u64, source_size: Option<[u32; 2]>) -> Option<Vec<u8>> {
+pub(super) fn plan_with_source(size: [u32; 2], draws: &[RasterJob<'_>], max_texture: u32,
+    max_arguments: u64, alignment: u64, source_size: Option<[u32; 2]>) -> Option<NativePlan> {
     if size.contains(&0) || size.into_iter().any(|axis| axis > max_texture)
         || draws.is_empty() { return None; }
-    let bytes = (draws.len() as u64).checked_mul(ARGS_BYTES)?;
+    let alignment = alignment.max(NATIVE_ARGS_ALIGNMENT);
+    let bytes = (draws.len() as u64).checked_mul(alignment)?;
     if bytes > max_arguments || bytes > usize::MAX as u64 { return None; }
-    let mut parameters = vec![0; bytes as usize];
-    for (index, draw) in draws.iter().enumerate() {
+    let mut parameters = Vec::with_capacity(bytes as usize);
+    let mut ranges = Vec::with_capacity(draws.len());
+    let mut record = [0; MAX_RASTER_RECORD_BYTES as usize - 4];
+    for draw in draws {
         if draw.atlas.is_some() || draw.rect.size.contains(&0)
             || (0..2).any(|axis| draw.rect.origin[axis].checked_add(draw.rect.size[axis])
                 .is_none_or(|end| end > size[axis]))
@@ -495,16 +552,23 @@ fn plan_with_source(size: [u32; 2], draws: &[RasterJob<'_>], max_texture: u32,
         if let Draw::PlaneTriangles { vertices, .. } = draw.operation
             && vertices.iter().flatten().flatten().any(|v| !v.is_finite())
         { return None; }
-        let start = index * ARGS_BYTES as usize;
-        let mut args = RasterArgs::new(&mut parameters[start..start + ARGS_BYTES as usize - 4]);
+        let mut args = RasterArgs::new(&mut record);
         let dimensions = source_size.unwrap_or_else(|| draw.source.map_or([0; 2], |frame| [frame.width(), frame.height()]));
         args.extend([0, 0, size[0], 0, draw.operation.code() as u32,
             draw.rect.origin[0], draw.rect.origin[1], draw.rect.size[0], draw.rect.size[1],
             dimensions[0], dimensions[1]]);
         draw.operation.append_args(&mut args);
         if args.overflow { return None; }
+        let used = args.words * 4;
+        let offset = parameters.len() as u64;
+        let size = (used as u64).div_ceil(alignment) * alignment;
+        let end = offset.checked_add(size)?;
+        if end > max_arguments || end > usize::MAX as u64 { return None; }
+        ranges.push(ArgumentRange { offset, size });
+        parameters.extend_from_slice(&record[..used]);
+        parameters.resize(end as usize, 0);
     }
-    Some(parameters)
+    Some(NativePlan { parameters, ranges })
 }
 
 fn texture(device: &wgpu::Device, size: [u32; 2], render: bool) -> wgpu::Texture {
@@ -543,7 +607,7 @@ impl NativeRaster {
     pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue, failed: Arc<AtomicBool>) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("CS2 ordered native texture raster"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("gpu_native_raster.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(SHADER_SOURCE.into()),
         });
         let pipeline = |entry: &str| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("CS2 native ordered RenderPass"), layout: None,
@@ -594,9 +658,9 @@ impl NativeRaster {
             module: &shader, entry_point: Some("pack_frame"),
             compilation_options: Default::default(), cache: None,
         });
-        let arguments = super::buffer(device, ARGS_BYTES, super::UPLOAD);
+        let arguments = super::buffer(device, NATIVE_ARGS_ALIGNMENT, super::UPLOAD);
         let vertices = super::buffer(device, 24 * 3, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST);
-        let pose_parameters = super::buffer(device, 64,
+        let pose_parameters = super::buffer(device, (MAX_SCENE_EMOTE_POSES * POSE_PARAMETER_BYTES) as u64,
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
         let scene_parameters = super::buffer(device, 32,
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
@@ -614,10 +678,14 @@ impl NativeRaster {
             hardware_geometry, vertices, scene_vertices, scene_parameters, pose_parameters,
             arguments, targets: LeasePool::default(), empty,
             sources: VecDeque::new(), source_bytes: 0, source_layers: SourceLayers::default(),
+            source_budget: SOURCE_BYTES, target_budget: None,
             span_bindings: HashMap::new(), ordered_bindings: HashMap::new() }
     }
 
     pub(super) fn trim(&mut self) {
+        #[cfg(target_os = "android")]
+        self.commands.trim_uploads();
+        #[cfg(not(target_os = "android"))]
         self.commands.flush();
         self.sources.clear();
         self.source_bytes = 0;
@@ -627,18 +695,29 @@ impl NativeRaster {
         self.targets.clear();
     }
 
+    #[cfg(target_os = "android")]
+    pub(super) fn set_cache_budget(&mut self, source_bytes: usize, target_bytes: usize, severe: bool) {
+        let source_budget = source_bytes.min(SOURCE_BYTES);
+        let target_budget = (target_bytes as u64).min(TARGET_BYTES);
+        if severe || source_budget < self.source_budget
+            || target_budget < self.target_budget.unwrap_or(TARGET_BYTES)
+        {
+            self.trim();
+        }
+        self.source_budget = source_budget;
+        self.target_budget = Some(target_budget);
+    }
+
     pub(super) fn hardware_geometry_enabled(&self) -> bool { self.hardware_geometry }
 
     fn ordered_binding(&mut self, device: &wgpu::Device, source: &wgpu::TextureView,
-        mask: &wgpu::TextureView, previous: &wgpu::TextureView, index: usize, triangles: bool) -> wgpu::BindGroup {
+        mask: &wgpu::TextureView, previous: &wgpu::TextureView, range: ArgumentRange, triangles: bool) -> wgpu::BindGroup {
         let key = OrderedBindingKey { arguments: self.arguments.clone(), source: source.clone(),
-            previous: previous.clone(), mask: mask.clone(), offset: index as u64 * ARGS_BYTES, triangles };
+            previous: previous.clone(), mask: mask.clone(), range, triangles };
         if let Some(binding) = self.ordered_bindings.get(&key) { return binding.clone(); }
         let mut entries = vec![
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(source) },
-            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                buffer: &self.arguments, offset: key.offset, size: std::num::NonZeroU64::new(ARGS_BYTES),
-            }) },
+            wgpu::BindGroupEntry { binding: 2, resource: range.binding(&self.arguments) },
             wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(previous) },
         ];
         let pipeline = if triangles { &self.triangles } else { &self.draw };
@@ -658,13 +737,6 @@ impl NativeRaster {
             self.ordered_bindings.insert(key, binding.clone());
         }
         binding
-    }
-
-    pub(super) fn supports(&self, device: &wgpu::Device, size: [u32; 2], draws: &[RasterJob<'_>],
-        source: Option<&NativeFrame>) -> bool {
-        let limits = device.limits();
-        plan_with_source(size, draws, limits.max_texture_dimension_2d,
-            u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size), source.map(NativeFrame::size)).is_some()
     }
 
     /// Hardware coverage and interpolation replace CPU tile bins. Disjoint
@@ -688,7 +760,7 @@ impl NativeRaster {
         if let Some(previous) = destination {
             repair(encoder, previous.texture(), &targets[0].texture, RasterRect { origin: [0; 2], size });
         } else {
-            let mut parameters = [0; ARGS_BYTES as usize];
+            let mut parameters = [0; NATIVE_ARGS_ALIGNMENT as usize];
             parameters[4..8].copy_from_slice(&size[1].to_le_bytes());
             parameters[8..12].copy_from_slice(&size[0].to_le_bytes());
             self.commands.upload(encoder, &self.arguments, &parameters);
@@ -697,7 +769,7 @@ impl NativeRaster {
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: packed.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &self.arguments, offset: 0, size: std::num::NonZeroU64::new(ARGS_BYTES),
+                        buffer: &self.arguments, offset: 0, size: std::num::NonZeroU64::new(NATIVE_ARGS_ALIGNMENT),
                     }) },
                 ],
             });
@@ -755,7 +827,10 @@ impl NativeRaster {
         // Eight slots cover two encoding targets plus the canvases and
         // presenter leases at high resolution. The byte waterline reduces
         // spare retention, never below this concurrent working set.
-        let limit = (TARGET_BYTES / bytes.max(1)).clamp(8, TARGET_SLOTS as u64) as usize;
+        let limit = match self.target_budget {
+            Some(budget) => (budget / bytes.max(1)).clamp(2, TARGET_SLOTS as u64) as usize,
+            None => (TARGET_BYTES / bytes.max(1)).clamp(8, TARGET_SLOTS as u64) as usize,
+        };
         self.targets.acquire(limit, |target| target.size == size, || {
             let image = texture(device, size, true);
             let view = image.create_view(&Default::default());
@@ -764,6 +839,11 @@ impl NativeRaster {
             });
             NativeTexture { size, texture: image, view, srgb }
         })
+    }
+
+    fn evict_source_bindings(&mut self, view: &wgpu::TextureView) {
+        self.span_bindings.retain(|key, _| &key.source != view);
+        self.ordered_bindings.retain(|key, _| &key.source != view && &key.mask != view);
     }
 
     fn source(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder,
@@ -798,7 +878,7 @@ impl NativeRaster {
                 return (source.view.clone(), source.opaque, Some(source.layer.clone()));
         }
         let (layer, region) = if let Some((index, region)) = patch {
-                let layer = self.source_layers.acquire(device, size);
+                let layer = self.source_layers.acquire(device, size, self.source_budget);
                 let old = &self.sources[index].layer;
                 crate::perf_detail::gpu_command(crate::perf_detail::GpuCommand::TextureCopyBytes,
                     u64::from(size[0]) * u64::from(size[1]) * 4);
@@ -809,7 +889,7 @@ impl NativeRaster {
                 }, wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 });
                 (layer, region)
         } else {
-            (self.source_layers.acquire(device, size), cs2_renderer::Rect {
+            (self.source_layers.acquire(device, size, self.source_budget), cs2_renderer::Rect {
                 x: 0, y: 0, width: size[0], height: size[1] })
         };
         // Encode the patch after the old-to-new copy. queue.write_texture
@@ -820,21 +900,17 @@ impl NativeRaster {
         // Reuse the renderer's immutable opacity metadata/cache; never scan
         // the full image again on every native dispatcher entry.
         let opaque = !frame.has_alpha();
-        if bytes <= SOURCE_BYTES {
-            let mut replaced = false;
-            self.sources.retain(|source| {
-                let keep = !asset.as_ref().zip(source.asset.as_ref())
-                    .is_some_and(|((key, _), (old, _))| key == old);
-                if !keep { self.source_bytes -= source.bytes; replaced = true; }
-                keep
-            });
-            if replaced { self.span_bindings.clear(); self.ordered_bindings.clear(); }
-            while self.source_bytes + bytes > SOURCE_BYTES || self.sources.len() >= SOURCE_ENTRIES {
-                // Cached bindings own texture handles too; evict them with
-                // sources so the source budget remains a real memory bound.
-                self.span_bindings.clear();
-                self.ordered_bindings.clear();
-                self.source_bytes -= self.sources.pop_front().unwrap().bytes;
+        if bytes <= self.source_budget {
+            if let Some(index) = asset.as_ref().and_then(|(key, _)| {
+                self.sources.iter().position(|source| source.asset.as_ref().is_some_and(|(old, _)| old == key))
+            }) && let Some(previous) = self.sources.remove(index) {
+                self.source_bytes -= previous.bytes;
+                self.evict_source_bindings(&previous.view);
+            }
+            while self.source_bytes + bytes > self.source_budget || self.sources.len() >= SOURCE_ENTRIES {
+                let Some(previous) = self.sources.pop_front() else { break; };
+                self.source_bytes -= previous.bytes;
+                self.evict_source_bindings(&previous.view);
             }
             self.source_bytes += bytes;
             self.sources.push_back(Source { identity: frame.pixel_identity(), asset, size, bytes,
@@ -849,7 +925,7 @@ impl NativeRaster {
     pub(super) fn seed_packed(&mut self, device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder, size: [u32; 2], packed: &wgpu::Buffer) -> NativeFrame {
         let output = self.target(device, size);
-        let mut parameters = [0; ARGS_BYTES as usize];
+        let mut parameters = [0; NATIVE_ARGS_ALIGNMENT as usize];
         parameters[4..8].copy_from_slice(&size[1].to_le_bytes());
         parameters[8..12].copy_from_slice(&size[0].to_le_bytes());
         self.commands.upload(encoder, &self.arguments, &parameters);
@@ -858,7 +934,7 @@ impl NativeRaster {
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: packed.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &self.arguments, offset: 0, size: std::num::NonZeroU64::new(ARGS_BYTES),
+                    buffer: &self.arguments, offset: 0, size: std::num::NonZeroU64::new(NATIVE_ARGS_ALIGNMENT),
                 }) },
             ],
         });
@@ -867,13 +943,11 @@ impl NativeRaster {
         NativeFrame { texture: output, pack: self.pack.clone(), source_leases: Vec::new() }
     }
 
-    pub(super) fn try_encode_with_source(&mut self, device: &wgpu::Device, _queue: &wgpu::Queue,
+    pub(super) fn try_encode_with_source(&mut self, device: &wgpu::Device, limits: &wgpu::Limits,
         encoder: &mut wgpu::CommandEncoder, size: [u32; 2], packed: &wgpu::Buffer,
-        destination: Option<&NativeFrame>, draws: &[RasterJob<'_>], source: Option<&NativeFrame>) -> Option<NativeFrame> {
-        let limits = device.limits();
-        let Some(mut parameters) = plan_with_source(size, draws, limits.max_texture_dimension_2d,
-            u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size), source.map(NativeFrame::size))
-        else { return None; };
+        destination: Option<&NativeFrame>, draws: &[RasterJob<'_>], source: Option<&NativeFrame>,
+        plan: NativePlan) -> Option<NativeFrame> {
+        let NativePlan { mut parameters, ranges: argument_ranges } = plan;
         let output_bytes = u64::from(size[0]) * u64::from(size[1]) * 4;
         if output_bytes > packed.size() || output_bytes > u64::from(limits.max_storage_buffer_binding_size)
             || size.into_iter().any(|axis| axis.div_ceil(8) > limits.max_compute_workgroups_per_dimension)
@@ -882,10 +956,10 @@ impl NativeRaster {
         let mut ranges = Vec::with_capacity(draws.len());
         for (index, draw) in draws.iter().enumerate() {
             // output_rect.y is otherwise unused by the texture backend.
-            let start = index * ARGS_BYTES as usize;
+            let start = argument_ranges[index].offset as usize;
             parameters[start + 4..start + 8].copy_from_slice(&size[1].to_le_bytes());
             if self.accelerated_sampling && matches!(draw.operation, Draw::ListAffine { .. }) {
-                parameters[start + ARGS_BYTES as usize - 8] = 1;
+                parameters[start + ACCELERATED_SAMPLING_OFFSET] = 1;
             }
             let range = if self.hardware_geometry
                 && let Draw::PlaneTriangles { vertices, source_origin, .. } = draw.operation
@@ -917,10 +991,7 @@ impl NativeRaster {
         self.commands.upload(encoder, &self.arguments, &parameters);
         let targets = [self.target(device, size), self.target(device, size)];
         let arguments = self.arguments.clone();
-        let params = |index: usize| wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-            buffer: &arguments, offset: index as u64 * ARGS_BYTES,
-            size: std::num::NonZeroU64::new(ARGS_BYTES),
-        });
+        let params = |index: usize| argument_ranges[index].binding(&arguments);
         // A first full Copy writes every pixel, including alpha, before any
         // destination-dependent operation. Preserve no replaced canvas data.
         if !starts_with_full_copy(size, draws) {
@@ -959,7 +1030,7 @@ impl NativeRaster {
                 let mut bindings = Vec::with_capacity(end - index);
                 for next in index..end {
                     let key = SpanBindingKey { arguments: arguments.clone(),
-                        source: inputs[next].0.clone(), offset: next as u64 * ARGS_BYTES };
+                        source: inputs[next].0.clone(), range: argument_ranges[next] };
                     let binding = if let Some(binding) = self.span_bindings.get(&key) {
                         binding.clone()
                     } else {
@@ -998,7 +1069,7 @@ impl NativeRaster {
                     if region.size.contains(&0) { first = end; continue; }
                     let (current, next, dirty) = sequence.advance(region);
                     repair(encoder, &targets[current].texture, &targets[next].texture, dirty);
-                    let binding = self.ordered_binding(device, source, mask, &targets[current].view, index, true);
+                    let binding = self.ordered_binding(device, source, mask, &targets[current].view, argument_ranges[index], true);
                     render_triangles(encoder, &self.triangles, &binding, &targets[next].view,
                         region, &self.vertices, range.start + first as u32 * 3..range.start + end as u32 * 3);
                     first = end;
@@ -1014,7 +1085,7 @@ impl NativeRaster {
             repair(encoder, &targets[current].texture, &targets[next].texture, dirty);
             let bindings: Vec<_> = (index..end).map(|next| {
                 (self.ordered_binding(device, &inputs[next].0, &inputs[next].1,
-                    &targets[current].view, next, false), draws[next].rect)
+                    &targets[current].view, argument_ranges[next], false), draws[next].rect)
             }).collect();
             render_spans(encoder, &self.draw, &targets[next].view, &bindings);
             index = end;
@@ -1030,28 +1101,30 @@ impl NativeRaster {
         destination: Option<&NativeFrame>, source: &wgpu::Buffer, source_size: [u32; 2],
         origin: [i32; 2], blend: u32) -> Option<NativeFrame> {
         self.try_blend_poses(device, encoder, size, packed, destination,
-            NativePose { buffer: source, size: source_size, origin, blend }, None)
+            &[NativePose { buffer: source, size: source_size, origin, blend }])
     }
 
-    pub(super) fn supports_pose_pair(&self) -> bool {
+    pub(super) fn supports_pose_group(&self) -> bool {
         pose_output() == PoseOutput::Fullscreen
     }
 
     pub(super) fn try_blend_poses(&mut self, device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder, size: [u32; 2], packed: &wgpu::Buffer,
-        destination: Option<&NativeFrame>, first: NativePose<'_>, second: Option<NativePose<'_>>,
+        destination: Option<&NativeFrame>, poses: &[NativePose<'_>],
     ) -> Option<NativeFrame> {
+        let first = poses.first()?;
         let limits = device.limits();
         let bytes = u64::from(size[0]).checked_mul(u64::from(size[1]))?.checked_mul(4)?;
         let storage_limit = u64::from(limits.max_storage_buffer_binding_size);
         let method = pose_output();
-        if size.contains(&0) || second.is_some() && method != PoseOutput::Fullscreen
+        if size.contains(&0) || poses.len() > MAX_SCENE_EMOTE_POSES
+            || poses.len() > 1 && method != PoseOutput::Fullscreen
             || size.into_iter().any(|axis| axis > limits.max_texture_dimension_2d
                 || axis.div_ceil(8) > limits.max_compute_workgroups_per_dimension)
             || bytes > storage_limit || destination.is_none() && bytes > packed.size()
         { return None; }
-        let mut parameters = [0; 64];
-        for (pose, parameter) in std::iter::once(&first).chain(second.as_ref()).zip(parameters.chunks_exact_mut(32)) {
+        let mut parameters = [0; MAX_SCENE_EMOTE_POSES * POSE_PARAMETER_BYTES];
+        for (pose, parameter) in poses.iter().zip(parameters.chunks_exact_mut(POSE_PARAMETER_BYTES)) {
             let source_bytes = u64::from(pose.size[0]).checked_mul(u64::from(pose.size[1]))?.checked_mul(4)?;
             if source_bytes == 0 || source_bytes > pose.buffer.size() || pose.buffer.size() > storage_limit
                 || pose.blend > 9 { return None; }
@@ -1069,13 +1142,16 @@ impl NativeRaster {
         };
         let output = self.target(device, size);
         self.commands.upload(encoder, &self.pose_parameters, &parameters);
+        let pose_buffer = |index: usize| poses.get(index).unwrap_or(first).buffer.as_entire_binding();
         let binding = crate::gpu_raster::profiled_bind_group(&device, &wgpu::BindGroupDescriptor {
             label: Some("CS2 native E-mote final texture composition"), layout: &self.pose.get_bind_group_layout(0),
             entries: &[
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(previous.view()) },
-                wgpu::BindGroupEntry { binding: 7, resource: first.buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: pose_buffer(0) },
                 wgpu::BindGroupEntry { binding: 8, resource: self.pose_parameters.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 10, resource: second.as_ref().map_or(first.buffer, |pose| pose.buffer).as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 10, resource: pose_buffer(1) },
+                wgpu::BindGroupEntry { binding: 11, resource: pose_buffer(2) },
+                wgpu::BindGroupEntry { binding: 12, resource: pose_buffer(3) },
             ],
         });
         if method == PoseOutput::Fullscreen {
@@ -1252,7 +1328,7 @@ mod tests {
 
     #[test]
     fn native_shader_validates_without_a_device() {
-        let source = include_str!("gpu_native_raster.wgsl");
+        let source = SHADER_SOURCE;
         let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|error| panic!("{}", error.emit_to_string(source)));
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
             .validate(&module).unwrap();
@@ -1267,13 +1343,20 @@ mod tests {
         let ordinary = RasterJob { rect: RasterRect { origin: [1, 1], size: [3, 2] },
             source: Some(&frame), atlas: None,
             operation: Draw::PlaneSpan { source_origin: [0; 2], opacity: 255, blend: BlendMode::SourceOver } };
-        assert!(plan([7, 5], &[ordinary], 64, ARGS_BYTES).is_some());
-        assert!(plan([7, 5], &[ordinary, RasterJob { atlas: Some(None), ..ordinary }], 64, ARGS_BYTES * 2).is_none());
-        assert!(plan([7, 5], &[ordinary, ordinary], 64, ARGS_BYTES).is_none());
+        let compact = plan([7, 5], &[ordinary], 64, NATIVE_ARGS_ALIGNMENT).unwrap();
+        assert_eq!(compact.parameters.len() as u64, NATIVE_ARGS_ALIGNMENT);
+        assert!(plan([7, 5], &[ordinary, RasterJob { atlas: Some(None), ..ordinary }], 64, MAX_RASTER_RECORD_BYTES * 2).is_none());
+        assert!(plan([7, 5], &[ordinary, ordinary], 64, NATIVE_ARGS_ALIGNMENT).is_none());
+        let taps = vec![([0, 0], 255); 30];
+        let extended = RasterJob { operation: Draw::EffectSpans { taps: &taps }, ..ordinary };
+        let mixed = plan([7, 5], &[ordinary, extended, ordinary], 64, MAX_RASTER_RECORD_BYTES).unwrap();
+        assert_eq!(mixed.ranges[1].offset, NATIVE_ARGS_ALIGNMENT);
+        assert_eq!(mixed.ranges[1].size, NATIVE_ARGS_ALIGNMENT * 2);
+        assert_eq!(mixed.ranges[2].offset, NATIVE_ARGS_ALIGNMENT * 3);
         let taps = vec![([0, 0], 255); 1024];
-        assert!(plan([7, 5], &[RasterJob { operation: Draw::EffectSpans { taps: &taps }, ..ordinary }], 64, ARGS_BYTES).is_none());
-        assert!(plan([2, 2], &[ordinary], 64, ARGS_BYTES).is_none());
-        assert!(plan([7, 5], &[RasterJob { rect: RasterRect { origin: [u32::MAX, 0], size: [2, 1] }, ..ordinary }], 64, ARGS_BYTES).is_none());
+        assert!(plan([7, 5], &[RasterJob { operation: Draw::EffectSpans { taps: &taps }, ..ordinary }], 64, MAX_RASTER_RECORD_BYTES).is_none());
+        assert!(plan([2, 2], &[ordinary], 64, MAX_RASTER_RECORD_BYTES).is_none());
+        assert!(plan([7, 5], &[RasterJob { rect: RasterRect { origin: [u32::MAX, 0], size: [2, 1] }, ..ordinary }], 64, MAX_RASTER_RECORD_BYTES).is_none());
     }
 
     #[test]
@@ -1530,21 +1613,24 @@ mod tests {
         let seed = commands.record(|encoder| Some(raster.native.seed_packed(&raster.device, encoder, size, &raster.target))).unwrap();
 
         let pose_size = [6, 4];
-        let positions = [[-1, 2], [3, 3]];
-        let modes = [BlendMode::SourceOver, BlendMode::ListAlphaFromAlpha];
-        let colors = [Color::rgba(211, 37, 129, 191), Color::rgba(23, 73, 251, 157)];
-        let buffers: [_; 2] = std::array::from_fn(|index| {
+        let positions = [[-1, 2], [3, 3], [1, -2], [4, 1]];
+        let modes = [BlendMode::SourceOver, BlendMode::ListAlphaFromAlpha,
+            BlendMode::AddSource, BlendMode::SourceOver];
+        let colors = [Color::rgba(211, 37, 129, 191), Color::rgba(23, 73, 251, 157),
+            Color::rgba(31, 177, 15, 127), Color::rgba(57, 203, 99, 85)];
+        let buffers: [_; MAX_SCENE_EMOTE_POSES] = std::array::from_fn(|index| {
             let Color { r, g, b, a } = colors[index];
             let pixels = [r, g, b, a].repeat((pose_size[0] * pose_size[1]) as usize);
             let allocation = Arc::new(buffer(&raster.device, pixels.len() as u64, TARGET));
             raster.queue.write_buffer(&allocation, 0, &pixels);
             allocation
         });
-        let pose = |index: usize| NativePose { buffer: &buffers[index], size: pose_size,
-            origin: positions[index], blend: blend_code(modes[index]) };
+        let poses: [_; MAX_SCENE_EMOTE_POSES] = std::array::from_fn(|index| NativePose {
+            buffer: &buffers[index], size: pose_size, origin: positions[index], blend: blend_code(modes[index]),
+        });
         let (output, details) = crate::perf_detail::HostPerfDetails::capture(false, || {
             commands.record_with_buffers(&buffers, |encoder| raster.native.try_blend_poses(&raster.device,
-                encoder, size, &raster.target, Some(&seed), pose(0), Some(pose(1))))
+                encoder, size, &raster.target, Some(&seed), &poses))
         });
         let rows = details.rows(0, 0, 0);
         assert!(rows.contains("render_passes=1 ") && rows.contains("texture_copy_bytes=0 "), "{rows}");
@@ -1601,7 +1687,7 @@ mod tests {
             assert!(rows.contains("seeds=0 ") && rows.contains("render_passes=1 "),
                 "full Copy must skip the old-canvas seed and draw in one pass: {rows}");
             let upload = if index == 0 { 128 * 64 * 4 } else { 256 * 4 };
-            assert!(rows.contains(&format!("belt_bytes={} ", ARGS_BYTES + upload)),
+            assert!(rows.contains(&format!("belt_bytes={} ", NATIVE_ARGS_ALIGNMENT + upload)),
                 "only draw arguments and source pixels may upload; no old canvas seed: {rows}");
             assert!(rows.contains(&format!("texture_copy_bytes={} ", if index == 1 { 128 * 64 * 4 } else { 0 })),
                 "only the pending source patch may copy, never the replaced destination: {rows}");

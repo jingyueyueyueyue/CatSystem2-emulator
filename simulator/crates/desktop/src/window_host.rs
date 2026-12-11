@@ -12,6 +12,7 @@ fn open_window_player(path: &Path) -> Result<HeadlessPlayer> {
     player.set_host_input_update_rate(60);
     player.set_host_iteration_work_budget(Some(std::time::Duration::from_millis(4)));
     player.enable_host_async_images();
+    player.enable_host_async_saves();
     player.enable_host_emote_pose_jobs();
     player.configure_host_scene_render_jobs()?;
     player.load_startup()?;
@@ -633,7 +634,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     }
 }
 
-#[cfg(all(windows, feature = "gpu"))]
+#[cfg(windows)]
 pub fn run_windowed(path: impl AsRef<Path>) -> Result<()> {
     use std::time::Instant;
     use winit::application::ApplicationHandler;
@@ -719,6 +720,7 @@ pub fn run_windowed(path: impl AsRef<Path>) -> Result<()> {
             }
             if is_fullscreen_toggle(&event) {
                 self.fullscreen = !self.fullscreen;
+                if let Some(presenter) = &self.presenter { presenter.discard_pending(); }
                 window.set_fullscreen(if self.fullscreen {
                     Some(winit::window::Fullscreen::Borderless(None))
                 } else {
@@ -743,207 +745,7 @@ pub fn run_windowed(path: impl AsRef<Path>) -> Result<()> {
             match event {
                 WindowEvent::CloseRequested => event_loop.exit(),
                 WindowEvent::Focused(_) => {
-                    self.pacer.reset(Instant::now());
-                    window.request_redraw();
-                }
-                WindowEvent::Resized(_) => {
                     if let Some(presenter) = &self.presenter { presenter.discard_pending(); }
-                    window.request_redraw();
-                }
-                WindowEvent::RedrawRequested => {
-                    if size.width == 0 || size.height == 0 { return; }
-                    if Instant::now() < self.pacer.next { return; }
-                    if let Some(player) = self.player.as_mut() {
-                        let completed = match advance_window_frame(player, window, &mut self.diagnostics) {
-                            Ok(true) => { self.pacer.completed(Instant::now()); true }
-                            Ok(false) => { self.pacer.retry(Instant::now(),
-                                player.frame_in_progress(), player.host_frame_retry_delay_ms()); false }
-                            Err(error) => {
-                                self.error = Some(format!("{error:#}"));
-                                event_loop.exit();
-                                return;
-                            }
-                        };
-                        if player.quit_requested() {
-                            event_loop.exit();
-                            return;
-                        }
-                        let presentation = (|| -> Result<()> {
-                            apply_window_control_requests(player, window, &mut self.fullscreen)?;
-                            apply_window_pointer_request(player, window, &mut self.input, event_loop)?;
-                            if let Some(presenter) = &self.presenter && completed && !player.fast_forward_preview_skipped() {
-                                presenter.publish(window_media::prepare(player))?;
-                            }
-                            Ok(())
-                        })();
-                        if let Err(error) = presentation {
-                            self.error = Some(format!("present frame: {error:#}"));
-                            event_loop.exit();
-                            return;
-                        }
-                        update_window_title(window, player, &mut self.applied_title);
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-            if let Some(presenter) = &self.presenter && let Err(error) = presenter.check() {
-                self.error = Some(format!("present frame: {error:#}"));
-                event_loop.exit();
-                return;
-            }
-            event_loop.set_control_flow(ControlFlow::WaitUntil(self.pacer.next));
-            if let Some(window) = self.window.as_ref() {
-                if Instant::now() >= self.pacer.next {
-                    let size = window.inner_size();
-                    if size.width == 0 || size.height == 0 {
-                        self.pacer.suspend(Instant::now());
-                    } else { window.request_redraw(); }
-                }
-            }
-        }
-    }
-
-    let event_loop = input_history_native::event_loop()?;
-    let mut app = WindowApp {
-        player: None,
-        path: path.as_ref().to_path_buf(),
-        window: None,
-        presenter: None,
-        input: WindowInputState::default(),
-        pacer: window_media::WindowPacer::default(),
-        diagnostics: WindowDiagnostics::default(),
-        applied_title: String::new(),
-        fullscreen: false,
-        error: None,
-    };
-    event_loop
-        .run_app(&mut app)
-        .context("run Windows event loop")?;
-    if let Some(error) = app.error {
-        bail!("{error}");
-    }
-    if let Some(player) = app.player.as_mut()
-        && let Err(error) = player.persist_host_configuration()
-    {
-        eprintln!("save configuration on window close: {error:#}");
-    }
-    Ok(())
-}
-
-#[cfg(all(windows, not(feature = "gpu")))]
-pub fn run_windowed(path: impl AsRef<Path>) -> Result<()> {
-    use std::time::Instant;
-    use winit::application::ApplicationHandler;
-    use winit::event::WindowEvent;
-    use winit::event_loop::{ActiveEventLoop, ControlFlow};
-    use winit::window::{Window, WindowAttributes};
-
-    struct WindowApp {
-        player: Option<HeadlessPlayer>,
-        path: PathBuf,
-        presenter: Option<window_media::WindowPresenter>,
-        window: Option<Arc<Window>>,
-        input: WindowInputState,
-        pacer: window_media::WindowPacer,
-        diagnostics: WindowDiagnostics,
-        applied_title: String,
-        fullscreen: bool,
-        error: Option<String>,
-    }
-
-    impl ApplicationHandler for WindowApp {
-        fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-            if self.window.is_some() {
-                return;
-            }
-            let player = match open_window_player(&self.path) {
-                Ok(player) => player,
-                Err(error) => {
-                    self.error = Some(format!("{error:#}"));
-                    event_loop.exit();
-                    return;
-                }
-            };
-            let [width, height] = player.logical_size();
-            let title = match player.language_window_title() {
-                Ok(title) => title.unwrap_or_else(|| "CatSystem2 Simulator".into()),
-                Err(error) => {
-                    self.error = Some(format!("resolve window title: {error:#}"));
-                    event_loop.exit();
-                    return;
-                }
-            };
-            let attributes = WindowAttributes::default()
-                .with_title(title)
-                .with_inner_size(winit::dpi::LogicalSize::new(f64::from(width), f64::from(height)));
-            match event_loop.create_window(attributes) {
-                Ok(window) => {
-                    let window = Arc::new(window);
-                    let mut renderer = window_renderer::WindowRenderer::new(window.clone());
-                    let presenter = match window_media::WindowPresenter::start(move |frame| renderer.draw(frame)) {
-                        Ok(presenter) => presenter,
-                        Err(error) => {
-                            self.error = Some(format!("{error:#}"));
-                            event_loop.exit();
-                            return;
-                        }
-                    };
-                    window.set_ime_allowed(true);
-                    self.presenter = Some(presenter);
-                    self.window = Some(window);
-                    self.player = Some(player);
-                }
-                Err(error) => {
-                    self.error = Some(format!("create window: {error}"));
-                    event_loop.exit();
-                }
-            }
-        }
-
-        fn window_event(
-            &mut self,
-            event_loop: &ActiveEventLoop,
-            _window_id: winit::window::WindowId,
-            event: WindowEvent,
-        ) {
-            let Some(window) = self.window.as_ref() else {
-                return;
-            };
-            let size = window.inner_size();
-            if self.input.ime_enabled {
-                if let WindowEvent::CursorMoved { position, .. } = &event {
-                    window.set_ime_cursor_area(*position, winit::dpi::PhysicalSize::new(1u32, 24u32));
-                }
-            }
-            if is_fullscreen_toggle(&event) {
-                self.fullscreen = !self.fullscreen;
-                window.set_fullscreen(if self.fullscreen {
-                    Some(winit::window::Fullscreen::Borderless(None))
-                } else {
-                    None
-                });
-                if let Some(player) = self.player.as_mut() {
-                    player.set_host_windowed_mode(u32::from(!self.fullscreen));
-                }
-                return;
-            }
-            if let Some(player) = self.player.as_mut() {
-                match handle_window_input(&mut self.input, player, &event, size.width, size.height) {
-                    Ok(true) => { event_loop.exit(); return; }
-                    Err(error) => {
-                        self.error = Some(format!("window input: {error:#}"));
-                        event_loop.exit();
-                        return;
-                    }
-                    Ok(false) => {}
-                }
-            }
-            match event {
-                WindowEvent::CloseRequested => event_loop.exit(),
-                WindowEvent::Focused(_) => {
                     self.pacer.reset(Instant::now());
                     window.request_redraw();
                 }

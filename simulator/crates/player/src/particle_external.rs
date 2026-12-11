@@ -12,7 +12,7 @@ pub(super) const CAMPANELLA_SHA: &str =
 pub(super) struct ParticleExternalStore {
     legacy_kc_view: bool,
     objects: BTreeMap<u32, ExternalParticle>,
-    pub canvases: BTreeMap<u32, super::particle_canvas::ParticleCanvas>,
+    pub canvases: BTreeMap<u32, super::campanella_canvas::ParticleCanvas>,
     binding: Option<(u32, [f32; 2])>,
 }
 
@@ -65,7 +65,7 @@ impl ParticleExternalStore {
     }
 
     pub(crate) fn capture_draw(&self, target: u32, size: [u32; 2],
-        particles: &BTreeMap<u32, super::ParticleObjectState>) -> anyhow::Result<Option<crate::particle_canvas::ModelDrawSnapshot>> {
+        particles: &BTreeMap<u32, super::ParticleObjectState>) -> anyhow::Result<Option<crate::campanella_canvas::ModelDrawSnapshot>> {
         let Some(canvas) = self.canvases.get(&target) else { return Ok(None); };
         Ok(Some(canvas.capture_draw(size, &self.objects, particles, target, None)?))
     }

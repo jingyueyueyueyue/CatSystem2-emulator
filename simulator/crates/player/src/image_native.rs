@@ -166,29 +166,7 @@ impl LoggingHost<'_> {
                 }
                 Ok(NativeReturn::Continue)
             }
-            364 => {
-                let raw = read_u32(arguments, 0)?;
-                if raw == 0 {
-                    // The native skips even the frame argument on this path.
-                    return Ok(NativeReturn::Value(0));
-                }
-                let id = read_u32(arguments, 4)?;
-                let bytes = self.data_services.ordinary.raw_image(raw)?;
-                // The raw-data decoder shares actual format handling with
-                // the manager, without reading or mutating its cache state.
-                let Some(mut frame) = self.decode_managed_image_frame(&bytes, id)? else {
-                    return Ok(NativeReturn::Value(0));
-                };
-                // 0x59794d..0x597962 converts decoded BGR24 storage to
-                // BGRA32, preserving geometry/attributes and adding FF alpha.
-                if frame.metadata().bit_depth == 24 {
-                    let mut metadata = frame.metadata();
-                    metadata.bit_depth = 32;
-                    frame = frame.with_raw_metadata(metadata);
-                }
-                // Decoded pixels own their storage independently of 365/366.
-                Ok(NativeReturn::Value(self.register_image_wrapper(frame, true)?))
-            }
+            364 => self.raw_image_wrapper364(arguments),
             369 | 376 => {
                 let handle = read_u32(arguments, 0)?;
                 if handle == 0 { return Ok(NativeReturn::Continue); }
@@ -407,7 +385,6 @@ impl LoggingHost<'_> {
     }
 
     fn read_image_header_prefix(&self, name: &[u8]) -> Result<Option<Vec<u8>>> {
-        use std::io::Read;
         use cs2_runtime::resource_router::ResourceMode;
         let name = super::ScriptTextEncoding::Cp932.decode(name);
         let names = self.resources.category_names(b"image", &name)
@@ -416,16 +393,9 @@ impl LoggingHost<'_> {
             if let Some(bytes) = self.data_services.ordinary.cached_resource(&name) {
                 return Ok(Some(bytes[..bytes.len().min(1024)].to_vec()));
             }
-            let Some(found) = self.resources.resolve_mode_utf16(
-                &name.encode_utf16().collect::<Vec<_>>(), ResourceMode::LooseFirst,
-            ).map_err(|_| native_state_error("native 375 image routing failed"))? else { continue; };
-            let candidate = found.value;
-            let mut source = self.resources.open_media_candidate(candidate, 4 * 1024 * 1024 * 1024)
-                .map_err(|_| native_state_error("native 375 image prefix could not be opened"))?;
-            let mut bytes = vec![0; candidate.size.min(1024) as usize];
-            source.read_exact(&mut bytes)
-                .map_err(|_| native_state_error("native 375 image prefix read was truncated"))?;
-            return Ok(Some(bytes));
+            let prefix = self.resources.read_mode_prefix(&name, ResourceMode::LooseFirst, 1024, 4 * 1024 * 1024 * 1024)
+                .map_err(|_| native_state_error("native 375 image prefix could not be read"))?;
+            if prefix.is_some() { return Ok(prefix); }
         }
         Ok(None)
     }

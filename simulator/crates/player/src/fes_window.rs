@@ -321,13 +321,11 @@ fn load_cursor(
             format!("cursor/{stem}.cur"),
             format!("system/cursor/{stem}.cur"),
         ] {
-            let Some(candidate) =
-                resources.resolve_mode_candidate(&path, ResourceMode::LooseFirst)?
+            let Some(bytes) = resources.read_mode_bounded(&path, ResourceMode::LooseFirst, 4 * 1024 * 1024)?
             else {
                 continue;
             };
-            let bytes = resources.read_candidate_bounded(&candidate, 4 * 1024 * 1024)?;
-            if let Some(bytes) = bytes
+            if let Some(bytes) = bytes?
                 && let Ok(cursor) = decode_cursor(&bytes, x, y)
             {
                 return Ok(Some(cursor));

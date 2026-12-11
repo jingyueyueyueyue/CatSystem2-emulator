@@ -1,9 +1,9 @@
 //! Independent movie players attached to PLANE tasks, never to script audio channels.
 use crate::SceneNode;
 use crate::media_process::error;
-use crate::movie::{MovieFrame, MovieFrameSurface, MpegMovieHost};
+use crate::movie::{MovieFrame, MovieFrameSurface, MovieProbeTicket, MpegMovieHost};
 use cs2_renderer::{BlendMode, Rect};
-use cs2_runtime::{MovieHost, MovieLoadResult, MovieRequest, RuntimeResult};
+use cs2_runtime::{RuntimeResult, TaskCommand};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -79,6 +79,17 @@ pub(super) struct PlaneMovie {
     pub player: Box<MpegMovieHost>,
 }
 
+pub(super) struct PendingPlaneLoad {
+    pub owner: u32,
+    pub command: TaskCommand,
+    pub phase: PlaneLoadPhase,
+}
+
+pub(super) enum PlaneLoadPhase {
+    Release(u32),
+    Probe { resource: String, player: Box<MpegMovieHost>, ticket: MovieProbeTicket },
+}
+
 #[derive(Clone)]
 pub(super) struct MoviePresentation {
     pub surface: Arc<MovieFrameSurface>,
@@ -117,6 +128,7 @@ impl MovieDrawSnapshot {
 #[derive(Default)]
 pub(super) struct MoviePlanes {
     pub movies: BTreeMap<u32, PlaneMovie>,
+    pub pending_loads: BTreeMap<u32, PendingPlaneLoad>,
     pub properties: BTreeMap<u32, PlaneProperties>,
     pub cameras: BTreeMap<u32, PlaneCamera>,
     pub presentations: Vec<MoviePresentation>,
@@ -206,6 +218,10 @@ impl MpegMovieHost {
             .find_map(|(&handle, movie)| (movie.target == target).then_some(handle))
     }
 
+    pub(super) fn replacing_plane_movie(&self, handle: u32) -> bool {
+        self.planes.movies.get(&handle).is_some_and(|movie| self.planes.pending_loads.contains_key(&movie.target))
+    }
+
     pub(super) fn release_plane(&mut self, target: u32) -> RuntimeResult<Option<u32>> {
         let Some(handle) = self.plane_target_handle(target) else {
             return Ok(None);
@@ -236,20 +252,13 @@ impl MpegMovieHost {
         Ok(())
     }
 
-    pub(super) fn load_plane(
-        &mut self,
-        handle: u32,
-        target: u32,
-        kind: PlaneMovieKind,
-        resource: String,
-        at: [f32; 3],
-    ) -> RuntimeResult<Option<[f32; 2]>> {
+    pub(super) fn prepare_plane_player(&mut self, target: u32, kind: PlaneMovieKind)
+        -> RuntimeResult<Option<MpegMovieHost>> {
         if self.planes.movies.len() >= 64 {
             return Err(error(
                 "more than 64 simultaneous movie planes are not supported",
             ));
         }
-        self.release_plane(target)?;
         let create = self.planes.properties.entry(target).or_default().create;
         if create != 1 || (kind == PlaneMovieKind::Movie && !self.enabled()) {
             return Ok(None);
@@ -257,14 +266,16 @@ impl MpegMovieHost {
         let mut player = self.fork_movie_player();
         // Video effects intentionally bypass the ordinary movie-disable switch.
         player.set_enabled(true);
-        let metadata = match player.load(MovieRequest {
-            resource,
-            looped: false,
-            muted: false,
-        })? {
-            MovieLoadResult::Ready(metadata) => metadata,
-            MovieLoadResult::Missing | MovieLoadResult::Disabled => return Ok(None),
-        };
+        Ok(Some(player))
+    }
+
+    pub(super) fn install_plane_movie(
+        &mut self, handle: u32, target: u32, kind: PlaneMovieKind, at: [f32; 3],
+        player: Box<MpegMovieHost>, metadata: cs2_formats::MovieMetadata,
+    ) -> RuntimeResult<[f32; 2]> {
+        if self.planes.movies.len() >= 64 || self.plane_target_handle(target).is_some() {
+            return Err(error("movie plane registration no longer has a free slot"));
+        }
         let size = [
             f32::from(
                 metadata
@@ -296,10 +307,10 @@ impl MpegMovieHost {
                 kind,
                 at,
                 size,
-                player: Box::new(player),
+                player,
             },
         );
-        Ok(Some(size))
+        Ok(size)
     }
 
     pub(super) fn reconcile_movie_planes(

@@ -1,15 +1,19 @@
 // RGBA is uploaded in the engine's packed little-endian byte order.
 @group(0) @binding(0) var<storage, read_write> pixels: array<u32>;
 @group(0) @binding(1) var source: texture_2d<u32>;
-// A job occupies 4096 bytes, matching ARGS_BYTES in the Rust dispatcher.
+// The 256-byte header is indexed per dispatch. Variable arrays share a
+// separate buffer across the group.
 struct RasterJob {
     output_rect: vec4u,
-    args: array<u32, 1020>,
+    args: array<u32, 58>,
+    payload_offset: u32,
+    has_atlas: u32,
 }
 @group(0) @binding(2) var<storage, read> jobs: array<RasterJob>;
 @group(0) @binding(3) var canvas_pages: texture_2d_array<u32>;
 @group(0) @binding(4) var<storage, read> page_slots: array<u32>;
 @group(0) @binding(5) var wipe_mask: texture_2d<u32>;
+@group(0) @binding(6) var<storage, read> raster_payload: array<u32>;
 var<private> job: u32;
 
 fn unpack(value: u32) -> vec4u {
@@ -21,7 +25,7 @@ fn pack(value: vec4u) -> u32 {
 }
 
 fn sample_source(point: vec2u) -> vec4u {
-    if jobs[job].args[1019] != 0u {
+    if jobs[job].has_atlas != 0u {
         let page = point / 256u;
         let columns = (jobs[job].args[5] - 1u) / 256u + 1u;
         let slot = page_slots[page.y * columns + page.x];
@@ -29,47 +33,6 @@ fn sample_source(point: vec2u) -> vec4u {
         return textureLoad(canvas_pages, vec2i(point % 256u), i32(slot - 1u), 0);
     }
     return textureLoad(source, vec2i(point), 0);
-}
-
-fn blend_list(dst: vec4u, src: vec4u, opacity: u32) -> vec4u {
-    let a = (((opacity & 65535u) * (src.a + 1u)) >> 8u) & 255u;
-    if a == 255u || dst.a == 0u {
-        return vec4u(src.rgb, a);
-    }
-    if a == 0u {
-        return dst;
-    }
-    if dst.a == 255u {
-        let rgb = vec3i(dst.rgb) + (((vec3i(src.rgb) - vec3i(dst.rgb)) * i32(a)) >> vec3u(8u));
-        return vec4u(vec3u(rgb), 255u);
-    }
-    let overlap = (a * dst.a) >> 8u;
-    let dw = ((256u - a) * dst.a) >> 8u;
-    let sw = (((256u - dst.a) * a) >> 8u) + overlap;
-    let out_alpha = (sw + dw) | 1u;
-    let rgb = ((src.rgb * sw + dst.rgb * dw) * (65536u / out_alpha)) >> vec3u(16u);
-    return vec4u(rgb, out_alpha);
-}
-
-fn blend_canvas(dst: vec4u, src: vec4u, mode: u32) -> vec4u {
-    if mode >= 6u {
-        return vec4u(dst.rgb, ((dst.a + 1u) * (src[mode - 6u] + 1u) - 1u) >> 8u);
-    }
-    if src.a == 0u {
-        return dst;
-    }
-    if mode == 0u {
-        return blend_list(dst, src, 255u);
-    }
-    var product: vec4u;
-    switch mode {
-        case 1u: { product = src * src.a + dst * 255u; }
-        case 2u: { product = src * 255u + dst * (255u - src.a); }
-        case 3u: { product = src * dst; }
-        case 4u: { product = src * (vec4u(255u) - dst); }
-        default: { product = dst * (src + vec4u(255u)); }
-    }
-    return min((product + vec4u(127u)) / vec4u(255u), vec4u(255u));
 }
 
 fn plane_span(dst: vec4u, point: vec2u) -> vec4u {
@@ -91,9 +54,9 @@ struct Vertex {
 
 fn vertex(index: u32) -> Vertex {
     return Vertex(
-        vec2f(bitcast<f32>(jobs[job].args[index]), bitcast<f32>(jobs[job].args[index + 1u])),
-        bitcast<f32>(jobs[job].args[index + 3u]),
-        vec2f(bitcast<f32>(jobs[job].args[index + 4u]), bitcast<f32>(jobs[job].args[index + 5u])),
+        vec2f(bitcast<f32>(raster_payload[index]), bitcast<f32>(raster_payload[index + 1u])),
+        bitcast<f32>(raster_payload[index + 3u]),
+        vec2f(bitcast<f32>(raster_payload[index + 4u]), bitcast<f32>(raster_payload[index + 5u])),
     );
 }
 
@@ -112,7 +75,7 @@ fn plane_triangles(dst: vec4u, point: vec2f) -> vec4u {
     let tint = argb.bgra;
     var result = dst;
     for (var triangle = 0u; triangle < jobs[job].args[9]; triangle += 1u) {
-        let offset = 12u + triangle * 18u;
+        let offset = jobs[job].payload_offset + triangle * 18u;
         let a = vertex(offset);
         let b = vertex(offset + 6u);
         let c = vertex(offset + 12u);
@@ -207,8 +170,9 @@ fn list_affine(dst: vec4u, point: vec2u) -> vec4u {
 }
 
 fn image_sampled(dst: vec4u, point: vec2u) -> vec4u {
-    let at = vec2u(jobs[job].args[12u + point.x],
-        jobs[job].args[12u + jobs[job].args[7] + point.y]);
+    let offset = jobs[job].payload_offset;
+    let at = vec2u(raster_payload[offset + point.x],
+        raster_payload[offset + jobs[job].args[7] + point.y]);
     let tint = unpack(jobs[job].args[9]).bgra;
     var src = (sample_source(at) * tint + vec4u(127u)) / vec4u(255u);
     if jobs[job].args[11] < 6u {
@@ -259,11 +223,12 @@ fn raster(@builtin(global_invocation_id) id: vec3u) {
             result = dst;
             let extent = vec2i(i32(jobs[job].args[5]), i32(jobs[job].args[6]));
             for (var tap = 0u; tap < jobs[job].args[7]; tap += 1u) {
-                let arg = 8u + tap * 3u;
-                let position = vec2i(id.xy) - vec2i(arg_i(arg), arg_i(arg + 1u));
+                let arg = jobs[job].payload_offset + tap * 3u;
+                let position = vec2i(id.xy)
+                    - vec2i(bitcast<i32>(raster_payload[arg]), bitcast<i32>(raster_payload[arg + 1u]));
                 if any(position < vec2i(0)) || any(position >= extent) { continue; }
                 var sample = sample_source(vec2u(position));
-                sample.a = (sample.a * jobs[job].args[arg + 2u] + 127u) / 255u;
+                sample.a = (sample.a * raster_payload[arg + 2u] + 127u) / 255u;
                 result = (sample * sample.a + result * (255u - sample.a) + 127u) / 255u;
             }
         }

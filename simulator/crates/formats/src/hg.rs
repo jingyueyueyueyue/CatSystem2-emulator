@@ -3,6 +3,7 @@ use crate::util::{MAX_BUFFER, MAX_ITEMS, inflate_exact, range, u32_at};
 const MAX_NATIVE_HG3_PIXELS: usize = 128 * 1024 * 1024;
 use image::{ImageReader, Limits};
 use std::io::Cursor;
+use std::sync::{Mutex, OnceLock};
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,7 +70,6 @@ pub struct HgFrame {
     pub id: u32,
     pub width: u32,
     pub height: u32,
-    pub pixels_rgba: Vec<u8>,
     pub bit_depth: u32,
     pub offset: [i32; 2],
     pub canvas_size: [u32; 2],
@@ -300,24 +300,119 @@ fn decode_hg3_pixels(
             &literals, &commands, frame.height, layout, format, 0, NativeRowOrder::BottomUp,
         );
     }
-    let mut pixels = vec![0; layout.visible_bytes];
-    let row_bytes = (frame.width as usize).checked_mul(4).ok_or(HgError::PixelOutputTooLarge)?;
-    for slice in slices {
-        let (literals, commands) = read_pixel_streams(data, &slice.image)?;
-        let layout = PixelLayout::for_dimensions(
-            frame.width, slice.row_count, frame.bit_depth, MAX_NATIVE_HG3_PIXELS,
-        )?;
-        // Each slice starts with a horizontal predictor. Later rows predict
-        // only from rows in the same slice, never from the preceding tag.
-        let decoded = decode_native_pixels(
-            &literals, &commands, slice.row_count, layout, format, 0, NativeRowOrder::BottomUp,
-        )?;
-        let start = (slice.start_row as usize).checked_mul(row_bytes)
-            .ok_or(HgError::PixelOutputTooLarge)?;
-        let end = start.checked_add(decoded.len()).ok_or(HgError::PixelOutputTooLarge)?;
-        pixels.get_mut(start..end).ok_or(HgError::InvalidFrame)?.copy_from_slice(&decoded);
+    decode_hg3_slices(frame, data, format, layout, slices)
+}
+
+const MIN_PARALLEL_SLICE_BYTES: usize = 512 * 1024;
+const MAX_PARALLEL_SLICE_BYTES: usize = 32 * 1024 * 1024;
+
+struct HgSliceWorkers {
+    pool: rayon_core::ThreadPool,
+    admission: Mutex<()>,
+}
+
+impl HgSliceWorkers {
+    fn start() -> Option<Self> {
+        let pool = rayon_core::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .thread_name(|_| "cs2-hg-slices".into())
+            .build().ok()?;
+        Some(Self { pool, admission: Mutex::new(()) })
     }
+
+    fn decode(
+        &self,
+        frame: &HgFrame,
+        data: &[u8],
+        format: HgPixelFormat,
+        upper: &[HgImageSlice],
+        lower: &[HgImageSlice],
+        pixels: &mut [u8],
+    ) -> Result<(), HgError> {
+        let first_lower_row = lower[0].start_row;
+        let row_bytes = pixels.len() / frame.height as usize;
+        let (first, second) = pixels.split_at_mut(first_lower_row as usize * row_bytes);
+        let mut upper_error = None;
+        let mut lower_error = None;
+        self.pool.in_place_scope(|scope| {
+            let lower_error = &mut lower_error;
+            scope.spawn(move |_| {
+                *lower_error = decode_hg3_slice_rows(frame, data, format, lower, second, first_lower_row);
+            });
+            upper_error = decode_hg3_slice_rows(frame, data, format, upper, first, 0);
+        });
+        result_from_slice_error(upper_error.into_iter().chain(lower_error).min_by_key(|(id, _)| *id))
+    }
+}
+
+fn decode_hg3_slices(
+    frame: &HgFrame, data: &[u8], format: HgPixelFormat, layout: PixelLayout,
+    mut slices: Vec<HgImageSlice>,
+) -> Result<Vec<u8>, HgError> {
+    let mut pixels = vec![0; layout.visible_bytes];
+    let row_bytes = layout.visible_bytes / frame.height as usize;
+    let midpoint = frame.height / 2;
+    let inflated = slices.iter().map(|slice| u64::from(slice.image.decompressed_data_length)
+        + u64::from(slice.image.decompressed_command_length)).sum::<u64>();
+    if (MIN_PARALLEL_SLICE_BYTES..=MAX_PARALLEL_SLICE_BYTES).contains(&layout.visible_bytes)
+        && inflated <= MAX_PARALLEL_SLICE_BYTES as u64
+    {
+        slices.sort_unstable_by_key(|slice| slice.start_row);
+        let split = (1..slices.len()).min_by_key(|&index| slices[index].start_row.abs_diff(midpoint));
+        if let Some(split) = split {
+            let first_part = slices[split].start_row as usize * row_bytes;
+            let smaller = first_part.min(pixels.len() - first_part);
+            if smaller >= MIN_PARALLEL_SLICE_BYTES / 4 {
+                static WORKERS: OnceLock<Option<HgSliceWorkers>> = OnceLock::new();
+                let workers = WORKERS.get_or_init(|| {
+                    std::thread::available_parallelism().ok().filter(|count| count.get() > 1)?;
+                    HgSliceWorkers::start()
+                });
+                if let Some(workers) = workers && let Ok(_admission) = workers.admission.try_lock() {
+                    let (upper, lower) = slices.split_at(split);
+                    workers.decode(frame, data, format, upper, lower, &mut pixels)?;
+                    return Ok(pixels);
+                }
+            }
+        }
+        slices.sort_unstable_by_key(|slice| slice.id);
+    }
+    result_from_slice_error(decode_hg3_slice_rows(frame, data, format, &slices, &mut pixels, 0))?;
     Ok(pixels)
+}
+
+fn result_from_slice_error(error: Option<(u32, HgError)>) -> Result<(), HgError> {
+    error.map_or(Ok(()), |(_, error)| Err(error))
+}
+
+fn decode_hg3_slice_rows(
+    frame: &HgFrame, data: &[u8], format: HgPixelFormat, slices: &[HgImageSlice],
+    pixels: &mut [u8], first_row: u32,
+) -> Option<(u32, HgError)> {
+    let row_bytes = frame.width as usize * 4;
+    let mut failure = None;
+    for slice in slices {
+        // A file may list slice IDs in a different order than raster rows.
+        // Preserve the first error by ID across both serial and parallel reads.
+        if failure.as_ref().is_some_and(|(id, _)| *id < slice.id) { continue; }
+        let mut decode = || -> Result<(), HgError> {
+            let (literals, commands) = read_pixel_streams(data, &slice.image)?;
+            let layout = PixelLayout::for_dimensions(
+                frame.width, slice.row_count, frame.bit_depth, MAX_NATIVE_HG3_PIXELS,
+            )?;
+            let start = (slice.start_row - first_row) as usize * row_bytes;
+            let output = pixels.get_mut(start..start + layout.visible_bytes)
+                .ok_or(HgError::InvalidFrame)?;
+            // Predictors restart in every slice and never read adjacent tags.
+            decode_native_rows(
+                &literals, &commands, slice.row_count, layout, format, 0, NativeRowOrder::BottomUp, output,
+            )
+        };
+        if let Err(error) = decode() {
+            failure = Some((slice.id, error));
+        }
+    }
+    failure
 }
 
 /// Native HG-3 slice fields, independently recovered from the original reader:
@@ -557,6 +652,7 @@ fn read_pixel_streams(data: &[u8], image: &HgImageData) -> Result<(Vec<u8>, Vec<
     Ok((literals, commands))
 }
 
+#[derive(Clone, Copy)]
 enum NativeRowOrder {
     TopDown,
     BottomUp,
@@ -579,25 +675,108 @@ const PLANE_LANES: [u32; 256] = {
     table
 };
 
-fn unpack_native_planes(planes: &[u8], pixels: &mut [[u8; 4]]) {
+fn native_plane_residuals(planes: &[u8]) -> impl Iterator<Item = [u8; 4]> + '_ {
     let size = planes.len() / 4;
     let (high, rest) = planes.split_at(size);
     let (mid_high, rest) = rest.split_at(size);
     let (mid_low, low) = rest.split_at(size);
-    for (pixel, (((&high, &mid_high), &mid_low), &low)) in pixels
-        .iter_mut()
-        .zip(high.iter().zip(mid_high).zip(mid_low).zip(low))
-    {
+    high.iter().zip(mid_high).zip(mid_low).zip(low).map(|(((&high, &mid_high), &mid_low), &low)| {
         let word = PLANE_LANES[high as usize] << 6
             | PLANE_LANES[mid_high as usize] << 4
             | PLANE_LANES[mid_low as usize] << 2
             | PLANE_LANES[low as usize];
         let sign = (word & 0x0101_0101).wrapping_mul(255);
-        *pixel = (((word >> 1) & 0x7f7f_7f7f) ^ sign).to_le_bytes();
-    }
+        (((word >> 1) & 0x7f7f_7f7f) ^ sign).to_le_bytes()
+    })
 }
 
 fn decode_native_pixels(
+    literals: &[u8],
+    commands: &[u8],
+    frame_height: u32,
+    layout: PixelLayout,
+    format: HgPixelFormat,
+    channel_precision: i16,
+    row_order: NativeRowOrder,
+) -> Result<Vec<u8>, HgError> {
+    let mut output = vec![0; layout.visible_bytes];
+    decode_native_rows(literals, commands, frame_height, layout, format, channel_precision, row_order, &mut output)?;
+    Ok(output)
+}
+
+fn decode_native_rows(
+    literals: &[u8],
+    commands: &[u8],
+    frame_height: u32,
+    layout: PixelLayout,
+    format: HgPixelFormat,
+    channel_precision: i16,
+    row_order: NativeRowOrder,
+    output: &mut [u8],
+) -> Result<(), HgError> {
+    let height = usize::try_from(frame_height).map_err(|_| HgError::InvalidDimensions)?;
+    let minimum_size = layout.stride.checked_mul(height).ok_or(HgError::PixelOutputTooLarge)?;
+    let planes = expand_runs(literals, commands, minimum_size)?;
+    let mut residuals = native_plane_residuals(&planes).flatten();
+    let mut predictor = vec![0u8; layout.stride];
+    let mut expanded = if channel_precision == 0 { Vec::new() } else { vec![0; layout.stride] };
+    let output_stride = layout.visible_bytes / height;
+    let (first, third) = if format == HgPixelFormat::Bgra8 { (0, 2) } else { (2, 0) };
+
+    for row in 0..height {
+        for (value, residual) in predictor.iter_mut().zip(&mut residuals) {
+            *value = value.wrapping_add(residual);
+        }
+        if row == 0 {
+            for index in layout.depth_bytes..layout.stride {
+                predictor[index] = predictor[index].wrapping_add(predictor[index - layout.depth_bytes]);
+            }
+        }
+        let source = if channel_precision == 0 { &predictor } else {
+            expanded.copy_from_slice(&predictor);
+            expand_channel_precision(&mut expanded, channel_precision);
+            &expanded
+        };
+        let destination = match row_order {
+            NativeRowOrder::TopDown => row,
+            NativeRowOrder::BottomUp => height - 1 - row,
+        } * output_stride;
+        let row = &mut output[destination..destination + output_stride];
+        if layout.depth_bytes == 3 {
+            for (out, pixel) in row.as_chunks_mut::<4>().0.iter_mut().zip(source.as_chunks::<3>().0) {
+                *out = [pixel[first], pixel[1], pixel[third], 255];
+            }
+        } else if format == HgPixelFormat::Bgra8 {
+            row.copy_from_slice(source);
+        } else {
+            for (out, pixel) in row.as_chunks_mut::<4>().0.iter_mut().zip(source.as_chunks::<4>().0) {
+                *out = [pixel[2], pixel[1], pixel[0], pixel[3]];
+            }
+        }
+    }
+    Ok(())
+}
+
+fn expand_channel_precision(row: &mut [u8], channel_precision: i16) {
+    // HG-2's high WORD controls the native channel expansion. Keep the
+    // x86 shift counts and the byte remainder separate from the DWORD path.
+    let bits = i32::from(channel_precision);
+    let left = 8i32.wrapping_sub(bits) as u32 & 31;
+    let right = bits.wrapping_sub(8i32.wrapping_sub(bits)) as u32 & 31;
+    let mask = (0xffu32.wrapping_shl(left) & 0xff).wrapping_mul(0x0101_0101);
+    let (words, tail) = row.as_chunks_mut::<4>();
+    for word in words {
+        let value = u32::from_le_bytes(*word);
+        *word = ((value.wrapping_shr(right) & !mask) | (value.wrapping_shl(left) & mask)).to_le_bytes();
+    }
+    for byte in tail {
+        let value = u32::from(*byte);
+        *byte = (value.wrapping_shr(right) | value.wrapping_shl(left)) as u8;
+    }
+}
+
+#[cfg(test)]
+fn decode_native_pixels_reference(
     literals: &[u8],
     commands: &[u8],
     frame_height: u32,
@@ -613,7 +792,9 @@ fn decode_native_pixels(
         .ok_or(HgError::PixelOutputTooLarge)?;
     let planes = expand_runs(literals, commands, minimum_size)?;
     let mut decoded = vec![0; minimum_size.next_multiple_of(4)];
-    unpack_native_planes(&planes, decoded.as_chunks_mut::<4>().0);
+    for (pixel, residual) in decoded.as_chunks_mut::<4>().0.iter_mut().zip(native_plane_residuals(&planes)) {
+        *pixel = residual;
+    }
     decoded.truncate(minimum_size);
     let mut rows = decoded.chunks_exact_mut(layout.stride);
     let mut previous = rows.next().ok_or(HgError::InvalidDimensions)?;
@@ -724,6 +905,102 @@ fn expand_runs(literals: &[u8], commands: &[u8], minimum_size: usize) -> Result<
         copy = !copy;
     }
     Ok(output)
+}
+
+#[cfg(test)]
+#[test]
+fn native_scanline_decode_agrees_with_buffered_reference() {
+    for format in [HgPixelFormat::Bgra8, HgPixelFormat::Rgba8] {
+        for order in [NativeRowOrder::TopDown, NativeRowOrder::BottomUp] {
+            for depth in [24, 32] {
+                for (width, height) in [(1, 1), (1, 7), (2, 5), (5, 11), (8, 5)] {
+                    let layout = PixelLayout::for_dimensions(width, height, depth, MAX_BUFFER).unwrap();
+                    let length = (layout.stride * height as usize).next_multiple_of(4) + 12;
+                    let literals: Vec<_> = (0..length).map(|at| (at.wrapping_mul(73) ^ (at >> 2)) as u8).collect();
+                    let width = usize::BITS - length.leading_zeros();
+                    let mut commands = [0u8; 16];
+                    commands[0] = 1;
+                    for start in [1, 2 * width] {
+                        for bit in 0..width {
+                            let position = (start + width - 1 + bit) as usize;
+                            commands[position / 8] |= (((length >> (width - 1 - bit)) & 1) as u8) << (position % 8);
+                        }
+                    }
+                    for precision in [0, 5, 8, 13, -29] {
+                        let expected = decode_native_pixels_reference(&literals, &commands, height, layout, format, precision, order).unwrap();
+                        let actual = decode_native_pixels(&literals, &commands, height, layout, format, precision, order).unwrap();
+                        assert_eq!(actual, expected);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn native_hg_parallel_slice_rows_match_serial_output_and_error_order() {
+    use flate2::{Compression, write::ZlibEncoder};
+    use std::io::Write;
+
+    let frame = HgFrame {
+        id: 7,
+        width: 1,
+        height: 3,
+        bit_depth: 32,
+        offset: [0, 0],
+        canvas_size: [1, 3],
+        is_transparent: 1,
+        base: [0, 0],
+        frame_offset: 12,
+        tags: vec![],
+        image: None,
+        encoded_image: None,
+        attributes: vec![],
+    };
+    let zlib = |bytes: &[u8]| {
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    };
+    let mut data = Vec::new();
+    let mut append_slice = |id, start_row, row_count, literals: &[u8], commands: &[u8]| {
+        let packed_data = zlib(literals);
+        let packed_commands = zlib(commands);
+        let slice = HgImageSlice {
+            id,
+            start_row,
+            row_count,
+            image: HgImageData {
+                data_offset: data.len() as u64,
+                compressed_data_length: packed_data.len() as u32,
+                decompressed_data_length: literals.len() as u32,
+                compressed_command_length: packed_commands.len() as u32,
+                decompressed_command_length: commands.len() as u32,
+            },
+        };
+        data.extend(packed_data);
+        data.extend(packed_commands);
+        slice
+    };
+    let upper = append_slice(1, 0, 2, &[0, 0, 0, 0x40, 0x94, 0x3e, 0x22, 0x22], &[0x11, 0x08]);
+    let lower = append_slice(0, 2, 1, &[0, 0x40, 0x3e, 0x22], &[0x09, 0x01]);
+    let workers = HgSliceWorkers::start().unwrap();
+    let mut parallel = [0; 12];
+    let (upper_slices, lower_slices) = (std::slice::from_ref(&upper), std::slice::from_ref(&lower));
+    workers.decode(&frame, &data, HgPixelFormat::Rgba8, upper_slices, lower_slices, &mut parallel).unwrap();
+    let mut serial = [0; 12];
+    let ordered = [lower.clone(), upper.clone()];
+    assert!(decode_hg3_slice_rows(&frame, &data, HgPixelFormat::Rgba8, &ordered, &mut serial, 0).is_none());
+    assert_eq!(parallel, serial);
+    assert_eq!(parallel, [10, 8, 6, 12, 3, 2, 1, 4, 7, 6, 5, 8]);
+
+    let (mut upper, mut lower) = (upper, lower);
+    upper.image.decompressed_data_length += 1;
+    lower.image.data_offset = data.len() as u64;
+    let (upper, lower) = (std::slice::from_ref(&upper), std::slice::from_ref(&lower));
+    assert!(matches!(workers.decode(&frame, &data, HgPixelFormat::Rgba8, upper, lower, &mut parallel),
+        Err(HgError::Truncated)));
 }
 
 fn usize_from_u64(value: u64) -> Result<usize, HgError> {
@@ -853,7 +1130,6 @@ fn parse_hg3(data: &[u8]) -> Result<HgFile, HgError> {
             id,
             width: 0,
             height: 0,
-            pixels_rgba: Vec::new(),
             bit_depth: 0,
             offset: [0; 2],
             canvas_size: [0; 2],
@@ -1145,7 +1421,6 @@ fn parse_hg2(data: &[u8]) -> Result<HgFile, HgError> {
             },
             width,
             height,
-            pixels_rgba: Vec::new(),
             bit_depth: u32_at(header, 8).ok_or(HgError::Truncated)?,
             offset: if layout_version == 0x10 { [0; 2] } else { [
                 u32_at(header, 52).ok_or(HgError::Truncated)? as i32,

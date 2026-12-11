@@ -121,6 +121,11 @@ impl CpuReferenceTimelines {
         self.updated_tick == Some(tick) && self.updated_variables.as_ref() == variables
     }
 
+    pub(super) fn has_render_tick(&self, tick: f32, variables: &BTreeMap<String, f64>) -> bool {
+        self.updated_tick.map(f32::to_bits) == Some(tick.to_bits())
+            && same_variable_bits(&self.updated_variables, variables)
+    }
+
     ///Actual mask0/nonloop family in all135 fixed PSZs. Target parameters
     ///override delta. Ordinary references initialize once, then consume the
     ///player update delta, including when their caller uses a parameter clock.
@@ -1267,12 +1272,12 @@ pub(super) fn apply_mouth_outputs(
         let selector = variables.get(label)
             .map(|value| super::emote_control_integer(*value as f32) as f32)
             .unwrap_or(begin as i32 as f32);
-        variables.insert(label.to_owned(), f64::from(selector));
+        super::m2timed::write_base_value(variables, label, f64::from(selector));
         let value = variables.get(talk).copied().unwrap_or(0.0) as f32;
         if !value.is_finite() {
             return Err(invalid("mouth talk output finite f32"));
         }
-        variables.insert(talk.to_owned(), f64::from(value));
+        super::m2timed::write_base_value(variables, talk, f64::from(value));
     }
     Ok(())
 }
@@ -1306,7 +1311,7 @@ pub(super) fn apply_transition_outputs(
         if !value.is_finite() {
             return Err(invalid("transition output finite f32"));
         }
-        variables.insert(label.to_owned(), f64::from(value));
+        super::m2timed::write_base_value(variables, label, f64::from(value));
     }
     Ok(())
 }

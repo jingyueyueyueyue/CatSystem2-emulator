@@ -4,7 +4,7 @@
 use cs2_renderer::{FrameMetadata, RgbaFrame};
 use cs2_script::{NativeReturn, Result, Vm};
 
-use super::{LoggingHost, expand_kcs_format, native_state_error, read_u32, trim_nul};
+use super::{LoggingHost, native_state_error, read_u32, trim_nul};
 
 const MAX_PIXELS: usize = 128 * 1024 * 1024;
 const MAX_WRAPPERS: usize = 1_000_000;
@@ -14,38 +14,7 @@ impl LoggingHost<'_> {
         &mut self, index: u32, args: &[u8], vm: &mut Vm,
     ) -> Result<NativeReturn> {
         match index {
-            111 => {
-                let raw = vm.read_string(read_u32(args, 0)?)?;
-                let names = expand_kcs_format(vm, &raw, 0)?;
-                let mut image = None;
-                // Only ASCII space is a separator in this native. Tabs,
-                // newlines and quote bytes are part of a resource name.
-                for name in trim_nul(&names).split(|&byte| byte == b' ').filter(|name| !name.is_empty()) {
-                    let (name, id) = image_reference(name)?;
-                    let name = self.execution.text_encoding.decode(&name);
-                    let candidates = self.resources.category_names(b"image", &name)
-                        .map_err(|_| native_state_error("native 111 image category resolution failed"))?;
-                    let Some(name) = candidates.iter()
-                        .find(|name| self.resources.find(name).is_some()).or_else(|| candidates.first())
-                    else { continue; };
-                    let Some(next) = self.load_managed_image(name, id, false)? else { continue; };
-                    image = Some(match image {
-                        None => next,
-                        Some(target) => composite_colors(&target, &next)?,
-                    });
-                }
-                Ok(NativeReturn::Value(match image {
-                    Some(image) => {
-                        // Cache insertion precedes this native's 24→32
-                        // conversion, so the independent cache keeps 24-bit
-                        // storage metadata until copied into this wrapper.
-                        let mut metadata = image.metadata();
-                        metadata.bit_depth = 32;
-                        self.register_image_wrapper(image.with_raw_metadata(metadata), true)?
-                    }
-                    None => 0,
-                }))
-            }
+            111 => self.image_wrapper_list111(args, vm),
             112 => {
                 let size = [read_u32(args, 0)?, read_u32(args, 4)?];
                 let length = (size[0] as usize).checked_mul(size[1] as usize)
@@ -183,7 +152,7 @@ fn rebuild(frame: &RgbaFrame, pixels: Vec<u8>) -> Result<RgbaFrame> {
 /// Native 111 deliberately uses opacity zero. It seeds transparent RGB only
 /// where the destination DWORD is entirely zero, preserving the first image's
 /// geometry/alpha. Both horizontal neighbour pixels follow the same rule.
-fn composite_colors(target: &RgbaFrame, source: &RgbaFrame) -> Result<RgbaFrame> {
+pub(super) fn composite_colors(target: &RgbaFrame, source: &RgbaFrame) -> Result<RgbaFrame> {
     let mut pixels = target.pixels().to_vec();
     let to = target.metadata().offset;
     let from = source.metadata().offset;
