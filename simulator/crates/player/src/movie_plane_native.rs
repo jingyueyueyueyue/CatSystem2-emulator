@@ -150,7 +150,9 @@ impl LoggingHost<'_> {
                 return Ok(Some(NativeReturn::Value(0)));
             }
             if is_movie && matches!(command, 41 | 42 | 45 | 68 | 70 | 83) {
-                self.release_movie_plane_target(target)?;
+                if !self.poll_movie_plane_release(target)? {
+                    return Ok(Some(NativeReturn::Retry));
+                }
                 if command == 68 {
                     if let Some(node) = self.scene.scene_nodes.get_mut(&target) {
                         node.initialized = false;
@@ -207,7 +209,9 @@ impl LoggingHost<'_> {
             return Ok(None);
         }
         if is_movie && matches!(index, 78 | 79 | 80 | 82 | 83 | 104) {
-            self.release_movie_plane_target(target)?;
+            if !self.poll_movie_plane_release(target)? {
+                return Ok(Some(NativeReturn::Retry));
+            }
             return Ok(None);
         }
         if !is_movie && !is_camera {
@@ -368,7 +372,7 @@ impl LoggingHost<'_> {
         Ok(Some(NativeReturn::Continue))
     }
 
-    pub(super) fn release_movie_plane_target(&mut self, target: u32) -> cs2_script::Result<()> {
+    fn release_movie_plane_target(&mut self, target: u32) -> cs2_script::Result<()> {
         let events = &mut *self.observation.events;
         if let Some(host) = self.media.movie_host.as_deref_mut() {
             host.planes.pending_loads.remove(&target);
@@ -382,14 +386,31 @@ impl LoggingHost<'_> {
         Ok(())
     }
 
-    /// Actual task-tree release, separate from replacing only its drawable.
-    pub(super) fn release_movie_task_resources(&mut self, target: u32) -> cs2_script::Result<()> {
+    fn poll_movie_plane_release(&mut self, target: u32) -> cs2_script::Result<bool> {
+        if self.async_image_records()
+            && let Some(host) = self.media.movie_host.as_deref_mut()
+        {
+            host.planes.pending_loads.remove(&target);
+            if let Some(handle) = host.plane_target_handle(target)
+                && !host.movie_player_mut(handle).poll_unload()
+            {
+                return Ok(false);
+            }
+        }
         self.release_movie_plane_target(target)?;
+        Ok(true)
+    }
+
+    /// Actual task-tree release, separate from replacing only its drawable.
+    pub(super) fn release_movie_task_resources(&mut self, target: u32) -> cs2_script::Result<bool> {
+        if !self.poll_movie_plane_release(target)? {
+            return Ok(false);
+        }
         if let Some(host) = self.media.movie_host.as_deref_mut() {
             host.planes.properties.remove(&target);
             host.planes.cameras.remove(&target);
         }
-        Ok(())
+        Ok(true)
     }
 
     pub(super) fn load_movie_plane_name(

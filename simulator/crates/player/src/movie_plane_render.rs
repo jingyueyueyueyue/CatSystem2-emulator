@@ -78,12 +78,11 @@ impl ExclusiveMovieDraw {
         } else {
             canvas.clear(Color::BLACK);
             let frame = &snapshot.frame;
-            let source = RgbaFrame::from_shared_rgba8(frame.width, frame.height, frame.rgba.clone())?;
             let mut options = ImageDrawOptions::new(Point::new(x, y));
             options.scale_x = width as f32 / frame.width as f32;
             options.scale_y = height as f32 / frame.height as f32;
             options.filter = ScaleFilter::Linear;
-            canvas.draw_frame_with_workers(&source, &options, movie_scale_workers())
+            canvas.draw_frame_with_workers(&snapshot.composition, &options, movie_scale_workers())
                 .context("compose native788 movie rectangle")?;
             ExclusiveMoviePixels { source: std::sync::Arc::downgrade(frame), rectangle: self.rectangle,
                 canvas: canvas.share_snapshot() }
@@ -242,7 +241,7 @@ impl MpegMovieHost {
             }
             None => (movie.at, movie.size),
         };
-        let frame = RgbaFrame::from_shared_rgba8(snapshot.frame.width, snapshot.frame.height, snapshot.frame.rgba.clone())?;
+        let frame = snapshot.composition;
         Ok(Some(MoviePlaneDraw { pixels: Some(MoviePlanePixels { frame, at, size, node, properties, camera,
             projection: self.planes.projection.clone(),
             receipt: MoviePresentation { surface: snapshot.surface, playback: snapshot.playback,

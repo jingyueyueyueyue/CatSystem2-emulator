@@ -1076,8 +1076,25 @@ impl CpuPlayer {
         &self, viewport: CpuViewport, meshes: &CpuRasterMeshes, diagnostics: EmoteDrawDiagnostics, pixels: Vec<u8>,
     ) -> Result<DiagnosticFrame> {
         raster_cpu(viewport, pixels, |target| {
-            for mesh in &meshes.draws {
-                target.draw_sprite(viewport, mesh.clone().restore(&self.model)?, EmoteSpritePass::Color(None))?;
+            let mut stencil = None;
+            for draw in &meshes.draws {
+                match draw {
+                    CpuRasterDraw::Stencil { clear } => stencil = Some(target.new_stencil(viewport, *clear)?),
+                    CpuRasterDraw::Sprite { mesh, pass } => {
+                        let mesh = mesh.clone().restore(&self.model)?;
+                        let pass = match pass {
+                            CpuRasterPass::Color => EmoteSpritePass::Color(None),
+                            CpuRasterPass::Test(reference) => EmoteSpritePass::Color(Some((
+                                stencil.as_ref().ok_or(EmoteError::InvalidFrame)?, *reference,
+                            ))),
+                            CpuRasterPass::Mask(reference, operation) => EmoteSpritePass::Mask {
+                                buffer: stencil.as_mut().ok_or(EmoteError::InvalidFrame)?,
+                                reference: *reference, operation: *operation,
+                            },
+                        };
+                        target.draw_sprite(viewport, mesh, pass)?;
+                    }
+                }
             }
             Ok(diagnostics)
         })
@@ -2954,44 +2971,74 @@ impl EmoteDrawTarget for CpuDrawTarget<'_> {
 
 #[derive(Default)]
 struct CpuRasterMeshes {
-    draws: Vec<OwnedEmoteSpriteMesh>,
+    draws: Vec<CpuRasterDraw>,
     bytes: usize,
+    stencil_count: usize,
     declined: bool,
+}
+
+enum CpuRasterDraw {
+    Stencil { clear: u8 },
+    Sprite { mesh: OwnedEmoteSpriteMesh, pass: CpuRasterPass },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CpuRasterPass {
+    Color,
+    Test(u8),
+    Mask(u8, CpuStencilWrite),
 }
 
 impl CpuRasterMeshes {
     fn matches(&self, other: &Self) -> bool {
         !self.declined && !other.declined && self.draws.len() == other.draws.len()
-            && self.draws.iter().zip(&other.draws).all(|(left, right)| {
-                left.source.slot == right.source.slot
-                    && Arc::ptr_eq(&left.source.name, &right.source.name)
-                    && left.grid.columns == right.grid.columns && left.grid.rows == right.grid.rows
-                    && left.opacity.to_bits() == right.opacity.to_bits()
-                    && (Arc::ptr_eq(&left.vertices, &right.vertices)
-                        || left.vertices.len() == right.vertices.len()
-                        && left.vertices.iter().zip(right.vertices.iter()).all(|(left, right)|
-                            left.map(f64::to_bits) == right.map(f64::to_bits)))
+            && self.draws.iter().zip(&other.draws).all(|(left, right)| match (left, right) {
+                (CpuRasterDraw::Stencil { clear: a }, CpuRasterDraw::Stencil { clear: b }) => a == b,
+                (CpuRasterDraw::Sprite { mesh: a, pass: pass_a }, CpuRasterDraw::Sprite { mesh: b, pass: pass_b }) => {
+                    pass_a == pass_b && a.source.slot == b.source.slot
+                        && Arc::ptr_eq(&a.source.name, &b.source.name)
+                        && a.grid.columns == b.grid.columns && a.grid.rows == b.grid.rows
+                        && a.opacity.to_bits() == b.opacity.to_bits()
+                        && (Arc::ptr_eq(&a.vertices, &b.vertices)
+                            || a.vertices.len() == b.vertices.len()
+                            && a.vertices.iter().zip(b.vertices.iter()).all(|(a, b)|
+                                a.map(f64::to_bits) == b.map(f64::to_bits)))
+                }
+                _ => false,
             })
+    }
+
+    fn retain_draw(&mut self, vertex_bytes: usize, draw: CpuRasterDraw) -> Result<()> {
+        const MAX_RETAINED_BYTES: usize = 512 * 1024;
+        self.bytes = self.bytes.saturating_add(size_of::<CpuRasterDraw>() * 2 + vertex_bytes);
+        if self.bytes > MAX_RETAINED_BYTES {
+            return Err(EmoteError::Capacity);
+        }
+        self.draws.push(draw);
+        Ok(())
     }
 }
 
 impl EmoteDrawTarget for CpuRasterMeshes {
-    type Stencil = ();
+    type Stencil = usize;
 
-    fn new_stencil(&mut self, _viewport: CpuViewport, _clear: u8) -> Result<()> {
-        Err(unsupported("E-mote CPU raster reuse requires color-only draws"))
+    fn new_stencil(&mut self, _viewport: CpuViewport, clear: u8) -> Result<usize> {
+        self.retain_draw(0, CpuRasterDraw::Stencil { clear })?;
+        self.stencil_count += 1;
+        Ok(self.stencil_count)
     }
 
-    fn draw_sprite(&mut self, _viewport: CpuViewport, mesh: EmoteSpriteMesh<'_>, pass: EmoteSpritePass<'_, ()>) -> Result<()> {
-        const MAX_RETAINED_BYTES: usize = 512 * 1024;
-        self.bytes = self.bytes.saturating_add(
-            size_of::<OwnedEmoteSpriteMesh>() * 2 + mesh.vertices.capacity() * size_of::<[f64; 4]>(),
-        );
-        if self.bytes > MAX_RETAINED_BYTES || !matches!(pass, EmoteSpritePass::Color(None)) {
-            return Err(EmoteError::Capacity);
-        }
-        self.draws.push(mesh.into_owned());
-        Ok(())
+    fn draw_sprite(&mut self, _viewport: CpuViewport, mesh: EmoteSpriteMesh<'_>, pass: EmoteSpritePass<'_, usize>) -> Result<()> {
+        let pass = match pass {
+            EmoteSpritePass::Color(None) => CpuRasterPass::Color,
+            EmoteSpritePass::Color(Some((stencil, reference))) if *stencil == self.stencil_count =>
+                CpuRasterPass::Test(reference),
+            EmoteSpritePass::Mask { buffer, reference, operation } if *buffer == self.stencil_count =>
+                CpuRasterPass::Mask(reference, operation),
+            _ => return Err(unsupported("E-mote CPU raster reuse requires the current stencil plane")),
+        };
+        self.retain_draw(mesh.vertices.capacity() * size_of::<[f64; 4]>(),
+            CpuRasterDraw::Sprite { mesh: mesh.into_owned(), pass })
     }
 }
 
@@ -3646,8 +3693,8 @@ impl CpuTask {
                         (preview.into_strict()?, Some(meshes))
                     }
                 } else {
-                    // Preserve the normal streaming render for stencils,
-                    // large geometry and errors from pose collection.
+                    // Preserve streaming rendering when retaining the pose
+                    // would exceed its budget or collection is unsupported.
                     drop(meshes);
                     let mut preview = player.render_resolved(viewport, &variables, std::mem::take(scratch))?;
                     self.append_owner_warnings(&mut preview.warnings);

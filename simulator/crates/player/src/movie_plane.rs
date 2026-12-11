@@ -106,12 +106,13 @@ pub(super) struct MovieDrawSnapshot {
     pub playback: u64,
     pub sequence: u64,
     pub frame: Arc<MovieFrame>,
+    pub composition: cs2_renderer::RgbaFrame,
     pub rectangle: Option<[i32; 4]>,
 }
 
 impl MovieDrawSnapshot {
     pub(super) fn read(surface: Arc<MovieFrameSurface>) -> RuntimeResult<Option<Self>> {
-        let Some((playback, sequence, frame)) = surface.frame_for_composition()? else {
+        let Some((playback, sequence, frame, composition)) = surface.frame_for_composition()? else {
             return Ok(None);
         };
         let rectangle = surface.display_rectangle()?;
@@ -120,6 +121,7 @@ impl MovieDrawSnapshot {
             playback,
             sequence,
             frame,
+            composition,
             rectangle,
         }))
     }
@@ -128,6 +130,7 @@ impl MovieDrawSnapshot {
 #[derive(Default)]
 pub(super) struct MoviePlanes {
     pub movies: BTreeMap<u32, PlaneMovie>,
+    pub retiring: Vec<Box<MpegMovieHost>>,
     pub pending_loads: BTreeMap<u32, PendingPlaneLoad>,
     pub properties: BTreeMap<u32, PlaneProperties>,
     pub cameras: BTreeMap<u32, PlaneCamera>,
@@ -252,9 +255,33 @@ impl MpegMovieHost {
         Ok(())
     }
 
+    fn retire_plane(&mut self, handle: u32) -> RuntimeResult<()> {
+        self.planes.frame_snapshots.remove(&handle);
+        if let Some(mut movie) = self.planes.movies.remove(&handle) {
+            let surface = movie.player.frame_surface();
+            self.planes.presentations.retain(|presentation| !Arc::ptr_eq(&presentation.surface, &surface));
+            if movie.player.poll_unload() {
+                movie.player.unload()?;
+            } else {
+                self.planes.retiring.push(movie.player);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn poll_retiring_planes(&mut self) -> RuntimeResult<()> {
+        let mut failure = None;
+        self.planes.retiring.retain_mut(|player| {
+            if !player.poll_unload() { return true; }
+            if let Err(cause) = player.unload() { failure.get_or_insert(cause); }
+            false
+        });
+        failure.map_or(Ok(()), Err)
+    }
+
     pub(super) fn prepare_plane_player(&mut self, target: u32, kind: PlaneMovieKind)
         -> RuntimeResult<Option<MpegMovieHost>> {
-        if self.planes.movies.len() >= 64 {
+        if self.planes.movies.len() + self.planes.retiring.len() >= 64 {
             return Err(error(
                 "more than 64 simultaneous movie planes are not supported",
             ));
@@ -273,7 +300,7 @@ impl MpegMovieHost {
         &mut self, handle: u32, target: u32, kind: PlaneMovieKind, at: [f32; 3],
         player: Box<MpegMovieHost>, metadata: cs2_formats::MovieMetadata,
     ) -> RuntimeResult<[f32; 2]> {
-        if self.planes.movies.len() >= 64 || self.plane_target_handle(target).is_some() {
+        if self.planes.movies.len() + self.planes.retiring.len() >= 64 || self.plane_target_handle(target).is_some() {
             return Err(error("movie plane registration no longer has a free slot"));
         }
         let size = [
@@ -329,7 +356,7 @@ impl MpegMovieHost {
             })
             .collect::<Vec<_>>();
         for handle in &stale {
-            self.release_plane_handle(*handle)?;
+            self.retire_plane(*handle)?;
         }
         self.planes
             .properties

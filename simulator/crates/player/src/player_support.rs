@@ -1138,8 +1138,8 @@ pub(super) fn serialize_cst_table_with_layout(
         for attachment in &entry.attachments {
             output.extend_from_slice(attachment);
         }
-        if include_data && !entry.data.is_empty() {
-            output.extend_from_slice(&entry.data);
+        if include_data {
+            entry.data.append_wire_bytes(&mut output);
         }
     }
     Ok(output)
@@ -1227,7 +1227,7 @@ pub(super) fn parse_cst_table(bytes: &[u8]) -> cs2_script::Result<Vec<CstRegistr
             name,
             value,
             attachments,
-            data,
+            data: data.into(),
         });
     }
     Ok(entries)

@@ -68,8 +68,8 @@ pub(super) fn bounded_message_fes_identity(host: &LoggingHost<'_>) -> Option<(u6
 pub(super) fn is_neko_message_fes_source(host: &LoggingHost<'_>, source: &FesPatchSource<'_>) -> bool {
     ReviewedEngine::Nekopara.matches(host.css_task_sha())
         && source.bytes().len() == NEKO_MESSAGE_FES_SIZE
-        && source.sha256() == NEKO_MESSAGE_FES_SHA256
         && crate::discover_start_entry(host.resources).as_deref() == Some("kcs.int/main.kcs")
+        && source.sha256() == NEKO_MESSAGE_FES_SHA256
 }
 
 pub(super) fn is_newton_message_host(host: &LoggingHost<'_>) -> bool {

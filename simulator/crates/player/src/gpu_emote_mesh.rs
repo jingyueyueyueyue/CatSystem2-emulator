@@ -1960,7 +1960,7 @@ impl EmoteRaster {
     pub(super) fn render_indexed(&mut self, device: &wgpu::Device, queue: &wgpu::Queue,
         model: &Arc<CpuMotionModel>, viewport: CpuViewport, draws: Vec<Draw<'_>>,
         failed: &Arc<AtomicBool>, started: Option<Instant>, evaluated: Option<Instant>,
-        geometry: Option<Arc<IndexedGeometry>>,
+        geometry: Option<Arc<IndexedGeometry>>, reuse_raster: bool,
     ) -> Result<EmoteRasterFrame> {
         let preparation_started = Instant::now();
         #[cfg(test)]
@@ -1976,7 +1976,7 @@ impl EmoteRaster {
             texture: draw.mesh.texture, opacity: draw.mesh.opacity,
             stencil: draw.stencil, reference: draw.reference, operation: draw.operation,
         }).collect();
-        self.render_indexed_materials(device, queue, model, materials, failed, started, evaluated, geometry, preparation_started, false)
+        self.render_indexed_materials(device, queue, model, materials, failed, started, evaluated, geometry, preparation_started, reuse_raster)
     }
 
     pub(super) fn render_prepared_indexed(&mut self, device: &wgpu::Device, queue: &wgpu::Queue,

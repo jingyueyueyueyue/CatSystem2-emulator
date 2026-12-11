@@ -328,8 +328,8 @@ impl Raster {
             bail!("scene_dispatch_or_texture_limits");
         }
         self.prepare_scene_triangles("demand")?;
-        let source_view = self.source_texture(source);
         let mut encoder = self.begin_compute_scene(canvas, target_bytes)?;
+        let source_view = self.source_texture_with_slot(source, true);
         let scene = self.scene_triangles.as_mut().and_then(|result| result.as_mut().ok())
             .context("scene raster missing after initialization")?;
         for (buffer_slot, bytes) in [(&mut scene.triangles, &prepared.triangles),

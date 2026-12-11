@@ -2630,7 +2630,8 @@ impl EmoteRaster {
             match mesh::compatible(&draws) {
                 Ok(()) => {
                     let evaluated = started.map(|_| Instant::now());
-                    return self.render_indexed(device, queue, model, viewport, draws, failed, started, evaluated, geometry);
+                    return self.render_indexed(device, queue, model, viewport, draws, failed, started, evaluated,
+                        geometry, !allow_warnings && !CAPTURING.get());
                 }
                 Err(reason) => {
                     static REPORTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -3973,7 +3974,7 @@ mod tests {
                 mesh.coverage_stamp = 16_777_215;
             }
             let frame = raster.emote.as_mut().unwrap().render_indexed(&raster.device, &raster.queue,
-                &model, viewport, draws()?, &raster.failed, None, None, None)?.into_viewport([16, 16])?;
+                &model, viewport, draws()?, &raster.failed, None, None, None, false)?.into_viewport([16, 16])?;
             let uploaded = raster.emote.as_ref().unwrap().mesh.as_ref().unwrap().geometry_upload_bytes;
             let [runs, batches, bindings] = raster.emote.as_ref().unwrap().mesh.as_ref().unwrap().encoding_counts;
             assert!(batches < runs, "disjoint initial draws must share their actual coverage/compute passes");

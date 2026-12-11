@@ -3154,7 +3154,7 @@ impl LoggingHost<'_> {
                             name: fixed_name,
                             value,
                             attachments: Vec::new(),
-                            data: Vec::new(),
+                            data: Default::default(),
                         });
                     }
                     Ok(NativeReturn::Value(1))
@@ -3170,7 +3170,7 @@ impl LoggingHost<'_> {
                             name: fixed_name,
                             value,
                             attachments: Vec::new(),
-                            data: Vec::new(),
+                            data: Default::default(),
                         });
                     }
                     Ok(NativeReturn::Value(context.history.len() as u32 - 1))

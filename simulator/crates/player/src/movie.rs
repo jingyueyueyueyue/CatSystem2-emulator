@@ -97,10 +97,12 @@ struct PublishedMovieFrame {
     first_sequence: u64,
     sequence: u64,
     frame: Arc<MovieFrame>,
+    composition: Option<cs2_renderer::RgbaFrame>,
 }
 
 pub struct MovieFrameSurface {
     latest: Mutex<Option<PublishedMovieFrame>>,
+    upload_slot: Arc<()>,
     sequence: AtomicU64,
     presented: Mutex<HashMap<u64, (u64, f64)>>,
     #[cfg(target_os = "android")]
@@ -114,6 +116,7 @@ impl Default for MovieFrameSurface {
     fn default() -> Self {
         Self {
             latest: Mutex::new(None),
+            upload_slot: Arc::new(()),
             sequence: AtomicU64::new(0),
             presented: Mutex::new(HashMap::new()),
             #[cfg(target_os = "android")]
@@ -181,13 +184,26 @@ impl MovieFrameSurface {
         Ok(())
     }
 
-    pub(super) fn frame_for_composition(&self) -> RuntimeResult<Option<(u64, u64, Arc<MovieFrame>)>> {
+    pub(super) fn frame_for_composition(
+        &self,
+    ) -> RuntimeResult<Option<(u64, u64, Arc<MovieFrame>, cs2_renderer::RgbaFrame)>> {
         if !self.visible.load(Ordering::Acquire) {
             return Ok(None);
         }
-        self.latest.lock()
-            .map(|latest| latest.as_ref().map(|p| (p.handle, p.sequence, p.frame.clone())))
-            .map_err(|_| error("movie frame surface was poisoned"))
+        let mut latest = self.latest.lock().map_err(|_| error("movie frame surface was poisoned"))?;
+        let Some(latest) = latest.as_mut() else { return Ok(None); };
+        let composition = match &latest.composition {
+            Some(frame) => frame.clone(),
+            None => {
+                let frame = cs2_renderer::RgbaFrame::from_shared_rgba8(
+                    latest.frame.width, latest.frame.height, latest.frame.rgba.clone(),
+                ).map_err(|failure| RuntimeError::Host(failure.to_string()))?
+                    .with_upload_slot(self.upload_slot.clone());
+                latest.composition = Some(frame.clone());
+                frame
+            }
+        };
+        Ok(Some((latest.handle, latest.sequence, latest.frame.clone(), composition)))
     }
 
     pub(super) fn needs_submission(&self, handle: u64, sequence: u64) -> RuntimeResult<bool> {
@@ -265,7 +281,9 @@ impl MovieFramePresenter for MovieFrameSurface {
         let sequence = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
         let first_sequence = latest.as_ref().filter(|previous| previous.handle == handle)
             .map_or(sequence, |previous| previous.first_sequence);
-        *latest = Some(PublishedMovieFrame { handle, first_sequence, sequence, frame });
+        *latest = Some(PublishedMovieFrame {
+            handle, first_sequence, sequence, frame, composition: None,
+        });
         Ok(())
     }
 }
@@ -402,15 +420,67 @@ struct PendingMovieStop {
     timed_out: bool,
 }
 
+impl ActiveMovie {
+    fn send_command(&self, command: MovieCommand) -> RuntimeResult<()> {
+        self.commands.send(command).map_err(|_| error("movie worker stopped before control delivery"))?;
+        if let Some(worker) = &self.thread { worker.thread().unpark(); }
+        Ok(())
+    }
+}
+
 pub(super) struct MoviePauseTicket {
     response: mpsc::Receiver<RuntimeResult<()>>,
     deadline: Instant,
 }
 
+#[derive(Debug)]
+pub(super) struct MovieHostPauseTicket {
+    responses: Vec<mpsc::Receiver<RuntimeResult<()>>>,
+    error: Option<RuntimeError>,
+    deadline: Instant,
+}
+
+impl MovieHostPauseTicket {
+    pub(super) fn poll(&mut self) -> RuntimeResult<bool> {
+        let timed_out = Instant::now() >= self.deadline;
+        let first_error = &mut self.error;
+        self.responses.retain(|receiver| {
+            let result = match receiver.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) if !timed_out => return true,
+                Err(mpsc::TryRecvError::Empty) => Err(error("movie host pause acknowledgement timed out")),
+                Err(mpsc::TryRecvError::Disconnected) => Err(error("movie worker stopped during host pause")),
+            };
+            if let Err(cause) = result {
+                first_error.get_or_insert(cause);
+            }
+            false
+        });
+        if self.responses.is_empty() {
+            return self.error.take().map_or(Ok(true), Err);
+        }
+        Ok(false)
+    }
+
+    fn wait(self) -> RuntimeResult<()> {
+        let mut first = self.error;
+        for receiver in self.responses {
+            let result = receiver
+                .recv_timeout(self.deadline.saturating_duration_since(Instant::now()))
+                .map_err(|cause| error(format!("movie host pause acknowledgement: {cause}")))
+                .and_then(|result| result);
+            if let Err(cause) = result {
+                first.get_or_insert(cause);
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+}
+
 impl Drop for ActiveMovie {
     fn drop(&mut self) {
         if self.stop.is_none() && self.thread.as_ref().is_some_and(|worker| !worker.is_finished()) {
-            let _ = self.commands.send(MovieCommand::Stop);
+            let _ = self.send_command(MovieCommand::Stop);
         }
         self.decoders.cancel();
         if let Some(worker) = self.thread.take() {
@@ -834,11 +904,10 @@ impl MpegMovieHost {
         #[cfg(target_os = "android")]
         let indexed = resources.clone();
         let host = Self::with_reader(move |name| {
-            let candidate = resources.resolve_mode_utf16(
-                &name.encode_utf16().collect::<Vec<_>>(), ResourceMode::LooseFirst,
-            )?.ok_or_else(|| RuntimeError::ResourceNotFound(name.to_owned()))?;
-            resources.open_media_candidate(candidate.value, crate::media_input::MAX_MOVIE_BYTES)
-                .map(|reader| Box::new(reader) as Box<dyn Read + Send>)
+            let opened = resources.open_routed_media(
+                name, Some(ResourceMode::LooseFirst), crate::media_input::MAX_MOVIE_BYTES,
+            )?.ok_or_else(|| RuntimeError::ResourceNotFound(name.to_owned()))??;
+            Ok(Box::new(opened) as Box<dyn Read + Send>)
         });
         #[cfg(target_os = "android")]
         {
@@ -863,44 +932,34 @@ impl MpegMovieHost {
     /// App suspension preserves the script's own pause state and every PTS
     /// cursor. Signal all independent movie planes before awaiting controls.
     pub fn set_host_paused(&mut self, paused: bool) -> RuntimeResult<()> {
-        self.host_paused.store(paused, Ordering::Release);
-        self.poll()?;
-        let mut first = None;
-        let deadline = Instant::now() + CONTROL_TIMEOUT;
-        let mut responses = Vec::new();
-        self.queue_host_pause(paused, &mut responses, &mut first);
-        for receiver in responses {
-            let result = receiver
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .map_err(|cause| error(format!("movie host pause acknowledgement: {cause}")))
-                .and_then(|result| result);
-            if let Err(cause) = result {
-                first.get_or_insert(cause);
-            }
-        }
-        first.map_or(Ok(()), Err)
+        self.begin_host_pause(paused)?.wait()
     }
 
-    fn queue_host_pause(
-        &mut self,
-        paused: bool,
-        responses: &mut Vec<mpsc::Receiver<RuntimeResult<()>>>,
-        first: &mut Option<RuntimeError>,
-    ) {
+    pub(super) fn begin_host_pause(&mut self, paused: bool) -> RuntimeResult<MovieHostPauseTicket> {
+        self.poll()?;
+        let mut ticket = MovieHostPauseTicket {
+            responses: Vec::new(),
+            error: None,
+            deadline: Instant::now() + CONTROL_TIMEOUT,
+        };
+        self.queue_host_pause(paused, &mut ticket);
+        Ok(ticket)
+    }
+
+    fn queue_host_pause(&mut self, paused: bool, ticket: &mut MovieHostPauseTicket) {
         self.host_paused.store(paused, Ordering::Release);
         for movie in self.planes.movies.values_mut() {
-            movie.player.queue_host_pause(paused, responses, first);
+            movie.player.queue_host_pause(paused, ticket);
         }
-        for playback in self.active.values() {
+        for playback in self.active.values().filter(|playback| playback.stop.is_none()
+            && playback.thread.as_ref().is_none_or(|worker| !worker.is_finished()))
+        {
             let (sender, receiver) = mpsc::sync_channel(1);
-            if playback
-                .commands
-                .send(MovieCommand::HostPause(sender))
-                .is_ok()
+            if playback.send_command(MovieCommand::HostPause(sender)).is_ok()
             {
-                responses.push(receiver);
+                ticket.responses.push(receiver);
             } else {
-                first.get_or_insert_with(|| error("movie worker stopped during host pause"));
+                ticket.error.get_or_insert_with(|| error("movie worker stopped during host pause"));
             }
         }
     }
@@ -911,6 +970,10 @@ impl MpegMovieHost {
 
     pub(super) fn synchronize_idle_host_pause(&self, player: &Self) {
         player.host_paused.store(self.host_paused.load(Ordering::Acquire), Ordering::Release);
+    }
+
+    pub(super) fn host_is_paused(&self) -> bool {
+        self.host_paused.load(Ordering::Acquire)
     }
     pub fn enabled(&self) -> bool {
         self.enabled
@@ -1005,7 +1068,7 @@ impl MpegMovieHost {
             playback.stop = Some(PendingMovieStop {
                 frame, time, deadline: Instant::now() + CONTROL_TIMEOUT, timed_out: false,
             });
-            let _ = playback.commands.send(MovieCommand::Stop);
+            let _ = playback.send_command(MovieCommand::Stop);
         }
         Ok(())
     }
@@ -1020,7 +1083,7 @@ impl MpegMovieHost {
                 playback.stop = Some(PendingMovieStop {
                     frame: None, time: None, deadline: Instant::now() + CONTROL_TIMEOUT, timed_out: false,
                 });
-                let _ = playback.commands.send(MovieCommand::Stop);
+                let _ = playback.send_command(MovieCommand::Stop);
             }
         }
         !self.active.is_empty()
@@ -1090,6 +1153,7 @@ impl MpegMovieHost {
 
     /// Poll from the formal event loop even when no script asks `finished`.
     pub fn poll(&mut self) -> RuntimeResult<()> {
+        self.poll_retiring_planes()?;
         for movie in self.planes.movies.values_mut() {
             movie.player.poll()?;
         }
@@ -1133,10 +1197,8 @@ impl MpegMovieHost {
     }
 
     fn try_finished(playback: &mut ActiveMovie) -> Option<RuntimeResult<()>> {
-        if let Some(stop) = &mut playback.stop
-            && playback.thread.as_ref().is_some_and(|worker| !worker.is_finished())
-        {
-            if Instant::now() >= stop.deadline && !stop.timed_out {
+        if playback.thread.as_ref().is_some_and(|worker| !worker.is_finished()) {
+            if let Some(stop) = &mut playback.stop && Instant::now() >= stop.deadline && !stop.timed_out {
                 playback.decoders.cancel();
                 stop.timed_out = true;
             }
@@ -1167,7 +1229,7 @@ impl MpegMovieHost {
         if let Some(mut playback) = self.active.remove(&handle) {
             let mut completion = playback.finished.try_recv().ok();
             if completion.is_none() {
-                if playback.stop.is_none() { let _ = playback.commands.send(MovieCommand::Stop); }
+                if playback.stop.is_none() { let _ = playback.send_command(MovieCommand::Stop); }
                 completion = match playback.finished.recv_timeout(CONTROL_TIMEOUT) {
                     Ok(completion) => Some(completion),
                     Err(cause) => {
@@ -1298,8 +1360,7 @@ impl MpegMovieHost {
             .ok_or_else(|| error(format!("movie handle {handle} is not active")))?;
         let (acknowledge, response) = mpsc::sync_channel(1);
         playback
-            .commands
-            .send(MovieCommand::Pause(paused, acknowledge))
+            .send_command(MovieCommand::Pause(paused, acknowledge))
             .map_err(|_| error("movie worker stopped before pause"))?;
         Ok(MoviePauseTicket { response, deadline: Instant::now() + CONTROL_TIMEOUT })
     }
@@ -1426,7 +1487,7 @@ impl MpegMovieHost {
             playback.stop = Some(PendingMovieStop {
                 frame: None, time: None, deadline: Instant::now() + CONTROL_TIMEOUT, timed_out: false,
             });
-            let _ = playback.commands.send(MovieCommand::Stop);
+            let _ = playback.send_command(MovieCommand::Stop);
         }
         if !playback.decoders.cancelled.load(Ordering::Acquire) { playback.decoders.cancel(); }
     }
@@ -1806,7 +1867,7 @@ fn video_stream(
     _ffmpeg: &Path,
     group: &DecoderGroup,
 ) -> RuntimeResult<DecodedStream<DecodedVideo>> {
-    let cancellation = Cancellation::in_process();
+    let cancellation = Cancellation::in_process().for_current_packet_consumer();
     group.register(cancellation.clone())?;
     let cancel = cancellation.clone();
     let (sender, packets) = mpsc::sync_channel(2);
@@ -1892,7 +1953,7 @@ fn audio_stream(
     _ffmpeg: &Path,
     group: &DecoderGroup,
 ) -> RuntimeResult<DecodedStream<Vec<i16>>> {
-    let cancellation = Cancellation::in_process();
+    let cancellation = Cancellation::in_process().for_current_packet_consumer();
     group.register(cancellation.clone())?;
     let cancel = cancellation.clone();
     let (sender, packets) = mpsc::sync_channel(4);
@@ -1995,7 +2056,7 @@ fn video_stream(
         &arguments,
         true,
     )?;
-    let cancellation = process.cancellation.clone();
+    let cancellation = process.cancellation.clone().for_current_packet_consumer();
     group.register(cancellation.clone())?;
     let cancel = cancellation.clone();
     let (sender, packets) = mpsc::sync_channel(2);
@@ -2110,7 +2171,7 @@ fn audio_stream(
         &arguments,
         false,
     )?;
-    let cancellation = process.cancellation.clone();
+    let cancellation = process.cancellation.clone().for_current_packet_consumer();
     group.register(cancellation.clone())?;
     let cancel = cancellation.clone();
     let (sender, packets) = mpsc::sync_channel(4);
@@ -2671,7 +2732,6 @@ fn run_iteration(
         )
         .unwrap_or(1.0 / 30.0);
     let mut last_interval = nominal_frame;
-    let mut wake_command = None;
     loop {
         if group.cancelled.load(Ordering::Acquire) {
             if let Some(output) = audio.as_mut() {
@@ -2680,7 +2740,15 @@ fn run_iteration(
             return Ok(false);
         }
         // Process control before inspecting potentially full decoder queues.
-        while let Some(command) = wake_command.take().or_else(|| commands.try_recv().ok()) {
+        loop {
+            let command = match commands.try_recv() {
+                Ok(command) => command,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    if let Some(output) = audio.as_mut() { output.stop()?; }
+                    return Ok(false);
+                }
+            };
             match command {
                 MovieCommand::Stop => {
                     if let Some(output) = audio.as_mut() {
@@ -2852,24 +2920,23 @@ fn run_iteration(
             }
         }
         if !consumed_packet && pcm.output_frames == submitted_before {
-            let until_video = next_video.as_ref().map_or(0.002, |video| {
+            let until_video = next_video.as_ref().map_or(0.020, |video| {
                 (video.frame.presentation_time - now - 0.001) * 100. / f64::from(rate_percent.max(1))
             });
-            let seconds = if paused || suspended {
-                0.020
-            } else if audio.is_some() && (!audio_eof || pending_pcm.is_some()) {
+            if paused || suspended {
+                // Packet arrival and control delivery both preserve an unpark
+                // token even if they race with the transition into this wait.
+                thread::park();
+                continue;
+            }
+            let seconds = if audio.is_some() && (!audio_eof || pending_pcm.is_some()) {
                 until_video.clamp(0.001, 0.005)
+            } else if video_eof && let Some(last) = last_video_time {
+                (last + last_interval - now).clamp(0.001, 0.020)
             } else {
                 until_video.clamp(0.001, 0.020)
             };
-            match commands.recv_timeout(Duration::from_secs_f64(seconds)) {
-                Ok(command) => wake_command = Some(command),
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    if let Some(output) = audio.as_mut() { output.stop()?; }
-                    return Ok(false);
-                }
-            }
+            thread::park_timeout(Duration::from_secs_f64(seconds));
         }
     }
 }

@@ -2892,6 +2892,20 @@ fn unit_plane_span(
     }))
 }
 
+pub(super) fn opaque_scene_plane_rect(plane: &ScenePlane, dimensions: [u32; 2]) -> Option<[i64; 4]> {
+    let source = plane.source()?;
+    if plane.argb() != u32::MAX || plane.blend() != BlendMode::SourceOver {
+        return None;
+    }
+    let span = unit_plane_span(dimensions, source, false, *plane.vertices(), plane.clip(), 255)??;
+    if source.has_alpha() {
+        return None;
+    }
+    let [left, top] = span.start.map(i64::from);
+    let [width, height] = span.size.map(i64::from);
+    Some([left, top, left + width, top + height])
+}
+
 fn draw_unit_canvas_plane(
     canvas: &mut Canvas,
     source: &RgbaFrame,

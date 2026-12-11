@@ -19,6 +19,7 @@ pub(crate) struct Cancellation {
     flag: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
     queue_space: Arc<(Mutex<()>, Condvar)>,
+    packet_consumer: Option<thread::Thread>,
 }
 
 impl Cancellation {
@@ -28,12 +29,14 @@ impl Cancellation {
             flag: Arc::new(AtomicBool::new(false)),
             child: Arc::new(Mutex::new(None)),
             queue_space: Arc::default(),
+            packet_consumer: None,
         }
     }
 
     pub(crate) fn cancel(&self) {
         self.flag.store(true, Ordering::Release);
         self.notify_queue_space();
+        self.notify_packet_consumer();
         if let Ok(mut slot) = self.child.lock()
             && let Some(child) = slot.as_mut()
         {
@@ -49,6 +52,17 @@ impl Cancellation {
         let (lock, changed) = &*self.queue_space;
         let _guard = lock.lock().unwrap_or_else(|error| error.into_inner());
         changed.notify_all();
+    }
+
+    pub(crate) fn for_current_packet_consumer(mut self) -> Self {
+        self.packet_consumer = Some(thread::current());
+        self
+    }
+
+    fn notify_packet_consumer(&self) {
+        if let Some(consumer) = &self.packet_consumer {
+            consumer.unpark();
+        }
     }
 }
 
@@ -190,6 +204,7 @@ impl DecoderProcess {
             flag: Arc::new(AtomicBool::new(false)),
             child: Arc::new(Mutex::new(Some(child))),
             queue_space: Arc::default(),
+            packet_consumer: None,
         };
         let (time_sender, timestamps) = mpsc::channel();
         let log = Arc::new(Mutex::new(VecDeque::new()));
@@ -328,7 +343,10 @@ pub(crate) fn send_bounded<T>(
             return false;
         }
         match sender.try_send(value) {
-            Ok(()) => return true,
+            Ok(()) => {
+                cancellation.notify_packet_consumer();
+                return true;
+            }
             Err(mpsc::TrySendError::Disconnected(_)) => return false,
             Err(mpsc::TrySendError::Full(pending)) => {
                 value = pending;

@@ -1462,6 +1462,7 @@ impl Drop for Raster {
 struct CachedTexture {
     identity: FramePixelIdentity,
     asset: Option<(FrameAsset, u64)>,
+    upload_slot: Option<std::sync::Weak<()>>,
     size: [u32; 2],
     bytes: usize,
     texture: wgpu::Texture,
@@ -1912,6 +1913,12 @@ impl Raster {
     }
 
     fn source_texture(&mut self, frame: Option<&RgbaFrame>) -> wgpu::TextureView {
+        self.source_texture_with_slot(frame, false)
+    }
+
+    // Only callers that submit before requesting another revision may
+    // overwrite an existing view through queue.write_texture.
+    fn source_texture_with_slot(&mut self, frame: Option<&RgbaFrame>, reuse_slot: bool) -> wgpu::TextureView {
         let Some(frame) = frame else { return self.empty_source.clone() };
         let size = [frame.width(), frame.height()];
         let index = self.sources.iter().position(|entry| entry.size == size && entry.identity.matches(frame))
@@ -1927,6 +1934,21 @@ impl Raster {
             self.sources.push_back(entry);
             return view;
         }
+        if reuse_slot && let Some(slot) = frame.upload_slot()
+            && let Some(index) = self.sources.iter().rposition(|entry| {
+                entry.size == size && entry.upload_slot.as_ref().is_some_and(|old| old.as_ptr() == Arc::as_ptr(slot))
+            })
+            && let Some(mut entry) = self.sources.remove(index)
+        {
+            let region = frame.pixel_patch().and_then(|(previous, region)|
+                entry.identity.same_allocation(previous).then_some(region));
+            self.write_source_texture(&entry.texture, frame, region);
+            entry.identity = frame.pixel_identity();
+            entry.asset = frame.asset_source().map(|key| (key.clone(), frame.asset_revision()));
+            let view = entry.view.clone();
+            self.sources.push_back(entry);
+            return view;
+        }
         let bytes = frame.pixels().len();
         let texture = rgba_texture(&self.device, size);
         let patch = frame.pixel_patch().and_then(|(previous, region)| {
@@ -1938,22 +1960,28 @@ impl Raster {
             let mut encoder = crate::gpu_raster::profiled_command_encoder(&self.device, &Default::default());
             encoder.copy_texture_to_texture(previous.as_image_copy(), texture.as_image_copy(), texture.size());
             submit_gpu_commands(&self.queue, Some(encoder.finish()));
-            let x = region.x as u32;
-            let y = region.y as u32;
-            let start = (y as usize * size[0] as usize + x as usize) * 4;
-            self.queue.write_texture(wgpu::TexelCopyTextureInfo {
-                origin: wgpu::Origin3d { x, y, z: 0 }, ..texture.as_image_copy()
-            }, &frame.pixels()[start..], wgpu::TexelCopyBufferLayout {
-                offset: 0, bytes_per_row: Some(size[0] * 4), rows_per_image: Some(region.height),
-            }, wgpu::Extent3d { width: region.width, height: region.height, depth_or_array_layers: 1 });
+            self.write_source_texture(&texture, frame, Some(region));
         } else {
-            self.queue.write_texture(texture.as_image_copy(), frame.pixels(), wgpu::TexelCopyBufferLayout {
-                offset: 0, bytes_per_row: Some(size[0] * 4), rows_per_image: Some(size[1]),
-            }, texture.size());
+            self.write_source_texture(&texture, frame, None);
         }
         let view = texture.create_view(&Default::default());
         self.remember_texture(frame, texture, view.clone());
         view
+    }
+
+    fn write_source_texture(&self, texture: &wgpu::Texture, frame: &RgbaFrame, region: Option<cs2_renderer::Rect>) {
+        let region = region.unwrap_or(cs2_renderer::Rect { x: 0, y: 0, width: frame.width(), height: frame.height() });
+        let x = region.x as u32;
+        let y = region.y as u32;
+        let stride = frame.width() * 4;
+        let start = y as usize * stride as usize + x as usize * 4;
+        crate::perf_detail::gpu_command(crate::perf_detail::GpuCommand::TextureUploadBytes,
+            u64::from(region.width) * u64::from(region.height) * 4);
+        self.queue.write_texture(wgpu::TexelCopyTextureInfo {
+            origin: wgpu::Origin3d { x, y, z: 0 }, ..texture.as_image_copy()
+        }, &frame.pixels()[start..], wgpu::TexelCopyBufferLayout {
+            offset: 0, bytes_per_row: Some(stride), rows_per_image: Some(region.height),
+        }, wgpu::Extent3d { width: region.width, height: region.height, depth_or_array_layers: 1 });
     }
 
     fn remember_texture(&mut self, frame: &RgbaFrame, texture: wgpu::Texture, view: wgpu::TextureView) {
@@ -1979,6 +2007,7 @@ impl Raster {
         }
         self.source_bytes += bytes;
         self.sources.push_back(CachedTexture { identity: frame.pixel_identity(), asset,
+            upload_slot: frame.upload_slot().map(Arc::downgrade),
             size: [frame.width(), frame.height()], bytes, texture, view });
     }
 
@@ -2689,7 +2718,7 @@ impl Raster {
 
 fn visit_changed_viewport(
     old: &RgbaFrame, new: &RgbaFrame,
-    visit: &mut impl FnMut([u32; 2], [u32; 2], &[u8], u32),
+    mut visit: impl FnMut([u32; 2], [u32; 2]),
 ) {
     const TILE: u32 = 128;
     let stride = new.width() * 4;
@@ -2700,12 +2729,28 @@ fn visit_changed_viewport(
         for x in (0..new.width()).step_by(TILE as usize) {
             let width = TILE.min(new.width() - x);
             let start = (y * stride + x * 4) as usize;
-            let changed = (0..height).any(|row| {
+            let mut left = width;
+            let mut right = 0;
+            let mut top = height;
+            let mut bottom = 0;
+            for row in 0..height {
                 let at = start + (row * stride) as usize;
                 let end = at + (width * 4) as usize;
-                old_pixels[at..end] != new_pixels[at..end]
-            });
-            if changed { visit([x, y], [width, height], &new_pixels[start..], stride); }
+                let old_row = &old_pixels[at..end];
+                let new_row = &new_pixels[at..end];
+                if old_row == new_row { continue; }
+                top = top.min(row);
+                bottom = row + 1;
+                let differs = |(old, new): (&[u8], &[u8])| old != new;
+                let pixels = || old_row.chunks_exact(4).zip(new_row.chunks_exact(4));
+                left = left.min(pixels().take(left as usize).position(differs).map_or(left, |at| at as u32));
+                if let Some(at) = pixels().skip(right as usize).rposition(differs) {
+                    right += at as u32 + 1;
+                }
+            }
+            if bottom != 0 {
+                visit([x + left, y + top], [right - left, bottom - top]);
+            }
         }
     }
 }

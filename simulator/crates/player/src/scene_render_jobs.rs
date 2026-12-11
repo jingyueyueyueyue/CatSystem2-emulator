@@ -41,6 +41,23 @@ struct SceneFrameSnapshot {
     exclusive: Option<super::movie_plane_render::ExclusiveMovieDraw>,
 }
 
+fn covered_actor_run(commands: &[SceneDraw], canvas: &Canvas, range: std::ops::Range<f32>) -> usize {
+    let count = commands.iter().take_while(|draw|
+        range.contains(&draw.depth) && matches!(&draw.command, SceneCommand::Emote(_))).count();
+    let Some(cover) = commands.get(count).filter(|draw| range.contains(&draw.depth)) else { return 0; };
+    let SceneCommand::Planes(planes) = &cover.command else { return 0; };
+    let dimensions = [canvas.width(), canvas.height()];
+    let Some(rectangle) = planes.first().and_then(|plane| plane_native::opaque_scene_plane_rect(plane, dimensions))
+        else { return 0; };
+    if commands[..count].iter().all(|draw| {
+        matches!(&draw.command, SceneCommand::Emote(frame) if frame.covered_by(canvas, rectangle))
+    }) {
+        count
+    } else {
+        0
+    }
+}
+
 impl SceneFrameSnapshot {
     fn supports(services: &DataServices, node: &SceneNode) -> bool {
         // Unsupported drawable kinds retain the existing explicit error path.
@@ -239,6 +256,15 @@ impl Renderer {
             let mut draws = snapshot.commands.iter().enumerate();
             while let Some((index, draw)) = draws.next() {
                 if !(lower <= draw.depth && draw.depth < upper) { continue; }
+                if cache_legacy && matches!(&draw.command, SceneCommand::Emote(_)) {
+                    // An immediately following opaque overwrite proves the
+                    // skipped actors cannot affect later scene consumers.
+                    let covered = covered_actor_run(&snapshot.commands[index..], canvas, lower..upper);
+                    if covered != 0 {
+                        if covered > 1 { let _ = draws.nth(covered - 2); }
+                        continue;
+                    }
+                }
                 #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
                 if let SceneCommand::Emote(frame) = &draw.command {
                     let mut frames = [frame; super::gpu_raster::MAX_SCENE_EMOTE_POSES];

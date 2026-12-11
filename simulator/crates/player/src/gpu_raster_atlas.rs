@@ -212,7 +212,7 @@ impl Raster {
         }
         if let Some(previous) = previous {
             if !unchanged {
-                visit_changed_viewport(&previous.viewport, viewport, &mut |origin, size, _, _| {
+                visit_changed_viewport(&previous.viewport, viewport, |origin, size| {
                     mark_pages(&mut dirty, grid[0], origin, size);
                 });
             }

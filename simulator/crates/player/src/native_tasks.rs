@@ -2169,6 +2169,9 @@ impl LoggingHost<'_> {
                     }
                     if !self.release_javascript_task(id, budget)
                         .map_err(|cause| self.task_error(id, cause))? { return Ok(false); }
+                    if !self.release_movie_task_resources(id)? {
+                        return Ok(false);
+                    }
                     self.emote_release_task_hook(id)?;
                     self.data_services.effekseer.manager.release(id);
                     self.data_services.emocon.release(id);
@@ -2188,7 +2191,6 @@ impl LoggingHost<'_> {
                             ))))?;
                     self.release_fes_list_output(id)?;
                     self.release_sound_task(id)?;
-                    self.release_movie_task_resources(id)?;
                     super::transition_native::release(&mut self.data_services.transitions, id);
                     let shared_area = self.data_services.tasks.records.get(&id)
                         .and_then(|record| record.shared_area);

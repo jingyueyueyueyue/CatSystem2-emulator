@@ -214,7 +214,9 @@ impl LoggingHost<'_> {
             return Err(native_state_error("two-output movie queries require the owned-buffer receiver"));
         }
         if code == 68 {
-            self.release_movie_plane_target(target)?;
+            if !self.poll_movie_plane_release(target)? {
+                return Ok(Some(TaskCommandOutcome { done: false, propagate: false }));
+            }
             let node = self.scene.scene_nodes.get_mut(&target).unwrap();
             node.initialized = false;
             node.size = [0.; 2];

@@ -1023,7 +1023,7 @@ struct CstRegistration {
     name: [u8; 32],
     value: u32,
     attachments: Vec<[u8; 72]>,
-    data: Vec<u8>,
+    data: cs2_script::cst_history::HistoryAttachment,
 }
 
 #[derive(Debug, Clone, Default)]

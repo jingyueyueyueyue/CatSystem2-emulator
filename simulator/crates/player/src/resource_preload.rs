@@ -8,8 +8,9 @@ use cs2_runtime::compatibility_policy::{CompatibilityContext, CompatibilityDiagn
 use std::cell::Cell;
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::resource_workers::{self, Priority, Promotion};
 use super::{cp932_to_utf8, expand_kcs_format, native_state_error, read_u32};
 
 #[path = "image_predecode.rs"]
@@ -208,7 +209,7 @@ struct ModelInbox {
 #[derive(Debug, Clone)]
 pub(super) struct ModelSubscription {
     inbox: Arc<Mutex<ModelInbox>>,
-    demanded: Arc<AtomicBool>,
+    promotion: Promotion,
 }
 
 impl ModelSubscription {
@@ -235,9 +236,8 @@ impl ModelSubscription {
 
 #[derive(Debug)]
 struct ModelJob {
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
     receiver: Weak<Mutex<ModelInbox>>,
-    demanded: Arc<AtomicBool>,
     result: mpsc::Sender<ModelResult>,
     budget: Arc<ModelBudget>,
 }
@@ -249,36 +249,6 @@ struct ModelPreload {
     subscription: ModelSubscription,
     ready: Option<ReadyModel>,
     finished: bool,
-}
-
-#[derive(Debug, Clone)]
-struct ModelWorker {
-    jobs: Arc<Mutex<VecDeque<ModelJob>>>,
-    wake: mpsc::SyncSender<()>,
-}
-
-fn next_model_job(jobs: &mut VecDeque<ModelJob>) -> Option<ModelJob> {
-    let first_demanded = jobs.iter().position(|job| {
-        job.demanded.load(Ordering::Acquire) && job.receiver.strong_count() != 0
-    });
-    jobs.remove(first_demanded.unwrap_or(0))
-}
-
-fn start_model_worker() -> Option<ModelWorker> {
-    let (wake, events) = mpsc::sync_channel(1);
-    let jobs = Arc::new(Mutex::new(VecDeque::new()));
-    let pending = Arc::clone(&jobs);
-    std::thread::Builder::new().name("cs2-model-preload".into())
-        .spawn(move || {
-            while events.recv().is_ok() {
-                loop {
-                    let job = pending.lock().ok().and_then(|mut jobs| next_model_job(&mut jobs));
-                    let Some(job) = job else { break };
-                    decode_preloaded_model(job);
-                }
-            }
-        }).ok()?;
-    Some(ModelWorker { jobs, wake })
 }
 
 fn decode_preloaded_model(job: ModelJob) {
@@ -297,8 +267,7 @@ fn decode_preloaded_model(job: ModelJob) {
         let _ = job.result.send(Err("expanded-model/pool-budget"));
         return;
     }
-    // Compare-exchange reservations remain bounded even if a cloned
-    // preload graph owns a separately started background worker.
+    // Cloned preload graphs share this budget across active resource workers.
     let model = EmoteResource::decode(&job.bytes).map_err(|_| "PSZ-decode")
         .and_then(|resource| CpuMotionModel::load_for_preload(&resource, available)
             .map_err(|_| "model-decode/unsupported-or-capacity"));
@@ -313,8 +282,8 @@ fn decode_preloaded_model(job: ModelJob) {
 }
 
 fn submit_model(
-    worker: &mut Option<ModelWorker>, name: &str,
-    version: EmoteArchiveVersion, bytes: &[u8], budget: &Arc<ModelBudget>,
+    priority: Priority, name: &str, version: EmoteArchiveVersion,
+    bytes: &Arc<Vec<u8>>, budget: &Arc<ModelBudget>,
 ) -> Option<ModelPreload> {
     if bytes.len() > MAX_PACKED_MODEL_BYTES || !bytes.starts_with(b"PSZ\0") {
         return None;
@@ -323,33 +292,14 @@ fn submit_model(
     if !(8..=MAX_MODEL_BYTES.min(budget.1.load(Ordering::Acquire))).contains(&expanded) {
         return None;
     }
-    if worker.is_none() {
-        *worker = start_model_worker();
-    }
     let (result, receiver) = mpsc::channel();
-    let subscription = ModelSubscription {
-        inbox: Arc::new(Mutex::new(ModelInbox { receiver, result: None })),
-        demanded: Arc::new(AtomicBool::new(false)),
-    };
+    let inbox = Arc::new(Mutex::new(ModelInbox { receiver, result: None }));
     let job = ModelJob {
-        bytes: bytes.to_vec(), receiver: Arc::downgrade(&subscription.inbox),
-        demanded: subscription.demanded.clone(), result, budget: budget.clone(),
+        bytes: Arc::clone(bytes), receiver: Arc::downgrade(&inbox), result, budget: Arc::clone(budget),
     };
-    let queue = worker.as_ref()?;
-    {
-        let mut jobs = queue.jobs.try_lock().ok()?;
-        if jobs.len() >= MAX_MODELS { return None; }
-        jobs.push_back(job);
-    }
-    match queue.wake.try_send(()) {
-        Ok(()) | Err(mpsc::TrySendError::Full(_)) => {
-            Some(ModelPreload { name: name.into(), version, subscription, ready: None, finished: false })
-        }
-        Err(mpsc::TrySendError::Disconnected(_)) => {
-            *worker = None;
-            None
-        }
-    }
+    let promotion = resource_workers::submit_promotable(priority, job, decode_preloaded_model).ok()?;
+    let subscription = ModelSubscription { inbox, promotion };
+    Some(ModelPreload { name: name.into(), version, subscription, ready: None, finished: false })
 }
 
 #[derive(Debug, Clone)]
@@ -412,7 +362,6 @@ pub(super) struct ResourcePreloads {
     bytes: usize,
     host_explicit_budget: Option<usize>,
     images: images::ImagePredecode,
-    model_worker: Option<ModelWorker>,
     models: VecDeque<ModelPreload>,
     staging_cursor: usize,
     ahead: read_ahead::ReadAhead,
@@ -473,7 +422,7 @@ impl ResourcePreloads {
                     self.images.submit_shared(&resource.bytes);
                     if let Some(version) = resource.version.clone()
                         && !self.models.iter().any(|model| model.version == version)
-                        && let Some(model) = submit_model(&mut self.model_worker, &request.name, version, &resource.bytes, &self.model_budget)
+                        && let Some(model) = submit_model(Priority::Explicit, &request.name, version, &resource.bytes, &self.model_budget)
                     {
                         if self.models.len() >= MAX_MODELS { self.models.pop_front(); }
                         self.models.push_back(model);
@@ -520,10 +469,17 @@ impl ResourcePreloads {
             .or_else(|| self.ahead.cached(name)).map(|resource| &resource.resource)
     }
 
+    pub(super) fn packed_model(&self, source: &ResourceCandidate, version: &EmoteArchiveVersion) -> Option<Arc<Vec<u8>>> {
+        self.requests.iter().filter_map(|request| request.resource.as_ref())
+            .chain(self.ahead.resources())
+            .find(|resource| &resource.source == source && &resource.stamp == version)
+            .map(|resource| Arc::clone(&resource.bytes))
+    }
+
     #[cfg(test)]
-    fn enqueue_model(&mut self, name: &str, version: EmoteArchiveVersion, bytes: &[u8]) {
+    fn enqueue_model(&mut self, name: &str, version: EmoteArchiveVersion, bytes: &Arc<Vec<u8>>) {
         if self.models.iter().any(|model| model.version == version) { return; }
-        if let Some(model) = submit_model(&mut self.model_worker, name, version, bytes, &self.model_budget) {
+        if let Some(model) = submit_model(Priority::Prefetch, name, version, bytes, &self.model_budget) {
             if self.models.len() >= MAX_MODELS { self.models.pop_front(); }
             self.models.push_back(model);
         }
@@ -558,7 +514,7 @@ impl ResourcePreloads {
 
     pub(super) fn subscribe_model(&self, version: &EmoteArchiveVersion) -> Option<ModelSubscription> {
         let model = self.models.iter().find(|model| &model.version == version)?;
-        model.subscription.demanded.store(true, Ordering::Release);
+        model.subscription.promotion.demand();
         Some(model.subscription.clone())
     }
 
@@ -578,7 +534,7 @@ impl ResourcePreloads {
             self.images.submit_shared(&resource.bytes);
             if let Some(version) = resource.version.clone() {
                 if self.models.len() >= MAX_MODELS || self.models.iter().any(|model| model.version == version) { continue; }
-                if let Some(model) = submit_model(&mut self.model_worker, &resource.name, version, &resource.bytes, &self.model_budget) {
+                if let Some(model) = submit_model(Priority::Ahead, &resource.name, version, &resource.bytes, &self.model_budget) {
                     self.models.push_back(model);
                 } else if self.diagnostics_remaining < 64 {
                     self.diagnostics_remaining += 1;
@@ -715,7 +671,7 @@ impl ResourcePreloads {
                             self.images.submit_shared(&resource.bytes);
                             if let Some(version) = version
                                 && !self.models.iter().any(|model| model.version == version)
-                                && let Some(model) = submit_model(&mut self.model_worker, &request.name, version, &resource.bytes, &self.model_budget) {
+                                && let Some(model) = submit_model(Priority::Explicit, &request.name, version, &resource.bytes, &self.model_budget) {
                                 if self.models.len() >= MAX_MODELS { self.models.pop_front(); }
                                 self.models.push_back(model);
                             }
@@ -876,40 +832,13 @@ mod tests {
     }
 
     #[test]
-    fn demanded_model_moves_ahead_of_queued_speculation() {
-        let mut jobs = VecDeque::new();
-        let mut listeners = Vec::new();
-        let mut demand_flags = Vec::new();
-        for marker in [1, 2, 3] {
-            let (result, receiver) = mpsc::channel();
-            let inbox = Arc::new(Mutex::new(ModelInbox { receiver, result: None }));
-            let demanded = Arc::new(AtomicBool::new(false));
-            jobs.push_back(ModelJob {
-                bytes: vec![marker],
-                receiver: Arc::downgrade(&inbox),
-                demanded: Arc::clone(&demanded),
-                result,
-                budget: Arc::new(ModelBudget::default()),
-            });
-            listeners.push(inbox);
-            demand_flags.push(demanded);
-        }
-        demand_flags[1].store(true, Ordering::Release);
-        demand_flags[2].store(true, Ordering::Release);
-        drop(listeners.pop());
-        assert_eq!(next_model_job(&mut jobs).unwrap().bytes, [2]);
-        assert_eq!(next_model_job(&mut jobs).unwrap().bytes, [1]);
-        assert_eq!(next_model_job(&mut jobs).unwrap().bytes, [3]);
-        assert!(next_model_job(&mut jobs).is_none());
-    }
-
-    #[test]
     fn model_preload_keeps_multiple_versions_in_a_bounded_queue() {
         let root = std::env::temp_dir().join(format!("cs2-model-queue-{}", std::process::id()));
         std::fs::write(&root, vec![0; 64]).unwrap();
         let mut bytes = b"PSZ\0".to_vec();
         bytes.extend_from_slice(&0u32.to_le_bytes());
         bytes.extend_from_slice(&16u32.to_le_bytes());
+        let bytes = Arc::new(bytes);
         let mut cache = ResourcePreloads::default();
         for i in 0..2 {
             let source = ResourceCandidate { name: format!("model{i}.psz"), size: 16, priority: 0,
@@ -978,7 +907,7 @@ mod tests {
         let name = "ca01_l_body_1.psz";
         let candidate = resources.resolve_mode_candidate(&format!("psz.int/{name}"), ResourceMode::LooseFirst)?.unwrap();
         let version = EmoteArchiveVersion::observe(candidate).unwrap();
-        let packed = resources.read_candidate(candidate)?;
+        let packed = Arc::new(resources.read_candidate(candidate)?);
         let mut preloads = ResourcePreloads::default();
         preloads.enqueue_model(name, version.clone(), &packed);
         let first = preloads.subscribe_model(&version).expect("worker accepted the packed model");

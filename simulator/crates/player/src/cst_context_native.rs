@@ -11,7 +11,7 @@ use cs2_formats::{ConfigXml, CstlTable};
 use cs2_runtime::{ResourceCandidate, ResourceIndex, ResourceLocation};
 use cs2_runtime::resource_router::{GameLanguage, LocalizedSceneEncoding, ResourceMode};
 use cs2_script::{CstDocument, CstRecord, Instruction, NativeReturn, Operand, Result, ScriptError, Vm};
-use cs2_script::cst_history::{HistorySnapshot, history_blocks, prepend_history_snapshot};
+use cs2_script::cst_history::{HistoryAttachment, HistorySnapshot};
 
 use super::{LogicEvent, LoggingHost, ScriptTextEncoding, native_state_error, native_state_error_owned, read_u32, trim_nul,
     expand_kcs_format, signed_cst_index, write_kcs_terminated};
@@ -1688,7 +1688,7 @@ impl LoggingHost<'_> {
             return Ok(NativeReturn::Continue);
         }
         let mut total = 0usize;
-        let mut collect = |source: &[super::CstRegistration], count: usize| -> Result<Vec<Vec<u8>>> {
+        let mut collect = |source: &[super::CstRegistration], count: usize| -> Result<Vec<HistoryAttachment>> {
             source.iter().take(count).map(|entry| {
                 total = total.checked_add(entry.data.len()).filter(|&total| total <= 256 * 1024 * 1024)
                     .ok_or_else(|| native_state_error("native 981 attached data exceeds 256 MiB"))?;
@@ -1767,7 +1767,7 @@ impl LoggingHost<'_> {
                     let text = &entry.name[..length];
                     name[..text.len()].copy_from_slice(text);
                     Ok(super::CstRegistration { name, value: entry.value,
-                        attachments: Vec::new(), data: Vec::new() })
+                        attachments: Vec::new(), data: Default::default() })
                 }).collect::<Result<Vec<_>>>()?
             };
             self.storage.cst_contexts.get_mut(&handle).unwrap().history = history;
@@ -1792,14 +1792,14 @@ impl LoggingHost<'_> {
             if let Some(last) = self.storage.cst_contexts.get_mut(&handle).unwrap().history.last_mut() {
                 // Same actual storage as 991's compressed variable chain.
                 // Do not tag it or create an independent shadow attachment.
-                last.data = bytes;
+                last.data = bytes.into();
             }
             return Ok(NativeReturn::Continue);
         }
         if index == 979 {
             let Some(entry) = context.history.get(value as usize).filter(|entry| !entry.data.is_empty())
             else { return Ok(NativeReturn::Value(0)); };
-            let file = cs2_formats::CssFile::from_snapshot(&entry.data)
+            let file = cs2_formats::CssFile::from_snapshot(&entry.data.wire_bytes())
                 .map_err(|_| native_state_error("native 979 history attachment is not a valid CSS snapshot"))?;
             let handle = self.allocate_handle();
             self.storage.css_handles.insert(handle, file);
@@ -2349,8 +2349,7 @@ impl LoggingHost<'_> {
             }).collect::<BTreeMap<_, _>>();
             let context = self.storage.cst_contexts.get_mut(&handle).unwrap();
             let last = context.history.last_mut().unwrap();
-            let data = prepend_history_snapshot(&HistorySnapshot { position, numbers, strings }, &last.data)?;
-            last.data = data;
+            last.data.prepend(&HistorySnapshot { position, numbers, strings })?;
             return Ok(NativeReturn::Continue);
         }
         if (requested as i32) < 0 { return Ok(NativeReturn::Value(0)); }
@@ -2358,10 +2357,9 @@ impl LoggingHost<'_> {
         let mut found = None;
         if !history.is_empty() {
             for actual in (0..=usize::min(requested as usize, history.len() - 1)).rev() {
-                let blocks = history_blocks(&history[actual].data)?;
-                if let Some(block) = blocks.into_iter().find(|block| {
-                    actual as u32 != requested || block.position as i32 <= position as i32
-                }) {
+                if let Some(block) = history[actual].data.find(|block_position| {
+                    actual as u32 != requested || block_position as i32 <= position as i32
+                })? {
                     found = Some((actual as u32, block));
                     break;
                 }
@@ -2391,14 +2389,12 @@ impl LoggingHost<'_> {
         if !context.history.is_empty() {
             let selected = usize::min(requested as usize, context.history.len() - 1);
             let data = &context.history[selected].data;
-            if let Some(block) = history_blocks(data)?.into_iter()
-                .find(|block| (block.position as i32) < position as i32)
+            if let Some(block) = data.find(|block_position| (block_position as i32) < position as i32)?
+                && block.offset != 0
+                && let Some(remaining) = data.suffix_from_block(block.offset)
             {
-                if block.offset != 0 {
-                    let remaining = data[block.offset..].to_vec();
-                    // 0x509260 updates the LAST history item before truncation.
-                    context.history.last_mut().unwrap().data = remaining;
-                }
+                // 0x509260 updates the LAST history item before truncation.
+                context.history.last_mut().unwrap().data = remaining;
             }
             context.history[selected].value = position;
         }

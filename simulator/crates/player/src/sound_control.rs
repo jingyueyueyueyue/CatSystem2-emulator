@@ -13,8 +13,10 @@ use cs2_script::{NativeReturn, Vm};
 #[derive(Debug, Default)]
 pub(super) struct HostPauseState {
     pub(super) paused: bool,
+    requested_pause: bool,
     audio_suspended: bool,
     window_audio_suspended: bool,
+    movie_pause: Option<(bool, crate::movie::MovieHostPauseTicket)>,
 }
 
 pub(super) fn audio_channel_for_type(kind: &[u8]) -> Option<AudioChannel> {
@@ -608,6 +610,8 @@ impl HeadlessPlayer {
     /// focus handling). A failed pause still gates frames; a failed resume
     /// retains the host pause so the caller can report/retry the device error.
     pub fn set_host_paused(&mut self, paused: bool) -> anyhow::Result<()> {
+        self.data_services.host_pause.requested_pause = paused;
+        self.data_services.host_pause.movie_pause = None;
         if paused {
             self.data_services.host_pause.paused = true;
         }
@@ -624,11 +628,63 @@ impl HeadlessPlayer {
     /// Clearing this audio-only reason never overrides set_host_paused(true).
     pub fn set_audio_suspended(&mut self, suspended: bool) -> anyhow::Result<()> {
         self.data_services.host_pause.audio_suspended = suspended;
+        self.data_services.host_pause.movie_pause = None;
         let suspended = suspended || self.data_services.host_pause.paused;
         let ordinary = self.audio_host.set_suspended(suspended || self.data_services.host_pause.window_audio_suspended);
         let movies = self.movie_host.set_host_paused(suspended);
         ordinary.and(movies)?;
         Ok(())
+    }
+
+    /// Begin an application transition without waiting on movie decoders.
+    /// A suspended game keeps its frame gated until resume is acknowledged.
+    pub fn begin_host_paused(&mut self, paused: bool) -> anyhow::Result<bool> {
+        let reasons = &mut self.data_services.host_pause;
+        reasons.requested_pause = paused;
+        reasons.paused |= paused;
+        self.begin_movie_lifecycle()
+    }
+
+    /// A focus transition changes physical audio without unpausing the game.
+    pub fn begin_audio_suspended(&mut self, suspended: bool) -> anyhow::Result<bool> {
+        self.data_services.host_pause.audio_suspended = suspended;
+        self.begin_movie_lifecycle()
+    }
+
+    fn begin_movie_lifecycle(&mut self) -> anyhow::Result<bool> {
+        let (requested_pause, audio_suspended, window_audio_suspended, current_movie) = {
+            let reasons = &self.data_services.host_pause;
+            (reasons.requested_pause, reasons.audio_suspended,
+                reasons.window_audio_suspended,
+                reasons.movie_pause.as_ref().map(|(pending, _)| *pending))
+        };
+        let suspended = requested_pause || audio_suspended;
+        let ordinary = self.audio_host.set_suspended(suspended || window_audio_suspended);
+        let movies = if current_movie.unwrap_or_else(|| self.movie_host.host_is_paused()) == suspended {
+            Ok(())
+        } else {
+            self.data_services.host_pause.movie_pause = None;
+            self.movie_host.begin_host_pause(suspended).map(|ticket| {
+                self.data_services.host_pause.movie_pause = Some((suspended, ticket));
+            })
+        };
+        ordinary.and(movies)?;
+        self.poll_host_movie_lifecycle()
+    }
+
+    /// Returns true while waiting for a decoder to apply the current transition.
+    pub fn poll_host_movie_lifecycle(&mut self) -> anyhow::Result<bool> {
+        let pending = self.data_services.host_pause.movie_pause.take();
+        if let Some((suspended, mut ticket)) = pending {
+            let completion = ticket.poll();
+            if matches!(completion, Ok(false)) {
+                self.data_services.host_pause.movie_pause = Some((suspended, ticket));
+                return Ok(true);
+            }
+            completion?;
+        }
+        self.data_services.host_pause.paused = self.data_services.host_pause.requested_pause;
+        Ok(false)
     }
 
     /// Window activation is an independent ordinary-sound suspension reason.

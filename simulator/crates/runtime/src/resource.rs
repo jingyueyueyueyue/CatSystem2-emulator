@@ -306,11 +306,11 @@ pub struct ResourceIndex {
     files: Arc<Vec<DirectoryFile>>,
     archives: Arc<Vec<ArchiveIndex>>,
     candidates: Arc<CandidateDirectory>,
-    diagnostics: Vec<ScanDiagnostic>,
+    diagnostics: Arc<Vec<ScanDiagnostic>>,
     #[serde(default)]
     archive_name_seed: Option<u32>,
     #[serde(default)]
-    archive_name_seeds: Vec<u32>,
+    archive_name_seeds: Arc<Vec<u32>>,
     #[serde(default)]
     game_language: GameLanguage,
     #[serde(default)]
@@ -564,9 +564,9 @@ impl ResourceIndex {
             files: Arc::default(),
             archives: Arc::default(),
             candidates: Arc::default(),
-            diagnostics: Vec::new(),
+            diagnostics: Arc::default(),
             archive_name_seed: name_seeds.first().copied(),
-            archive_name_seeds: name_seeds.clone(),
+            archive_name_seeds: Arc::new(name_seeds.clone()),
             game_language,
             routing: None,
             routing_base: PathBuf::new(),
@@ -655,7 +655,7 @@ impl ResourceIndex {
                     ArchiveStatus::Indexed | ArchiveStatus::NotAnArchive => None,
                 };
                 if let Some(message) = diagnostic {
-                    index.diagnostics.push(ScanDiagnostic {
+                    Arc::make_mut(&mut index.diagnostics).push(ScanDiagnostic {
                         level: ScanDiagnosticLevel::Warning,
                         path: archive.path.clone(),
                         message,
@@ -673,7 +673,7 @@ impl ResourceIndex {
         // production reads silently fall back to the inventory's global sort.
         if let Err(cause) = index.initialize_resource_router() {
             index.routing_error = Some(cause.to_string());
-            index.diagnostics.push(ScanDiagnostic {
+            Arc::make_mut(&mut index.diagnostics).push(ScanDiagnostic {
                 level: ScanDiagnosticLevel::Error, path: PathBuf::from("startup.xml"),
                 message: format!("resource routing initialization: {cause}"),
             });
@@ -1082,7 +1082,7 @@ impl ResourceIndex {
     }
 
     pub fn initialize_resource_router(&mut self) -> RuntimeResult<()> {
-        self.diagnostics.retain(|diagnostic| !diagnostic.message.starts_with(
+        Arc::make_mut(&mut self.diagnostics).retain(|diagnostic| !diagnostic.message.starts_with(
             crate::resource_router::ARCHIVE_LIST_WARNING_PREFIX));
         self.routing_startup = None;
         self.routing_document = Arc::default();
@@ -1122,7 +1122,7 @@ impl ResourceIndex {
         let config = self.routing_document.get().and_then(|document| document.as_ref().ok()).map(Arc::as_ref);
         let mut diagnostics = Vec::new();
         let router = ResourceRouter::from_index(self, config, &base, &mut diagnostics);
-        self.diagnostics.extend(diagnostics);
+        Arc::make_mut(&mut self.diagnostics).extend(diagnostics);
         let router = router?;
         self.routing_base = base;
         self.set_resource_router(router)
@@ -1139,24 +1139,35 @@ impl ResourceIndex {
         if !CONFIG_BOOTSTRAP_PREFIXES.iter().any(|prefix| name.strip_prefix(prefix) == Some("startup.xml")) {
             return None;
         }
-        let candidate = self.resolve(name).ok().flatten()?;
-        let version = crate::emote::EmoteArchiveVersion::observe(candidate);
-        {
-            let cache = self.startup_files.lock().unwrap_or_else(|poison| poison.into_inner());
-            if let Some(entry) = cache.iter().find(|entry| Some(&entry.version) == version.as_ref()) {
-                return Some(Arc::clone(&entry.document));
+        let mut scratch = [0; MAX_PATH_UNITS];
+        let wide = encode_wide_name(name, &mut scratch).ok()?;
+        let mode = self.default_resource_mode(wide).ok()?;
+        let visited = self.with_routed_resource(wide, mode, |candidate, file, metadata| {
+            let version = crate::emote::EmoteArchiveVersion::observe_metadata(candidate.public(), metadata);
+            {
+                let cache = self.startup_files.lock().unwrap_or_else(|poison| poison.into_inner());
+                if let Some(entry) = cache.iter().find(|entry| Some(&entry.version) == version.as_ref()) {
+                    return Ok(Some(Arc::clone(&entry.document)));
+                }
             }
-        }
-        let bytes = self.read_candidate(candidate).ok()?;
-        let document = Arc::new(ConfigXml::parse_runtime(&bytes).ok()?);
-        if let Some(version) = version
-            && crate::emote::EmoteArchiveVersion::observe(candidate).as_ref() == Some(&version)
-        {
-            let mut cache = self.startup_files.lock().unwrap_or_else(|poison| poison.into_inner());
-            if cache.len() == CONFIG_BOOTSTRAP_PREFIXES.len() { cache.remove(0); }
-            cache.push(StartupFile { version, document: Arc::clone(&document) });
-        }
-        Some(document)
+            let Some(bytes) = self.read_routed_bounded(candidate, file, metadata.len(), MAX_RESOURCE_BYTES)? else {
+                return Ok(None);
+            };
+            let Ok(parsed) = ConfigXml::parse_runtime(&bytes) else { return Ok(None) };
+            let document = Arc::new(parsed);
+            if let Some(version) = version
+                && crate::emote::EmoteArchiveVersion::observe(candidate.public()).as_ref() == Some(&version)
+            {
+                let mut cache = self.startup_files.lock().unwrap_or_else(|poison| poison.into_inner());
+                if let Some(entry) = cache.iter().find(|entry| entry.version == version) {
+                    return Ok(Some(Arc::clone(&entry.document)));
+                }
+                if cache.len() == CONFIG_BOOTSTRAP_PREFIXES.len() { cache.remove(0); }
+                cache.push(StartupFile { version, document: Arc::clone(&document) });
+            }
+            Ok(Some(document))
+        });
+        visited.ok().flatten().flatten()
     }
 
     /// The declaration in the same startup XML selected for resource routing.

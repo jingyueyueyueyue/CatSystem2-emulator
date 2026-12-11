@@ -120,8 +120,9 @@ impl ReadAhead {
         let mut reserved = self.entries.iter().map(|entry| entry.reserved).sum::<usize>();
         for request in keep {
             let stamp = match &request {
-                AheadRequest::Named(name) => resources.resolve_mode_candidate(name, ResourceMode::LooseFirst)
-                    .ok().flatten().and_then(ResourceStamp::observe),
+                AheadRequest::Named(name) => resources.with_open_resource(name, ResourceMode::LooseFirst,
+                    |candidate, metadata, _| ResourceStamp::observe_metadata(candidate, metadata))
+                    .ok().flatten().flatten(),
                 AheadRequest::M2Spec(_) => None,
             };
             if let Some(index) = self.entries.iter().position(|entry| entry.request.matches(&request)) {

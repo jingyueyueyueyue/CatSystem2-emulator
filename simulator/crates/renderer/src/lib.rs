@@ -1768,6 +1768,7 @@ struct FramePixels {
     patch: Option<(FramePixelIdentity, Rect)>,
     asset: OnceLock<FrameAsset>,
     asset_revision: OnceLock<u64>,
+    upload_slot: OnceLock<Arc<()>>,
 }
 
 /// Provenance of pixels decoded from an immutable resource frame.
@@ -1804,6 +1805,7 @@ impl FramePixels {
             patch: None,
             asset: OnceLock::new(),
             asset_revision: OnceLock::new(),
+            upload_slot: OnceLock::new(),
         }
     }
 
@@ -1855,6 +1857,17 @@ impl RgbaFrame {
 
     pub fn pixel_identity(&self) -> FramePixelIdentity {
         FramePixelIdentity(Arc::downgrade(&self.pixels))
+    }
+
+    /// Associate these pixels with the producer whose later frames may reuse
+    /// the same device texture. Pixel identity still distinguishes revisions.
+    pub fn with_upload_slot(self, slot: Arc<()>) -> Self {
+        let _ = self.pixels.upload_slot.set(slot);
+        self
+    }
+
+    pub fn upload_slot(&self) -> Option<&Arc<()>> {
+        self.pixels.upload_slot.get()
     }
 
     /// Replace tightly packed RGBA rows, retaining the prior identity and

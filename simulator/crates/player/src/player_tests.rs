@@ -600,7 +600,7 @@
             let mut field = [0; 32];
             field[..name.len()].copy_from_slice(name.as_bytes());
             history.push(CstRegistration {
-                name: field, value: 2, attachments: Vec::new(), data: Vec::new(),
+                name: field, value: 2, attachments: Vec::new(), data: Default::default(),
             });
         }
         let mut player = HeadlessPlayer::open_with_save_root(&root.0, root.0.join("profile"))?;
@@ -765,14 +765,14 @@
             name,
             value: 0xfedc_ba98,
             attachments: vec![[0x5a; 72]],
-            data: b"extra-state".to_vec(),
+            data: b"extra-state".to_vec().into(),
         };
         let current = serialize_cst_table(std::slice::from_ref(&entry), true).unwrap();
         assert_eq!(parse_cst_table(&current).unwrap(), [entry.clone()]);
 
         let without_data = serialize_cst_table(std::slice::from_ref(&entry), false).unwrap();
         let mut expected = entry.clone();
-        expected.data.clear();
+        expected.data = Default::default();
         assert_eq!(parse_cst_table(&without_data).unwrap(), [expected]);
 
         let mut legacy = Vec::new();
@@ -989,7 +989,7 @@
                 name,
                 value: 42,
                 attachments: vec![[0x33; 72]],
-                data: b"payload".to_vec(),
+                data: b"payload".to_vec().into(),
             });
 
         let mut save_args = Vec::new();
@@ -1021,7 +1021,7 @@
         let restored = &host.storage.cst_contexts.get(&context).unwrap().history[0];
         assert_eq!(restored.value, 42);
         assert_eq!(restored.attachments, vec![[0x33; 72]]);
-        assert_eq!(restored.data, b"payload");
+        assert_eq!(restored.data.wire_bytes().as_ref(), b"payload");
 
         let legacy_args: Vec<u8> = [container, 100, context, 1]
             .into_iter().flat_map(u32::to_le_bytes).collect();

@@ -264,16 +264,19 @@ fn load_m2_resource_plan_impl(
             ));
         }
         for name in resources.category_names(category, &decoded).map_err(|e| EmoteError::Backend(e.to_string()))? {
-            let Some(candidate) = resources.resolve_mode_candidate(&name, ResourceMode::LooseFirst)
-                .map_err(|e| EmoteError::Backend(e.to_string()))? else { continue; };
-            let version = EmoteArchiveVersion::observe(candidate).ok_or(EmoteError::InvalidResource("M2 configuration version unavailable"))?;
-            let bytes = resources.read_candidate_bounded(candidate, (*remaining).min(4 * 1024 * 1024))
-                .map_err(|e| EmoteError::Backend(e.to_string()))?.ok_or(EmoteError::Capacity)?;
+            let Some(observed) = resources.with_open_resource(&name, ResourceMode::LooseFirst, |candidate, metadata, read| {
+                let version = EmoteArchiveVersion::observe_metadata(candidate, metadata)
+                    .ok_or(EmoteError::InvalidResource("M2 configuration version unavailable"))?;
+                let bytes = read((*remaining).min(4 * 1024 * 1024))
+                    .map_err(|e| EmoteError::Backend(e.to_string()))?.ok_or(EmoteError::Capacity)?;
+                Ok::<_, EmoteError>((candidate.clone(), version, bytes))
+            }).map_err(|e| EmoteError::Backend(e.to_string()))? else { continue; };
+            let (candidate, version, bytes) = observed?;
             *remaining = remaining.saturating_sub(bytes.len());
-            if EmoteArchiveVersion::observe(candidate).as_ref() != Some(&version) {
+            if EmoteArchiveVersion::observe(&candidate).as_ref() != Some(&version) {
                 return Err(EmoteError::InvalidResource("M2 configuration changed during preparation"));
             }
-            if let Some(identities) = identities { identities.push((candidate.clone(), version)); }
+            if let Some(identities) = identities { identities.push((candidate, version)); }
             return Ok(bytes);
         }
         Err(EmoteError::InvalidResource("M2 configuration not found"))
@@ -461,6 +464,14 @@ pub(super) struct SceneEmoteFrame {
 impl SceneEmoteFrame {
     pub(super) fn draw(&self, canvas: &mut Canvas) -> std::result::Result<usize, EmoteError> {
         submit_rgba(canvas, &self.frame, self.blend)
+    }
+
+    pub(super) fn covered_by(&self, canvas: &Canvas, cover: [i64; 4]) -> bool {
+        self.blend == BlendMode::SourceOver && self.frame.is_valid()
+            && visible_pose_rect(canvas, &self.frame).is_some_and(|bounds| {
+                cover[0] <= bounds[0] && cover[1] <= bounds[1]
+                    && bounds[2] <= cover[2] && bounds[3] <= cover[3]
+            })
     }
 
     #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
@@ -1037,12 +1048,15 @@ impl EmoteNativeServices {
         let filter = self.state.m2_texture_filter(task)
             .ok_or_else(|| unsupported(906, "M2 target has no CPU texture configuration"))?;
         let imports = self.state.state(task).map_or(0, |state| state.successful_resource_imports);
-        let Some(prepared) = self.loads.poll(resources, owner, task, spec, mode, filter, imports, fast_forward, |plan, version| {
-            self.state.cached_m2_model(task, &plan.resource_name, version).map(load_async::CachedModel::Current).or_else(|| {
+        let Some(prepared) = self.loads.poll(resources, owner, task, spec, mode, filter, imports, fast_forward, |plan, source, version| {
+            let model = self.state.cached_m2_model(task, &plan.resource_name, version).map(load_async::CachedModel::Current).or_else(|| {
                 self.state.uses_unfiltered_m2_texture(task)
                     .then(|| ordinary.subscribe_preloaded_model(version))
                     .flatten().map(load_async::CachedModel::Preload)
-            })
+            });
+            let packed = (!matches!(&model, Some(load_async::CachedModel::Current(_))))
+                .then(|| ordinary.packed_model(source, version)).flatten();
+            load_async::ModelCacheHit { model, packed }
         }).map_err(error)? else {
             return Ok(NativeReturn::Retry);
         };

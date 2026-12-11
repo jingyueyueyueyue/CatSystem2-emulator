@@ -1236,18 +1236,8 @@ fn apply_input(player: &mut HeadlessPlayer, kind: u32, a: i32, b: i32) -> Result
                 .map_err(|error| format!("Text key: {error:#}"))?;
             return Ok(());
         }
-        5 => {
-            player.set_host_paused(a == 0).map_err(|error| format!("Pause host: {error:#}"))?;
-            player.apply_host_text_input(MessageTextInputEvent::Focus(a != 0))
-                .map_err(|error| format!("Input focus: {error:#}"))?;
-            return Ok(());
-        }
         6 => InputEvent::KeyDown(InputKey::MouseWheel(a)),
         7 => InputEvent::QuitRequested,
-        8 => {
-            player.set_audio_suspended(a != 0).map_err(|error| format!("Audio focus: {error:#}"))?;
-            return Ok(());
-        }
         9 | 10 => {
             player.apply_host_text_input(if kind == 9 {
                 MessageTextInputEvent::ImeEnabled(a != 0)
@@ -1282,6 +1272,20 @@ pub extern "C" fn cs2_android_input(id: u64, kind: u32, a: i32, b: i32) -> i32 {
             } else {
                 player.restore_resource_cache_budgets();
             }
+            let pending = player.begin_host_paused(a == 0).map_err(|error| format!("Pause host: {error:#}"))?;
+            player.apply_host_text_input(MessageTextInputEvent::Focus(a != 0))
+                .map_err(|error| format!("Input focus: {error:#}"))?;
+            return Ok(i32::from(pending));
+        }
+        if kind == 8 {
+            return player.begin_audio_suspended(a != 0).map(i32::from)
+                .map_err(|error| format!("Audio focus: {error:#}"));
+        }
+        // A lifecycle acknowledgement must be polled even with no surface
+        // or frame scheduled, including while the Activity is in background.
+        if kind == 12 {
+            return player.poll_host_movie_lifecycle().map(i32::from)
+                .map_err(|error| format!("Movie lifecycle: {error:#}"));
         }
         apply_input(player, kind, a, b)?;
         Ok(0)

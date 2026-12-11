@@ -518,6 +518,7 @@ impl Default for DesktopMessageDevice {
 #[derive(Debug)]
 struct MessageSurface {
     generation: u64,
+    upload_slot: Arc<()>,
     visible: Canvas,
     source: Option<Canvas>,
     /// Drawing-context texture: changes only after real full/dirty copies.
@@ -987,7 +988,7 @@ impl DesktopMessageDevice {
         if projection.is_none() {
             let source = RgbaFrame::from_rgba8(
                 surface.submitted.width(), surface.submitted.height(), surface.submitted.pixels().to_vec(),
-            )?;
+            )?.with_upload_slot(Arc::clone(&surface.upload_slot));
             *projection = Some(MessageProjection {
                 source: source.clone(), source_dirty: None, tint: u32::MAX, shift: [0; 2],
                 frame: source, dirty: None,
@@ -1024,6 +1025,7 @@ impl DesktopMessageDevice {
         if shift != [0; 2] {
             frame = shift_message_texture(&frame, shift)?;
         }
+        let frame = frame.with_upload_slot(Arc::clone(&surface.upload_slot));
         cached.tint = tint;
         cached.shift = shift;
         cached.frame = frame.clone();
@@ -1127,6 +1129,7 @@ impl DesktopMessageDevice {
         };
         let surface = MessageSurface {
             generation: object.surface_generation(),
+            upload_slot: Arc::new(()),
             visible: canvas(snapshot.visible_rgba)?,
             source: snapshot.source_rgba.map(canvas).transpose()?,
             submitted: canvas(snapshot.submitted_rgba)?,
@@ -1251,6 +1254,7 @@ impl DesktopMessageDevice {
             object.id(),
             MessageSurface {
                 generation: object.surface_generation(),
+                upload_slot: Arc::new(()),
                 visible: canvas()?,
                 source,
                 submitted: canvas()?,
@@ -2871,6 +2875,7 @@ mod reveal_pixel_tests {
         message.prepare(Some(10), &mut layout).unwrap();
         let mut surface = MessageSurface {
             generation: message.surface_generation(), visible: Canvas::new(16, 9).unwrap(),
+            upload_slot: Arc::new(()),
             source: Some(Canvas::new(16, 9).unwrap()), submitted: Canvas::new(16, 9).unwrap(),
             projection: RefCell::default(), dirty: None, glyphs: BTreeMap::new(),
             reveal_layout: None, reveal_starts: Vec::new(),
@@ -2942,6 +2947,7 @@ mod projection_cache_tests {
         let mut device = DesktopMessageDevice::default();
         device.surfaces.insert(ID, MessageSurface {
             generation: 3,
+            upload_slot: Arc::new(()),
             visible: Canvas::from_rgba8(5, 4, pixels.clone()).unwrap(),
             source: None,
             submitted: Canvas::from_rgba8(5, 4, pixels).unwrap(),

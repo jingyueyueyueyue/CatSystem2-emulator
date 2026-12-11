@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use cs2_formats::CssFile;
 use cs2_runtime::{NativeSequence, ResourceIndex, RuntimeError, native_image_metadata};
+use cs2_runtime::resource_router::ResourceMode;
 use cs2_script::{NativeReturn, Result, ScriptError, Vm};
 
 use super::{expand_kcs_format, native_state_error, read_u32};
@@ -130,24 +131,13 @@ impl OrdinaryNativeServices {
                     if bytes.len() > MAX_BYTES { return Err(native_state_error("native 683 cached resource exceeds 64 MiB")); }
                     bytes.to_vec()
                 } else {
-                    let Some(candidate) = resources.resolve_mode_utf16(
-                        &name.encode_utf16().collect::<Vec<_>>(), cs2_runtime::resource_router::ResourceMode::LooseFirst,
-                    ).map_err(|_| native_state_error("native 683 resource routing failed"))? else {
+                    let Some(bytes) = read_open_resource(resources, &name,
+                        "native 683 resource routing failed", "native 683 resource exceeds 64 MiB",
+                        "native 683 resource read failed",
+                    )?.flatten() else {
                         return Ok(NativeReturn::Value(0));
                     };
-                    let candidate = candidate.value;
-                    if candidate.size > MAX_BYTES as u64 {
-                        return Err(native_state_error("native 683 resource exceeds 64 MiB"));
-                    }
-                    match resources.read_candidate(candidate) {
-                    Ok(bytes) if bytes.len() <= MAX_BYTES => bytes,
-                    Ok(_) => return Err(native_state_error("native 683 resource exceeds 64 MiB")),
-                    Err(RuntimeError::ResourceNotFound(_)) => return Ok(NativeReturn::Value(0)),
-                    Err(RuntimeError::Io { source, .. }) if matches!(source.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
-                    ) => return Ok(NativeReturn::Value(0)),
-                    Err(_) => return Err(native_state_error("native 683 resource read failed")),
-                    }
+                    bytes
                 };
                 let table = GroupPairs::parse(&bytes)?;
                 let handle = self.allocate(next_handle)?;
@@ -380,6 +370,11 @@ impl OrdinaryNativeServices {
         self.preloads.subscribe_model(version)
     }
 
+    pub(super) fn packed_model(&self, source: &cs2_runtime::ResourceCandidate,
+        version: &cs2_runtime::emote::EmoteArchiveVersion) -> Option<Arc<Vec<u8>>> {
+        self.preloads.packed_model(source, version)
+    }
+
     #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
     pub(super) fn stage_preloaded_model(&mut self) {
         if let Some(model) = self.preloads.ready_model() {
@@ -500,7 +495,7 @@ impl super::LoggingHost<'_> {
             name,
             value,
             attachments: Vec::new(),
-            data: Vec::new(),
+            data: Default::default(),
         });
         Ok(NativeReturn::Continue)
     }
@@ -523,28 +518,32 @@ fn read_resource(
         .category_names(category, name)
         .map_err(|_| native_state_error("ordinary native resource category resolution failed"))?;
     for name in names {
-        let Some(candidate) = resources.resolve_mode_utf16(
-            &name.encode_utf16().collect::<Vec<_>>(), cs2_runtime::resource_router::ResourceMode::LooseFirst,
-        ).map_err(|_| native_state_error("ordinary native resource routing failed"))? else {
-            continue;
-        };
-        let candidate = candidate.value;
-        if candidate.size > MAX_BYTES as u64 {
-            return Err(native_state_error(
-                "ordinary native resource exceeds 64 MiB",
-            ));
+        if let Some(bytes) = read_open_resource(resources, &name,
+            "ordinary native resource routing failed", "ordinary native resource exceeds 64 MiB",
+            "ordinary native resource read failed",
+        )? {
+            return Ok(bytes.filter(|bytes| !bytes.is_empty()));
         }
-        return match resources.read_candidate(candidate) {
-            Ok(bytes) if bytes.is_empty() => Ok(None),
-            Ok(bytes) if bytes.len() <= MAX_BYTES => Ok(Some(bytes)),
-            Ok(_) => Err(native_state_error(
-                "ordinary native resource exceeds 64 MiB",
-            )),
+    }
+    Ok(None)
+}
+
+/// An outer `None` allows the next category route. An inner `None` means
+/// the selected source disappeared before its bytes could be read.
+fn read_open_resource(
+    resources: &ResourceIndex, name: &str, route_error: &'static str, size_error: &'static str, read_error: &'static str,
+) -> Result<Option<Option<Vec<u8>>>> {
+    resources.with_open_resource(name, ResourceMode::LooseFirst, |candidate, _, read| {
+        if candidate.size > MAX_BYTES as u64 {
+            return Err(native_state_error(size_error));
+        }
+        match read(MAX_BYTES) {
+            Ok(Some(bytes)) => Ok(Some(bytes)),
+            Ok(None) => Err(native_state_error(size_error)),
             Err(RuntimeError::ResourceNotFound(_)) => Ok(None),
             Err(RuntimeError::Io { source, .. }) if matches!(source.kind(),
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied) => Ok(None),
-            Err(_) => Err(native_state_error("ordinary native resource read failed")),
-        };
-    }
-    Ok(None)
+            Err(_) => Err(native_state_error(read_error)),
+        }
+    }).map_err(|_| native_state_error(route_error))?.transpose()
 }

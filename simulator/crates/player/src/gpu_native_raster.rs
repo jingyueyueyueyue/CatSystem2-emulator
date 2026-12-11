@@ -18,6 +18,7 @@ const SHADER_SOURCE: &str = concat!(
 struct Source {
     identity: FramePixelIdentity,
     asset: Option<(FrameAsset, u64)>,
+    upload_slot: Option<Weak<()>>,
     size: [u32; 2],
     bytes: usize,
     view: wgpu::TextureView,
@@ -850,7 +851,9 @@ impl NativeRaster {
         frame: Option<&RgbaFrame>) -> (wgpu::TextureView, bool, Option<Arc<SourceLayer>>) {
         let Some(frame) = frame else { return (self.empty.clone(), false, None); };
         let size = [frame.width(), frame.height()];
+        let full = cs2_renderer::Rect { x: 0, y: 0, width: size[0], height: size[1] };
         let asset = frame.asset_source().map(|key| (key.clone(), frame.asset_revision()));
+        let upload_slot = frame.upload_slot().map(Arc::downgrade);
         let cached = self.sources.iter().position(|source| source.size == size
             && (source.identity.matches(frame) || asset.as_ref().zip(source.asset.as_ref())
                 .is_some_and(|(current, old)| current == old)));
@@ -865,17 +868,21 @@ impl NativeRaster {
                 && source.identity.same_allocation(previous)).map(|index| (index, region))
         }).filter(|(_, region)| u64::from(region.width) * u64::from(region.height)
             < u64::from(size[0]) * u64::from(size[1]));
-        if let Some((index, region)) = patch
-            && Arc::strong_count(&self.sources[index].layer) == 1 {
-                // Every earlier encoder referencing this layer has already
-                // been submitted. Queue order protects it while a partial
-                // upload replaces the now-unreferenced cache revision.
-                let source = &mut self.sources[index];
-                self.commands.upload_texture(encoder, &source.layer, frame, region);
-                source.identity = frame.pixel_identity();
-                source.asset = asset;
-                source.opaque = !frame.has_alpha();
-                return (source.view.clone(), source.opaque, Some(source.layer.clone()));
+        let slot_index = upload_slot.as_ref().and_then(|slot| self.sources.iter().rposition(|source| {
+            source.size == size && source.upload_slot.as_ref().is_some_and(|old| old.ptr_eq(slot))
+        }));
+        if let Some((index, region)) = patch.or_else(|| slot_index.map(|index| (index, full)))
+            && Arc::strong_count(&self.sources[index].layer) == 1
+            && let Some(mut source) = self.sources.remove(index)
+        {
+            self.commands.upload_texture(encoder, &source.layer, frame, region);
+            source.identity = frame.pixel_identity();
+            source.asset = asset;
+            source.upload_slot = upload_slot;
+            source.opaque = !frame.has_alpha();
+            let result = (source.view.clone(), source.opaque, Some(source.layer.clone()));
+            self.sources.push_back(source);
+            return result;
         }
         let (layer, region) = if let Some((index, region)) = patch {
                 let layer = self.source_layers.acquire(device, size, self.source_budget);
@@ -889,8 +896,7 @@ impl NativeRaster {
                 }, wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 });
                 (layer, region)
         } else {
-            (self.source_layers.acquire(device, size, self.source_budget), cs2_renderer::Rect {
-                x: 0, y: 0, width: size[0], height: size[1] })
+            (self.source_layers.acquire(device, size, self.source_budget), full)
         };
         // Encode the patch after the old-to-new copy. queue.write_texture
         // would execute before this pending encoder and lose the new pixels.
@@ -901,9 +907,9 @@ impl NativeRaster {
         // the full image again on every native dispatcher entry.
         let opaque = !frame.has_alpha();
         if bytes <= self.source_budget {
-            if let Some(index) = asset.as_ref().and_then(|(key, _)| {
+            if let Some(index) = slot_index.or_else(|| asset.as_ref().and_then(|(key, _)| {
                 self.sources.iter().position(|source| source.asset.as_ref().is_some_and(|(old, _)| old == key))
-            }) && let Some(previous) = self.sources.remove(index) {
+            })) && let Some(previous) = self.sources.remove(index) {
                 self.source_bytes -= previous.bytes;
                 self.evict_source_bindings(&previous.view);
             }
@@ -913,7 +919,7 @@ impl NativeRaster {
                 self.evict_source_bindings(&previous.view);
             }
             self.source_bytes += bytes;
-            self.sources.push_back(Source { identity: frame.pixel_identity(), asset, size, bytes,
+            self.sources.push_back(Source { identity: frame.pixel_identity(), asset, upload_slot, size, bytes,
                 view: view.clone(), opaque, layer: layer.clone() });
         }
         (view, opaque, Some(layer))

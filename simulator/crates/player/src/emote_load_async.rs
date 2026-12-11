@@ -2,8 +2,11 @@
 //! happens exclusively when the original caller polls its retained request.
 use super::*;
 use crate::resource_preload::ModelSubscription;
+use crate::resource_workers::{self, Priority};
 use cs2_runtime::{ResourceCandidate, emote::CpuMotionModel};
-use std::{collections::BTreeSet, sync::{Mutex, Weak, mpsc, atomic::{AtomicUsize, Ordering}}, time::{Duration, Instant}};
+use std::{collections::BTreeSet, sync::{Mutex, Weak, atomic::{AtomicUsize, Ordering}}, time::{Duration, Instant}};
+#[cfg(test)]
+use std::sync::mpsc;
 
 const MAX_PENDING: usize = 16;
 const MAX_PACKED: usize = 64 * 1024 * 1024;
@@ -28,12 +31,18 @@ pub(super) enum CachedModel {
     Current(Arc<CpuMotionModel>),
     Preload(ModelSubscription),
 }
+#[derive(Default)]
+pub(super) struct ModelCacheHit {
+    pub(super) model: Option<CachedModel>,
+    pub(super) packed: Option<Arc<Vec<u8>>>,
+}
 struct PlanWork {
     plan: EmoteM2ResourcePlan,
     source: ResourceCandidate,
     version: EmoteArchiveVersion,
     identities: Vec<(ResourceCandidate, EmoteArchiveVersion)>,
     config_us: u128,
+    packed: Option<Arc<Vec<u8>>>,
 }
 impl PlanWork {
     fn reuse(self, model: Arc<CpuMotionModel>, preload_wait_us: Option<u128>) -> Prepared {
@@ -97,7 +106,6 @@ struct Job {
 #[derive(Default)]
 pub(super) struct Loads {
     resources: Option<Arc<ResourceIndex>>,
-    worker: Option<mpsc::SyncSender<Job>>,
     pending: BTreeMap<u32, Pending>,
     cancelled: BTreeSet<u32>,
     budget: Arc<AtomicUsize>,
@@ -135,7 +143,7 @@ impl Loads {
     }
     pub(super) fn poll(&mut self, resources: &ResourceIndex, owner: u32, target: u32,
         spec: &[u8], mode: u32, filter: u32, imports: u32, fast_forward: bool,
-        mut cached: impl FnMut(&EmoteM2ResourcePlan, &EmoteArchiveVersion) -> Option<CachedModel>,
+        mut cached: impl FnMut(&EmoteM2ResourcePlan, &ResourceCandidate, &EmoteArchiveVersion) -> ModelCacheHit,
     ) -> std::result::Result<Option<Prepared>, EmoteError> {
         #[cfg(not(all(windows, feature = "gpu-raster")))]
         let _ = fast_forward;
@@ -174,37 +182,27 @@ impl Loads {
             return Err(rejected("M2 preparation target changed"));
         }
         if let Some(work) = pending.next.take() {
-            if self.resources.is_none() { self.resources = Some(Arc::new(resources.clone())); }
-            if self.worker.is_none() {
-                match start_worker() {
-                    Ok(worker) => self.worker = Some(worker),
-                    Err(cause) => { self.pending.remove(&owner); return Err(cause); }
-                }
-            }
-            let job = Job { resources: self.resources.as_ref().unwrap().clone(), work,
+            let resources = self.resources.get_or_insert_with(|| Arc::new(resources.clone())).clone();
+            let job = Job { resources, work,
                 filter: pending.filter, result: Arc::downgrade(&pending.result), budget: self.budget.clone(),
                 #[cfg(test)] gate: self.gate.clone(),
             };
-            match self.worker.as_ref().unwrap().try_send(job) {
-                Ok(()) => {},
-                Err(mpsc::TrySendError::Full(job)) => pending.next = Some(job.work),
-                Err(mpsc::TrySendError::Disconnected(_)) => {
-                    self.worker = None;
-                    self.pending.remove(&owner);
-                    return Err(rejected("M2 preparation worker disconnected"));
-                }
+            if let Err(job) = resource_workers::submit(Priority::Demand, job, run_job) {
+                pending.next = Some(job.work);
             }
             return Ok(None);
         }
         let Some(result) = result else { return Ok(None); };
         let stage = match result { Ok(stage) => stage, Err(cause) => { self.pending.remove(&owner); return Err(cause); } };
         let prepared = match stage {
-            Stage::Plan(work) => {
+            Stage::Plan(mut work) => {
                 if work.identities.iter().any(|(candidate, version)| EmoteArchiveVersion::observe(candidate).as_ref() != Some(version)) {
                     self.pending.remove(&owner);
                     return Err(rejected("M2 preparation configuration changed"));
                 }
-                match cached(&work.plan, &work.version) {
+                let hit = cached(&work.plan, &work.source, &work.version);
+                work.packed = hit.packed;
+                match hit.model {
                     Some(CachedModel::Current(model)) => work.reuse(model, None),
                     Some(CachedModel::Preload(subscription)) => match subscription.poll_model() {
                         Some(Ok(model)) => work.reuse(model, Some(0)),
@@ -247,27 +245,20 @@ impl Loads {
     }
 }
 
-fn start_worker() -> std::result::Result<mpsc::SyncSender<Job>, EmoteError> {
-    // Jobs and completed result slots share an explicit 512MiB reservation pool.
-    let (sender, receiver) = mpsc::sync_channel::<Job>(1);
-    std::thread::Builder::new().name("cs2-m2-cold-prepare".into()).spawn(move || {
-        while let Ok(job) = receiver.recv() {
-            if job.result.strong_count() == 0 { continue; }
-            #[cfg(test)]
-            if matches!(&job.work, Work::Model(_)) {
-                if let Some(gate) = &job.gate { let _ = gate.lock().unwrap().recv(); }
-            }
-            if job.result.strong_count() == 0 { continue; }
-            let result = match job.work {
-                Work::Plan(spec) => plan(&job.resources, &spec).map(Stage::Plan),
-                Work::Model(work) => prepare(&job.resources, work, job.filter, job.budget).map(Stage::Ready),
-            };
-            if let Some(slot) = job.result.upgrade() {
-                if let Ok(mut slot) = slot.lock() { *slot = Some(result); }
-            }
-        }
-    }).map_err(|cause| EmoteError::Backend(cause.to_string()))?;
-    Ok(sender)
+fn run_job(job: Job) {
+    if job.result.strong_count() == 0 { return; }
+    #[cfg(test)]
+    if matches!(&job.work, Work::Model(_)) && let Some(gate) = &job.gate && let Ok(gate) = gate.lock() {
+        let _ = gate.recv();
+    }
+    if job.result.strong_count() == 0 { return; }
+    let result = match job.work {
+        Work::Plan(spec) => plan(&job.resources, &spec).map(Stage::Plan),
+        Work::Model(work) => prepare(&job.resources, work, job.filter, job.budget).map(Stage::Ready),
+    };
+    if let Some(slot) = job.result.upgrade() && let Ok(mut slot) = slot.lock() {
+        *slot = Some(result);
+    }
 }
 
 fn plan(resources: &ResourceIndex, spec: &[u8]) -> std::result::Result<PlanWork, EmoteError> {
@@ -278,23 +269,31 @@ fn plan(resources: &ResourceIndex, spec: &[u8]) -> std::result::Result<PlanWork,
     if invalid || plan.resource_name.is_empty() || plan.resource_name.contains(&0) {
         return Err(rejected("M2 resource name"));
     }
-    let mut source = None;
+    let mut selected = None;
     for name in resources.category_names(&plan.resource_category, &name).map_err(|cause| EmoteError::Backend(cause.to_string()))? {
-        if let Some(candidate) = resources.resolve_mode_candidate(&name, ResourceMode::LooseFirst)
-            .map_err(|cause| EmoteError::Backend(cause.to_string()))? { source = Some(candidate); break; }
+        if let Some(source) = resources.with_open_resource(&name, ResourceMode::LooseFirst, |candidate, metadata, _| {
+            EmoteArchiveVersion::observe_metadata(candidate, metadata)
+                .map(|version| (candidate.clone(), version))
+                .ok_or_else(|| rejected("M2 resource version unavailable"))
+        }).map_err(|cause| EmoteError::Backend(cause.to_string()))? {
+            selected = Some(source?);
+            break;
+        }
     }
-    let source = source.ok_or(rejected("M2 resource not found"))?;
-    let version = EmoteArchiveVersion::observe(source).ok_or(rejected("M2 resource version unavailable"))?;
+    let (source, version) = selected.ok_or(rejected("M2 resource not found"))?;
     identities.push((source.clone(), version.clone()));
-    Ok(PlanWork { plan, source: source.clone(), version, identities, config_us: started.elapsed().as_micros() })
+    Ok(PlanWork { plan, source, version, identities, config_us: started.elapsed().as_micros(), packed: None })
 }
 
 fn prepare(resources: &ResourceIndex, work: PlanWork, filter: u32, budget: Arc<AtomicUsize>) -> PreparedResult {
     let mut charge = Charge::reserve(budget)?;
-    let PlanWork { plan, source, version, identities, config_us } = work;
+    let PlanWork { plan, source, version, identities, config_us, packed } = work;
     let started = Instant::now();
-    let packed = resources.read_candidate_bounded(&source, MAX_PACKED)
-        .map_err(|cause| EmoteError::Backend(cause.to_string()))?.ok_or(EmoteError::Capacity)?;
+    let packed = match packed.filter(|bytes| bytes.len() <= MAX_PACKED) {
+        Some(bytes) => bytes,
+        None => Arc::new(resources.read_candidate_bounded(&source, MAX_PACKED)
+            .map_err(|cause| EmoteError::Backend(cause.to_string()))?.ok_or(EmoteError::Capacity)?),
+    };
     if packed.starts_with(b"PSZ\0") && packed.get(8..12)
         .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()) as usize).is_none_or(|size| size > charge.bytes) {
         return Err(EmoteError::Capacity);
@@ -464,18 +463,18 @@ mod tests {
         std::fs::create_dir(&root)?;
         let resources = ResourceIndex::scan(&root)?;
         let mut loads = Loads::default();
-        assert!(loads.poll(&resources, 1, 2, b"actor", 7, 0, 0, false, |_, _| None)?.is_none());
+        assert!(loads.poll(&resources, 1, 2, b"actor", 7, 0, 0, false, |_, _, _| ModelCacheHit::default())?.is_none());
         assert_eq!(loads.saved(1), Some((2, b"actor".to_vec(), 7)));
-        assert!(loads.poll(&resources, 1, 2, b"changed", 0, 1, 0, false, |_, _| None).is_err());
+        assert!(loads.poll(&resources, 1, 2, b"changed", 0, 1, 0, false, |_, _, _| ModelCacheHit::default()).is_err());
         assert!(!loads.has_pending());
-        assert!(loads.poll(&resources, 1, 2, b"actor", 7, 0, 0, false, |_, _| None)?.is_none());
+        assert!(loads.poll(&resources, 1, 2, b"actor", 7, 0, 0, false, |_, _, _| ModelCacheHit::default())?.is_none());
         loads.pending.get_mut(&1).unwrap().started = Instant::now() - TIMEOUT;
-        assert!(loads.poll(&resources, 1, 2, b"changed", 0, 0, 0, false, |_, _| None).err().unwrap().to_string().contains("timed out"));
+        assert!(loads.poll(&resources, 1, 2, b"changed", 0, 0, 0, false, |_, _, _| ModelCacheHit::default()).err().unwrap().to_string().contains("timed out"));
         assert!(!loads.has_pending());
-        assert!(loads.poll(&resources, 1, 2, b"actor", 7, 0, 0, false, |_, _| None)?.is_none());
+        assert!(loads.poll(&resources, 1, 2, b"actor", 7, 0, 0, false, |_, _, _| ModelCacheHit::default())?.is_none());
         loads.cancel_target(2);
         assert!(loads.has_pending(), "a surviving caller must consume its cancelled native before graph capture");
-        assert!(loads.poll(&resources, 1, 2, b"actor", 7, 0, 0, false, |_, _| None).is_err());
+        assert!(loads.poll(&resources, 1, 2, b"actor", 7, 0, 0, false, |_, _, _| ModelCacheHit::default()).is_err());
         assert!(!loads.has_pending());
         drop(loads); std::fs::remove_dir_all(root)?;
         Ok(())
@@ -488,10 +487,10 @@ mod tests {
         std::fs::create_dir(&root)?;
         let resources = ResourceIndex::scan(&root)?;
         let mut loads = Loads::default();
-        assert!(loads.poll(&resources, 1, 2, b"actor", 0, 0, 0, false, |_, _| None)?.is_none());
+        assert!(loads.poll(&resources, 1, 2, b"actor", 0, 0, 0, false, |_, _, _| ModelCacheHit::default())?.is_none());
         let started = Instant::now();
         loop {
-            match loads.poll(&resources, 1, 2, b"actor", 0, 0, 0, false, |_, _| None) {
+            match loads.poll(&resources, 1, 2, b"actor", 0, 0, 0, false, |_, _, _| ModelCacheHit::default()) {
                 Err(_) => break,
                 Ok(None) => std::thread::yield_now(),
                 Ok(Some(_)) => panic!("an absent configuration cannot report a committed model"),
