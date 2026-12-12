@@ -4,7 +4,8 @@ use std::{cell::RefCell, collections::VecDeque, sync::{Arc, Weak}};
 use cs2_runtime::{ResourceCandidate, ResourceIndex, RuntimeError, RuntimeResult,
     engine_identity_quirks::ReviewedEngine, resource_router::ResourceMode};
 
-use super::{LoggingHost, resource_preload::ResourceStamp};
+use super::LoggingHost;
+use cs2_runtime::ResourceStamp;
 
 #[derive(Default)]
 pub(super) struct CompatibilityDigests {

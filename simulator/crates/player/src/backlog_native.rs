@@ -7,7 +7,8 @@ use cs2_script::{CstDocument, NativeReturn, Result, Vm};
 use super::{LoggingHost, LogicEvent, ScriptTextEncoding, cp932_to_utf8,
     expand_kcs_format, native_state_error, read_u32, trim_nul};
 use super::cst_context_native::{decode_cst_dialogue, repair_routed_scene_text};
-use super::resource_preload::{ResourceStamp, SourcedResource};
+use super::resource_preload::SourcedResource;
+use cs2_runtime::ResourceStamp;
 use super::resource_workers::{self, Priority};
 use super::string_native::expand_shared_strings;
 

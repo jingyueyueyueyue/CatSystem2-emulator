@@ -6,6 +6,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use super::{HeadlessPlayer, tweet_platform as platform};
 
 const BODY_LIMIT: usize = 65 * 1024 * 1024;
+const WIRE_HEADER: usize = 20;
 #[derive(Default)]
 struct State { next: u64, closed: bool, pending: BTreeMap<u64, Pending> }
 struct Pending { wire: Vec<u8>, operation: u32, delivered: bool, result: Option<Receipt> }
@@ -24,16 +25,16 @@ impl Bridge {
         state.pending.clear();
         wake.notify_all();
     }
-    fn issue(&self, task: u32, operation: u32, payload: Vec<u8>) -> Result<Receipt> {
-        if payload.len() > BODY_LIMIT { bail!("Tweet host request exceeds65 MiB"); }
+    fn issue(&self, task: u32, operation: u32, prefix: &[u8], fields: &[&[u8]]) -> Result<Receipt> {
+        // Build the complete v1 message outside the queue lock. Only the
+        // request id depends on the queue, even for a 64 MiB attachment.
+        let mut wire = encode_request(task, operation, prefix, fields)?;
         let (lock, wake) = &*self.0;
         let mut state = lock.lock().map_err(|_| anyhow::anyhow!("Tweet host queue poisoned"))?;
         if state.closed { bail!("Tweet host session closed; in-flight submission must not be replayed"); }
         let id = state.next.checked_add(1).ok_or_else(|| anyhow::anyhow!("Tweet host ids exhausted"))?;
         state.next = id;
-        let mut wire = 1u32.to_le_bytes().to_vec();
-        wire.extend(id.to_le_bytes()); wire.extend(task.to_le_bytes()); wire.extend(operation.to_le_bytes());
-        wire.extend(payload);
+        wire[4..12].copy_from_slice(&id.to_le_bytes());
         state.pending.insert(id, Pending { wire, operation, delivered: false, result: None });
         loop {
             if state.closed { bail!("Tweet host session closed; no submission retry"); }
@@ -69,22 +70,35 @@ impl Bridge {
     }
 }
 
-fn field(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
-    out.extend(u32::try_from(bytes.len())?.to_le_bytes()); out.extend(bytes); Ok(())
+fn encode_request(task: u32, operation: u32, prefix: &[u8], fields: &[&[u8]]) -> Result<Vec<u8>> {
+    let mut size = prefix.len();
+    for field in fields {
+        size = size.saturating_add(4).saturating_add(field.len());
+    }
+    if size > BODY_LIMIT { bail!("Tweet host request exceeds65 MiB"); }
+    let mut wire = Vec::with_capacity(WIRE_HEADER + size);
+    wire.extend(1u32.to_le_bytes());
+    wire.extend(0u64.to_le_bytes());
+    wire.extend(task.to_le_bytes());
+    wire.extend(operation.to_le_bytes());
+    wire.extend_from_slice(prefix);
+    for field in fields {
+        wire.extend((field.len() as u32).to_le_bytes());
+        wire.extend_from_slice(field);
+    }
+    Ok(wire)
 }
 impl Backend {
     pub(super) fn request(&self, method: &str, url: &str, header: &str, content: &str, bytes: &[u8]) -> Result<platform::Response> {
         let Some(bridge) = &self.bridge else { return platform::request(method, url, header, content, bytes); };
-        let mut payload = Vec::new();
-        for bytes in [method.as_bytes(), url.as_bytes(), header.as_bytes(), content.as_bytes(), bytes] { field(&mut payload, bytes)?; }
-        let response = bridge.issue(self.task, 1, payload)?;
+        let response = bridge.issue(self.task, 1, &[],
+            &[method.as_bytes(), url.as_bytes(), header.as_bytes(), content.as_bytes(), bytes])?;
         Ok(platform::Response { status: response.value, bytes: response.bytes })
     }
     pub(super) fn edit(&self, caption: &str, prompt: &str, initial: &str, limit: usize) -> Result<Option<String>> {
         let Some(bridge) = &self.bridge else { return platform::edit(caption, prompt, initial, limit); };
-        let mut payload = u32::try_from(limit)?.to_le_bytes().to_vec();
-        for text in [caption, prompt, initial] { field(&mut payload, text.as_bytes())?; }
-        let result = bridge.issue(self.task, 2, payload)?;
+        let result = bridge.issue(self.task, 2, &u32::try_from(limit)?.to_le_bytes(),
+            &[caption.as_bytes(), prompt.as_bytes(), initial.as_bytes()])?;
         if result.outcome == 1 { return Ok(None); }
         let text = String::from_utf8(result.bytes)?;
         if text.encode_utf16().count() > limit { bail!("Tweet edit exceeds UTF16 limit"); }
@@ -92,14 +106,13 @@ impl Backend {
     }
     pub(super) fn open_url(&self, url: &str) -> Result<()> {
         let Some(bridge) = &self.bridge else { return platform::open_url(url); };
-        let mut payload = Vec::new(); field(&mut payload, url.as_bytes())?;
-        bridge.issue(self.task, 3, payload)?; Ok(())
+        bridge.issue(self.task, 3, &[], &[url.as_bytes()])?;
+        Ok(())
     }
     pub(super) fn edit_tweet(&self, prompt: &str, initial: &str, suffix: &str) -> Result<platform::EditorResult> {
         let Some(bridge) = &self.bridge else { return platform::edit_tweet(prompt, initial, suffix); };
-        let mut payload = 1023u32.to_le_bytes().to_vec();
-        for text in ["Tweet", prompt, initial, suffix] { field(&mut payload, text.as_bytes())?; }
-        let result = bridge.issue(self.task, 6, payload)?;
+        let result = bridge.issue(self.task, 6, &1023u32.to_le_bytes(),
+            &[b"Tweet", prompt.as_bytes(), initial.as_bytes(), suffix.as_bytes()])?;
         Ok(match result.outcome {
             1 => platform::EditorResult::Cancelled, 3 => platform::EditorResult::Forget,
             _ => {
@@ -112,8 +125,7 @@ impl Backend {
     pub(super) fn protect(&self, bytes: &[u8], seal: bool) -> Result<Vec<u8>> {
         let Some(bridge) = &self.bridge else { return if seal { platform::seal(bytes) } else { platform::unseal(bytes) }; };
         if bytes.len() > 32768 { bail!("Tweet credential data exceeds32 KiB"); }
-        let mut payload = Vec::new(); field(&mut payload, bytes)?;
-        Ok(bridge.issue(self.task, if seal {4} else {5}, payload)?.bytes)
+        Ok(bridge.issue(self.task, if seal {4} else {5}, &[], &[bytes])?.bytes)
     }
 }
 
@@ -148,6 +160,15 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn tweet_wire_preserves_editor_prefix_and_checks_size_before_copy() -> Result<()> {
+        let wire = encode_request(17, 6, &1023u32.to_le_bytes(), &[b"Tweet", b"", b"a\0b"])?;
+        assert_eq!(&wire[WIRE_HEADER..], b"\xff\x03\0\0\x05\0\0\0Tweet\0\0\0\0\x03\0\0\0a\0b");
+        let chunk = vec![0; 1024 * 1024];
+        assert!(encode_request(17, 1, &[], &[chunk.as_slice(); 65]).is_err());
+        Ok(())
+    }
 
     #[test]
     fn tweet_editor_host_error_finishes_as_cancellation() -> Result<()> {
@@ -205,6 +226,54 @@ mod tests {
         result?;
         assert_eq!(status.load(Ordering::Acquire), 6);
         assert!(outcome.diagnostics.iter().any(|line| line.contains("editor closed")));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "offline host transfer benchmark; enable perf-allocations for request bytes"]
+    fn benchmark_tweet_host_transfer() -> Result<()> {
+        let bridge = Bridge::default();
+        let backend = Backend { bridge: Some(bridge.clone()), task: 42 };
+        let body = vec![0xa5; 4 * 1024 * 1024];
+        let host = std::thread::spawn(move || {
+            for id in 1..=24u64 {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let wire = loop {
+                    if let Some(wire) = bridge.take() { break wire; }
+                    if Instant::now() >= deadline {
+                        bridge.cancel();
+                        panic!("host request timed out");
+                    }
+                    std::thread::yield_now();
+                };
+                bridge.complete(id, 0, 200, Vec::new()).unwrap();
+                assert_eq!(wire[0..4], 1u32.to_le_bytes());
+                assert_eq!(wire[4..12], id.to_le_bytes());
+                assert_eq!(wire[12..16], 42u32.to_le_bytes());
+                assert_eq!(wire[16..20], 1u32.to_le_bytes());
+                let mut rest = &wire[20..];
+                for value in ["POST", "https://example.invalid/media", "fixture", "application/octet-stream"] {
+                    assert_eq!(rest[..4], (value.len() as u32).to_le_bytes());
+                    assert_eq!(&rest[4..4 + value.len()], value.as_bytes());
+                    rest = &rest[4 + value.len()..];
+                }
+                assert_eq!(rest[..4], (4u32 * 1024 * 1024).to_le_bytes());
+                assert_eq!(rest.len(), 4 + 4 * 1024 * 1024);
+                assert!(rest[4..].iter().all(|&byte| byte == 0xa5));
+            }
+        });
+        for frame in 0..24 {
+            let started = Instant::now();
+            let (result, detail) = crate::perf_detail::HostPerfDetails::capture(false, || {
+                backend.request("POST", "https://example.invalid/media", "fixture", "application/octet-stream", &body)
+            });
+            let elapsed = started.elapsed().as_micros();
+            assert_eq!(result?.status, 200);
+            if frame >= 4 {
+                println!("transfer sample={frame} us={elapsed} {}", detail.rows(0, frame, 0).trim());
+            }
+        }
+        host.join().unwrap();
         Ok(())
     }
 }

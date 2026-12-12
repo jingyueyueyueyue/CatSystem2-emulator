@@ -3,7 +3,7 @@
 use super::*;
 use crate::resource_preload::{PreparedRead, WarmFrame};
 use cs2_runtime::graph_serde::{Deserialize, Serialize};
-use cs2_runtime::{ResourceIndex, ResourceLocation, emote::EmoteArchiveVersion, resource_router::ResourceMode};
+use cs2_runtime::{ResourceIndex, ResourceLocation, ResourceStamp, resource_router::ResourceMode};
 use std::{path::PathBuf, sync::{Mutex, Weak, atomic::{AtomicUsize, Ordering}}, time::{Duration, Instant}};
 
 #[cfg(test)]
@@ -53,10 +53,13 @@ impl From<PrepareError> for cs2_script::ScriptError {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum AssetState { Probed, Loaded, LivePreload }
+
 struct Asset {
     name: String,
-    source: Option<(ResourceCandidate, EmoteArchiveVersion)>,
-    loaded: bool,
+    source: Option<(ResourceCandidate, ResourceStamp)>,
+    state: AssetState,
     bytes: Option<Arc<Vec<u8>>>,
     frames: BTreeMap<u32, Result<Option<RgbaFrame>>>,
     animated: Option<Arc<animation_frames::Source>>,
@@ -69,7 +72,7 @@ pub(super) struct Ready {
     assets: Vec<Asset>,
     pub(super) aliases: Option<cs2_formats::animation_alias::AnimationAliases>,
     pub(super) configuration: Option<(bool, usize)>,
-    setup: Option<(ResourceCandidate, Option<EmoteArchiveVersion>)>,
+    setup: Option<(ResourceCandidate, Option<ResourceStamp>)>,
     pub(super) read_us: u128,
     pub(super) decode_us: u128,
     pub(super) wall_us: u128,
@@ -85,39 +88,50 @@ pub(super) struct RawFrame {
 }
 impl Ready {
     pub(super) fn prefer_live_preloads(&mut self, contains: impl Fn(&str) -> bool) {
-        self.assets.retain(|asset| !contains(&asset.name));
+        // Route name and existence queries through the live cache. A frame
+        // prepared from its exact allocation is still usable at commit.
+        for asset in &mut self.assets {
+            if contains(&asset.name) { asset.state = AssetState::LivePreload; }
+        }
     }
 
     pub(super) fn asset(&self, name: &str, raw: bool) -> Option<Option<(String, Arc<Vec<u8>>)>> {
-        self.assets.iter().find(|asset| asset.loaded && asset.name.eq_ignore_ascii_case(name)).map(|asset|
+        self.assets.iter().find(|asset| asset.state == AssetState::Loaded && asset.name.eq_ignore_ascii_case(name)).map(|asset|
             asset.bytes.as_ref().filter(|bytes| raw || !bytes.is_empty()).map(|bytes|
                 (asset.source.as_ref().map_or_else(|| name.to_owned(), |(source, _)| source.name.clone()), bytes.clone())))
     }
     pub(super) fn exists(&self, name: &str) -> Option<bool> {
-        self.assets.iter().find(|asset| asset.name.eq_ignore_ascii_case(name)).map(|asset| asset.source.is_some())
+        self.assets.iter().find(|asset| asset.state != AssetState::LivePreload && asset.name.eq_ignore_ascii_case(name))
+            .map(|asset| asset.source.is_some())
     }
     pub(super) fn frame(&self, bytes: &[u8], id: u32) -> Option<Result<Option<RgbaFrame>>> {
         // Ready::asset lends clones of these retained immutable allocations.
         // Exact slice identity proves the matching decode without rescanning
         // a potentially large encoded HG for every animation frame. A copied
         // slice safely falls back to the normal decoder instead of guessing.
-        self.assets.iter().find(|asset| asset.bytes.as_ref().is_some_and(|source| std::ptr::eq(source.as_slice(), bytes)))?
-            .frames.get(&id).cloned()
+        self.assets.iter().find_map(|asset| {
+            let source = asset.bytes.as_ref()?;
+            if !std::ptr::eq(source.as_slice(), bytes) { return None; }
+            asset.frames.get(&id).cloned()
+        })
     }
     pub(super) fn animated_source(&self, bytes: &[u8]) -> Option<Arc<animation_frames::Source>> {
-        self.assets.iter().find(|asset| asset.bytes.as_ref().is_some_and(|source| std::ptr::eq(source.as_slice(), bytes)))?
-            .animated.clone()
+        self.assets.iter().find_map(|asset| {
+            let source = asset.bytes.as_ref()?;
+            if !std::ptr::eq(source.as_slice(), bytes) { return None; }
+            asset.animated.clone()
+        })
     }
     fn validate(&self, resources: &ResourceIndex) -> Result<()> {
         for asset in &self.assets {
             let current = resources.with_open_resource(&asset.name, ResourceMode::LooseFirst, |source, metadata, _| {
-                EmoteArchiveVersion::observe_metadata(source, metadata).map(|stamp| (source.clone(), stamp))
+                ResourceStamp::observe_metadata(source, metadata).map(|stamp| (source.clone(), stamp))
                     .ok_or_else(|| native_state_error("image material source version unavailable during publication"))
             }).map_err(|_| native_state_error("image material source routing changed"))?.transpose()?;
             if current != asset.source { return Err(native_state_error("image material source changed during preparation")); }
         }
         if let Some((source, version)) = &self.setup
-            && EmoteArchiveVersion::observe(source) != *version {
+            && ResourceStamp::observe(source) != *version {
             return Err(native_state_error("image material setup.xml changed during preparation"));
         }
         Ok(())
@@ -454,30 +468,37 @@ impl Builder<'_> {
     fn probe(&mut self, name: &str) -> Result<bool> {
         if let Some(asset) = self.ready.assets.iter().find(|asset| asset.name.eq_ignore_ascii_case(name)) { return Ok(asset.source.is_some()); }
         let source = self.resources.with_open_resource(name, ResourceMode::LooseFirst, |candidate, metadata, _| {
-            EmoteArchiveVersion::observe_metadata(candidate, metadata).map(|stamp| (candidate.clone(), stamp))
+            ResourceStamp::observe_metadata(candidate, metadata).map(|stamp| (candidate.clone(), stamp))
                 .ok_or_else(|| native_state_error("image material source version unavailable"))
         }).map_err(|_| native_state_error("image animation resource routing failed"))?.transpose()?;
         let exists = source.is_some();
-        self.ready.assets.push(Asset { name: name.to_owned(), source, loaded: false, bytes: None,
+        self.ready.assets.push(Asset { name: name.to_owned(), source, state: AssetState::Probed, bytes: None,
             frames: BTreeMap::new(), animated: None });
         Ok(exists)
     }
     fn read(&mut self, name: &str, cst: bool) -> PrepareResult<Option<Arc<Vec<u8>>>> {
-        if let Some(asset) = self.ready.assets.iter().find(|asset| asset.loaded && asset.name.eq_ignore_ascii_case(name)) { return Ok(asset.bytes.clone()); }
+        if let Some(asset) = self.ready.assets.iter().find(|asset| asset.state == AssetState::Loaded && asset.name.eq_ignore_ascii_case(name)) { return Ok(asset.bytes.clone()); }
         if self.owner.strong_count() == 0 { return Err(native_state_error("image material cancelled").into()); }
         if name.encode_utf16().count() >= 260 { return Err(native_state_error("image manager name exceeds 259 UTF-16 units").into()); }
         let started = Instant::now();
-        let mut asset = Asset { name: name.to_owned(), source: None, loaded: true, bytes: None,
+        let mut asset = Asset { name: name.to_owned(), source: None, state: AssetState::Loaded, bytes: None,
             frames: BTreeMap::new(), animated: None };
         let staged = self.resources.with_open_resource(name, ResourceMode::LooseFirst, |candidate, metadata, read| -> PrepareResult<_> {
             if candidate.size > MAX_FILE as u64 { return Err(native_state_error(if cst { "CST resource exceeds 64 MiB" } else { "image manager resource exceeds 64 MiB" }).into()); }
-            let version = EmoteArchiveVersion::observe_metadata(candidate, metadata)
+            let version = ResourceStamp::observe_metadata(candidate, metadata)
                 .ok_or_else(|| native_state_error("image material source version unavailable"))?;
             let remaining = MAX_SOURCE.saturating_sub(self.ready.source_bytes).min(MAX_FILE);
             let read_limit = usize::try_from(version.payload_size()).ok().filter(|&size| size <= remaining)
                 .ok_or_else(|| native_state_error("image material source bytes exceed bounded preparation pool"))?;
             let charge = Charge::reserve(read_limit).ok_or(PrepareError::Contended)?;
-            let bytes = if let Some(bytes) = self.ahead.iter().find_map(|prepared| prepared.current_bytes(candidate, &version)) {
+            // A list may address one routed payload under several names.
+            // Keep per-name validation and charging while sharing its bytes.
+            let cached = self.ready.assets.iter().find_map(|asset| {
+                let (source, stamp) = asset.source.as_ref()?;
+                if source != candidate || stamp != &version { return None; }
+                asset.bytes.clone()
+            }).or_else(|| self.ahead.iter().find_map(|prepared| prepared.current_bytes(candidate, &version)));
+            let bytes = if let Some(bytes) = cached {
                 if bytes.len() > read_limit { return Err(native_state_error("image material source changed during preparation").into()); }
                 Some(bytes)
             } else {
@@ -539,8 +560,7 @@ impl Builder<'_> {
     }
 
     fn decode_asset(&mut self, name: &str, bytes: &Arc<Vec<u8>>, id: u32, hg: Option<CheckedHg<'_>>) -> PrepareResult<bool> {
-        if let Some(result) = self.ready.assets.iter().find(|asset| asset.name.eq_ignore_ascii_case(name))
-            .and_then(|asset| asset.frames.get(&id)) {
+        if let Some(result) = self.ready.frame(bytes, id) {
             return Ok(matches!(result, Ok(Some(_))));
         }
         if bytes.is_empty() { return Ok(false); }
@@ -553,15 +573,9 @@ impl Builder<'_> {
     }
 
     fn decode_bytes(&mut self, bytes: &Arc<Vec<u8>>, id: u32, hg: Option<CheckedHg<'_>>) -> PrepareResult<Result<Option<RgbaFrame>>> {
-        // Current read-ahead results share the predecode source allocation.
-        // A separately read source must match exact encoded bytes.
-        let warm = if id == 0 {
-            self.warm.iter().find(|entry| Arc::ptr_eq(&entry.source, bytes))
-                .or_else(|| self.warm.iter().find(|entry| &entry.source == bytes))
-                .map(|entry| entry.frame.clone())
-        } else { None };
         if self.owner.strong_count() == 0 { return Err(native_state_error("image material cancelled").into()); }
         let started = Instant::now();
+        let warm = if id == 0 { WarmFrame::lookup(self.warm, bytes) } else { None };
         let remaining = MAX_DECODED - self.ready.decoded_bytes;
         let parsed = (warm.is_none() && hg.is_none() && bytes.starts_with(b"HG-"))
             .then(|| {
@@ -570,11 +584,11 @@ impl Builder<'_> {
             });
         let directory = hg.as_ref().map(|(file, _)| *file)
             .or_else(|| parsed.as_ref().and_then(|file| file.as_ref().ok()));
-        let (estimated, scratch) = if let Some(frame) = &warm { (frame.pixels().len(), 0) }
+        let (estimated, scratch) = if let Some((frame, _)) = &warm { (frame.pixels().len(), 0) }
             else { estimate_decode_bytes(bytes, directory, id, remaining)? };
         let charge = Charge::reserve(estimated + scratch).ok_or(PrepareError::Contended)?;
-        let result = if let Some(frame) = warm {
-            self.ready.warm_hits += 1;
+        let result = if let Some((frame, reused)) = warm {
+            self.ready.warm_hits += usize::from(reused);
             Ok(Some(frame))
         } else if let Some((file, inspection)) = hg {
             let _timing = crate::measure_host_phase(crate::HostPhase::Decode);
@@ -615,7 +629,7 @@ impl Builder<'_> {
             .map_or(32, |startup| startup.integer(&[b"document", b"APP", b"imgcache"], 32) as u32);
         let path = save_root.join("setup.xml");
         let source = ResourceCandidate { name: "setup.xml".into(), location: ResourceLocation::File { path: path.clone() }, size: 0, priority: 0 };
-        self.ready.setup = Some((source.clone(), EmoteArchiveVersion::observe(&source)));
+        self.ready.setup = Some((source.clone(), ResourceStamp::observe(&source)));
         match std::fs::File::open(path) {
             Ok(file) => {
                 use std::io::Read;
@@ -986,7 +1000,7 @@ mod tests {
             let source = Arc::new(bytes.clone());
             let frame = RgbaFrame::from_rgba8(1, 1, vec![90, 80, 70, 255])
                 .map_err(|_| native_state_error("test warm frame"))?;
-            vec![WarmFrame { source, frame }]
+            vec![WarmFrame::Ready { source, frame }]
         } else { vec![] };
         let mut builder = Builder { resources: &resources,
             owner: &Arc::downgrade(&owner), warm: &warm, ahead: &[], ready: Ready { name: None, raw: None, list: None, records: None, assets: vec![], aliases: Some(Default::default()),
@@ -1099,12 +1113,51 @@ mod tests {
     }
 
     #[test]
+    fn image_list_aliases_share_one_read_and_each_distinct_frame() -> anyhow::Result<()> {
+        use cs2_runtime::resource_router::{ResourceRouter, ResourceSlot};
+        let scratch = crate::tests::TempDir::new();
+        std::fs::create_dir(scratch.0.join("image"))?;
+        let path = scratch.0.join("image/bg.hg3");
+        let encoded = hg3_animation();
+        std::fs::write(&path, &encoded)?;
+        let mut resources = ResourceIndex::scan(&scratch.0)?;
+        let mut router = ResourceRouter::default();
+        for (slot, prefix) in router.slots.iter_mut().zip(["a", "b"]) {
+            *slot = ResourceSlot { prefix: prefix.encode_utf16().collect(),
+                loose_directory: "image".encode_utf16().collect(), loose_enabled: true, archive: None };
+        }
+        resources.set_resource_router(router)?;
+        let list = ImageList { names: vec![
+            ("a/bg.hg3".into(), 0), ("b/bg.hg3".into(), 0), ("b/bg.hg3".into(), 7),
+        ], failure: None };
+        let mut loads = Loads::default();
+        loads.begin_list(1, list, Default::default(), vec![], vec![])?;
+        let pending = &loads.pending[&1];
+        let ready = prepare(&resources, &pending.request, &Arc::downgrade(&pending.slot))
+            .map_err(cs2_script::ScriptError::from)?;
+        let (_, first) = ready.asset("a/bg.hg3", false).flatten().unwrap();
+        let (_, second) = ready.asset("b/bg.hg3", false).flatten().unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(ready.source_bytes, 2 * encoded.len());
+        assert_eq!(ready.decoded_bytes, 8);
+        for id in [0, 7] {
+            let actual = ready.frame(&first, id).unwrap()?.unwrap();
+            let expected = decode_image_frame(&encoded, id)?.unwrap();
+            assert_eq!(actual.pixels(), expected.pixels());
+        }
+        ready.validate(&resources)?;
+        std::fs::write(path, b"changed")?;
+        assert!(ready.validate(&resources).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn prepared_frames_accept_only_the_retained_immutable_allocation() -> Result<()> {
         let bytes = Arc::new(vec![1, 2, 3, 4]);
         let frame = RgbaFrame::from_rgba8(1, 1, vec![10, 20, 30, 255])
             .map_err(|_| native_state_error("test frame"))?;
-        let ready = Ready { name: None, raw: None, list: None, records: None, aliases: None, configuration: None, setup: None,
-            assets: vec![Asset { name: "sample.hg3".into(), source: None, loaded: true,
+        let mut ready = Ready { name: None, raw: None, list: None, records: None, aliases: None, configuration: None, setup: None,
+            assets: vec![Asset { name: "sample.hg3".into(), source: None, state: AssetState::Loaded,
                 bytes: Some(bytes.clone()), frames: BTreeMap::from([(0, Ok(Some(frame.clone())))]), animated: None }],
             read_us: 0, decode_us: 0, wall_us: 0, source_bytes: 0, decoded_bytes: 0,
             warm_hits: 0, _charge: Charge(0) };
@@ -1114,6 +1167,13 @@ mod tests {
         assert!(ready.frame(shared.as_slice(), 1).is_none());
         assert!(ready.frame(&bytes[..3], 0).is_none());
         let copied = bytes.as_ref().clone();
+        assert!(ready.frame(&copied, 0).is_none());
+        assert!(ready.asset("sample.hg3", false).is_some());
+        ready.prefer_live_preloads(|name| name == "sample.hg3");
+        assert!(ready.asset("sample.hg3", false).is_none());
+        assert!(ready.exists("sample.hg3").is_none());
+        let reused = ready.frame(shared.as_slice(), 0).unwrap()?.unwrap();
+        assert!(reused.pixel_identity().matches(&frame));
         assert!(ready.frame(&copied, 0).is_none());
         Ok(())
     }

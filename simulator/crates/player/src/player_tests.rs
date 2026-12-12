@@ -646,29 +646,130 @@
         Ok(())
     }
 
-    #[test]
-    fn cst_language_modes_choose_valid_scenes_with_preload() -> Result<()> {
-        use cs2_runtime::resource_router::GameLanguage;
+    fn write_scene_archive(path: &Path, entry: &[u8], data: &[u8]) -> Result<()> {
+        let mut archive = vec![0; 80];
+        archive[..8].copy_from_slice(b"KIF\0\x01\0\0\0");
+        archive[8..8 + entry.len()].copy_from_slice(entry);
+        archive[72..76].copy_from_slice(&80u32.to_le_bytes());
+        archive[76..80].copy_from_slice(&u32::try_from(data.len())?.to_le_bytes());
+        archive.extend_from_slice(data);
+        fs::write(path, archive)?;
+        Ok(())
+    }
 
-        let root = TempDir::new();
-        let path = &root.0;
+    fn setup_cst_preload_fixture(path: &Path, original: &[u8], translated: &[u8]) -> Result<()> {
         fs::create_dir(path.join("scene"))?;
         fs::write(path.join("startup.xml"), concat!(
             "<?xml version='1.0' encoding='UTF-8'?>",
             "<document><INT><int00><name>scene</name><int>scene.int</int>",
             "<dir>scene</dir><ext>cst</ext></int00></INT></document>"
         ))?;
+        write_scene_archive(&path.join("scene.int"), b"opening.cst", original)?;
+        fs::write(path.join("scene/opening.cst"), translated)?;
+        Ok(())
+    }
 
-        let write_archive = |name: &str, entry: &[u8], data: &[u8]| -> Result<()> {
-            let mut archive = vec![0; 80];
-            archive[..8].copy_from_slice(b"KIF\0\x01\0\0\0");
-            archive[8..8 + entry.len()].copy_from_slice(entry);
-            archive[72..76].copy_from_slice(&80u32.to_le_bytes());
-            archive[76..80].copy_from_slice(&u32::try_from(data.len())?.to_le_bytes());
-            archive.extend_from_slice(data);
-            fs::write(path.join(name), archive)?;
+    #[test]
+    fn cst_automatic_scene_binds_only_current_explicit_preloads_until_434() -> Result<()> {
+        let root = TempDir::new();
+        let path = &root.0;
+        let original = packed_cst(&[vec![(0x20, b"\x82\xa0"), (0x20, b"archive only")]]);
+        let translated = packed_cst(&[vec![(0x20, b"\xd6\xd0\xb9\xfa")]]);
+        setup_cst_preload_fixture(path, &original, &translated)?;
+        let mut player = HeadlessPlayer::open_with_save_root(path, path.join("profile"))?;
+        let mut vm = Vm::new();
+        vm.bind_external(vec![0; 4096])?;
+        let scene_name = 0x8000_0100;
+        let category = 0x8000_0200;
+        vm.write(scene_name, b"opening.cst\0")?;
+        vm.write(category, b"scene\0")?;
+        let preload = [scene_name, category, 1].map(u32::to_le_bytes).concat();
+        let name = "scene.int/opening.cst";
+        let handle = player.with_host(|host| {
+            let NativeReturn::Value(handle) = host.call(323, &[], &mut vm)? else {
+                anyhow::bail!("missing CST context");
+            };
+            // Leave a speculative copy alive across 434 to exercise source matching.
+            let window = [resource_preload::AheadRequest::Named(name.into())];
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while host.data_services.ordinary.cached_resource_with_source(name).is_none() {
+                host.data_services.ordinary.update_prefetch(host.resources, &window, &[]);
+                anyhow::ensure!(std::time::Instant::now() < deadline, "scene read-ahead stalled");
+                std::thread::yield_now();
+            }
+            assert!(host.data_services.ordinary.explicit_preload(name).is_none());
+            host.call(435, &preload, &mut vm)?;
+            host.call(436, &[], &mut vm)?;
+            let cached = host.data_services.ordinary.explicit_preload(name).context("missing explicit preload")?;
+            assert_eq!(cached.bytes.as_slice(), translated);
+            Ok(handle)
+        })?;
+
+        let router = player.scan.resources.resource_router().unwrap().clone();
+        let mut archive_only = router.clone();
+        let prefix: Vec<_> = "scene.int".encode_utf16().collect();
+        for slot in archive_only.slots.iter_mut().filter(|slot| slot.prefix == prefix) {
+            slot.loose_enabled = false;
+        }
+        player.scan.resources.set_resource_router(archive_only)?;
+        let load = [handle, scene_name].map(u32::to_le_bytes).concat();
+        player.with_host(|host| {
+            let routed = host.resources.resolve(name)?.context("missing archive fallback")?.clone();
+            assert_ne!(host.data_services.ordinary.explicit_preload(name).unwrap().source, routed);
+            assert_eq!(host.call(325, &load, &mut vm)?, NativeReturn::Value(1));
+            assert_eq!(host.storage.cst_contexts[&handle].encoding, ScriptTextEncoding::Gbk);
+            host.call(434, &[], &mut vm)?;
+            assert!(host.data_services.ordinary.explicit_preload(name).is_none());
+            assert_eq!(host.data_services.ordinary.cached_resource(name), Some(translated.as_slice()));
+            assert_eq!(host.call(325, &load, &mut vm)?, NativeReturn::Value(1));
+            let context = &host.storage.cst_contexts[&handle];
+            assert_eq!(context.encoding, ScriptTextEncoding::Cp932);
+            assert_eq!(context.document.as_ref().unwrap().records[0].text.as_slice(), b"\x82\xa0");
+
+            // Only the stale loose file fits. A budget miss must leave demand routing intact.
+            assert!(translated.len() < original.len());
+            host.data_services.ordinary.set_preload_budgets(translated.len(), 0, 0, 1024, 0);
+            host.call(435, &preload, &mut vm)?;
+            host.call(436, &[], &mut vm)?;
+            assert!(host.data_services.ordinary.explicit_preload(name).is_none());
+            assert_eq!(host.data_services.ordinary.cached_resource(name), Some(translated.as_slice()));
+            let (_, scene) = host.cst_resource_with_source(b"scene", b"opening")?.context("missing demand scene")?;
+            assert_eq!(scene.source, routed);
+            assert_eq!(scene.bytes.as_slice(), original);
+
+            host.call(434, &[], &mut vm)?;
+            host.data_services.ordinary.set_preload_budgets(original.len(), 0, 0, 1024, 0);
+            host.call(435, &preload, &mut vm)?;
+            host.call(436, &[], &mut vm)?;
+            let rebound = host.data_services.ordinary.explicit_preload(name).context("missing rebound preload")?;
+            assert_eq!(rebound.source, routed);
+            assert_eq!(rebound.bytes.as_slice(), original);
+            assert_eq!(host.call(325, &load, &mut vm)?, NativeReturn::Value(1));
+            assert_eq!(host.storage.cst_contexts[&handle].encoding, ScriptTextEncoding::Cp932);
+            host.call(434, &[], &mut vm)?;
             Ok(())
-        };
+        })?;
+
+        player.scan.resources.set_resource_router(router)?;
+        player.with_host(|host| {
+            host.call(435, &preload, &mut vm)?;
+            host.call(436, &[], &mut vm)?;
+            assert!(host.data_services.ordinary.explicit_preload(name).is_some());
+            let replaced = packed_cst(&[vec![(0x20, b"replacement with a different length")]]);
+            fs::write(path.join("scene/opening.cst"), &replaced)?;
+            assert!(host.data_services.ordinary.explicit_preload(name).is_none());
+            let (_, scene) = host.cst_resource(b"scene", b"opening")?.context("missing replacement")?;
+            assert_eq!(scene, replaced);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn cst_language_modes_choose_valid_scenes_with_preload() -> Result<()> {
+        use cs2_runtime::resource_router::GameLanguage;
+
+        let root = TempDir::new();
+        let path = &root.0;
         let original = packed_cst(&[vec![(0x20, b"\x82\xa0")]]);
         let update = packed_cst(&[vec![(0x20, b"\x82\xa2")]]);
         let translated = packed_cst(&[vec![(0x20, b"\xd6\xd0\xb9\xfa")]]);
@@ -676,9 +777,8 @@
         let bad_text = packed_cst(&[vec![(0x20, b"\x81")]]);
         let bad_command = packed_cst(&[vec![(0x20, b"valid text"), (0x30, b"\x81")]]);
         let bad_container = b"CatScene\0\0";
-        write_archive("scene.int", b"opening.cst", &original)?;
-        write_archive("update01.int", b"official.cst", &update)?;
-        fs::write(path.join("scene/opening.cst"), &translated)?;
+        setup_cst_preload_fixture(path, &original, &translated)?;
+        write_scene_archive(&path.join("update01.int"), b"official.cst", &update)?;
         fs::write(path.join("scene/official.cst"), &translated)?;
         fs::write(path.join("scene/extra.cst"), &original_text)?;
 
@@ -724,7 +824,7 @@
         ] {
             fs::write(path.join("scene/opening.cst"), invalid_loose)?;
             fs::write(path.join("scene/opening.cstl"), b"broken table")?;
-            write_archive("translation.int", b"official.cst", invalid_archive)?;
+            write_scene_archive(&path.join("translation.int"), b"official.cst", invalid_archive)?;
             fs::write(path.join("cs2-localization.json"),
                 br#"{"patches":[{"archive":"translation.int","scene_encoding":"gbk"}]}"#)?;
             let mut player = HeadlessPlayer::open_with_save_root(path, path.join("profile"))?;

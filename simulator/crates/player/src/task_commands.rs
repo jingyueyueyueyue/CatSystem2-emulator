@@ -530,6 +530,16 @@ impl LoggingHost<'_> {
             return Ok(Some(TaskCommandOutcome { done, propagate: false }));
         }
         if deletion != 0 { return Ok(Some(consumed)); }
+        if kind == 60 && matches!(command.code, 577 | 578)
+            && self.data_services.capability_resolver().has_image_import()
+        {
+            if command.code == 577 {
+                self.start_image_import(id)?;
+            } else {
+                *output = u32::from(self.poll_image_import(id));
+            }
+            return Ok(Some(consumed));
+        }
         if kind == 42 && command.code == 341
             && self.data_services.ordinary_native_table.as_ref()
                 .is_some_and(|table| table.has_unhandled_task_message_341())

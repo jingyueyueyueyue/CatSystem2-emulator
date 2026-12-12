@@ -1,7 +1,7 @@
 //! Versioned, declarative installed patch contract. Legacy localization files
 //! are accepted as schema 1; explicit rules require exact resource evidence.
 use super::*;
-use std::cell::OnceCell;
+use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
@@ -160,15 +160,32 @@ fn local_resource(name: &str) -> bool {
         && name.replace('\\', "/").split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
+/// A prepared script can be installed more than once. Keep the lazy identity
+/// with the immutable bytes so it cannot outlive a source replacement.
+pub struct CachedFesSource {
+    bytes: Vec<u8>,
+    digest: OnceLock<String>,
+}
+
+impl CachedFesSource {
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self { bytes, digest: OnceLock::new() }
+    }
+
+    pub fn source(&self) -> FesPatchSource<'_> {
+        FesPatchSource { bytes: &self.bytes, digest: Cow::Borrowed(&self.digest) }
+    }
+}
+
 /// Exact source bytes shared by the manifest and built-in FES compatibility rules.
 pub struct FesPatchSource<'a> {
     bytes: &'a [u8],
-    digest: OnceCell<String>,
+    digest: Cow<'a, OnceLock<String>>,
 }
 
 impl<'a> FesPatchSource<'a> {
     pub fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, digest: OnceCell::new() }
+        Self { bytes, digest: Cow::Owned(OnceLock::new()) }
     }
 
     pub fn bytes(&self) -> &'a [u8] { self.bytes }
@@ -176,6 +193,19 @@ impl<'a> FesPatchSource<'a> {
     pub fn sha256(&self) -> &str {
         self.digest.get_or_init(|| cs2_script::sha256(self.bytes))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn prepared_fes_digest_is_lazy_and_scoped_to_its_bytes() {
+    let cached = CachedFesSource::new(b"loaded".to_vec());
+    assert_eq!(cached.source().bytes(), b"loaded");
+    assert!(cached.digest.get().is_none());
+    let first = cached.source();
+    let next = cached.source();
+    assert!(std::ptr::eq(first.sha256(), next.sha256()));
+    let replacement = CachedFesSource::new(b"edited".to_vec());
+    assert_ne!(replacement.source().sha256(), first.sha256());
 }
 
 pub(super) fn matching_fes_rules(rules: &[ResolvedFesPatchRule], index: &crate::ResourceIndex,

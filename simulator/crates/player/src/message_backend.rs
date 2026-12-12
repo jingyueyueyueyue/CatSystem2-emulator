@@ -55,13 +55,6 @@ fn is_east_asian_message_character(character: char) -> bool {
 const MAX_DEVICE_BYTES: usize = 256 * 1024 * 1024;
 const GLYPH_SIDE: usize = 128;
 
-fn resource_font_names(resources: &ResourceIndex) -> BTreeSet<String> {
-    resources.files().iter().map(|file| file.relative_path.to_string_lossy().replace('\\', "/"))
-        .chain(resources.archives().iter().flat_map(|archive| archive.entries.iter().map(|entry| entry.name.replace('\\', "/"))))
-        .filter(|name| resource_font_filename(name) && super::text::use_resource_font(resources, name))
-        .collect()
-}
-
 fn archived_game_fonts(resources: &ResourceIndex) -> impl Iterator<Item = (&str, &ResourceCandidate)> {
     resources
         .archives()
@@ -89,10 +82,11 @@ fn resource_font_filename(name: &str) -> bool {
     })
 }
 
-fn font_registration_versions(resources: &ResourceIndex) -> Vec<(String, std::result::Result<FontVersion, String>)> {
+fn font_registration_versions(resources: &ResourceIndex, names: &BTreeSet<String>, system: &[PathBuf])
+    -> Vec<(String, std::result::Result<FontVersion, String>)> {
     let mut versions = Vec::new();
-    for name in resource_font_names(resources) {
-        versions.push((format!("resource:{name}"), resource_font_version(resources, &name).map_err(|error| error.to_string())));
+    for name in names {
+        versions.push((format!("resource:{name}"), resource_font_version(resources, name).map_err(|error| error.to_string())));
     }
     for (name, candidate) in archived_game_fonts(resources) {
         versions.push((
@@ -117,8 +111,8 @@ fn font_registration_versions(resources: &ResourceIndex) -> Vec<(String, std::re
             }
         }
     }
-    for path in system_font_paths() {
-        versions.push((format!("system:{}", path.to_string_lossy()), FontVersion::file(&path).map_err(|error| error.to_string())));
+    for path in system {
+        versions.push((format!("system:{}", path.to_string_lossy()), FontVersion::file(path).map_err(|error| error.to_string())));
     }
     versions
 }
@@ -647,7 +641,9 @@ impl DesktopMessageDevice {
     /// here, outside the per-frame ensure-loaded path; a new player registers
     /// its own inventory and shared source caches still validate fresh loads.
     pub(super) fn initialize_fonts(&mut self, resources: &ResourceIndex, fonts: Arc<[LoadedFont]>) {
-        let source_versions = font_registration_versions(resources);
+        let names = super::text::resource_font_names(resources).collect();
+        let system = system_font_paths();
+        let source_versions = font_registration_versions(resources, &names, &system);
         let localization_font_family = resources.resource_router()
             .and_then(|router| router.localization_font_family()).map(str::to_lowercase);
         if self.fonts_loaded && self.localization_font_family == localization_font_family
@@ -670,7 +666,7 @@ impl DesktopMessageDevice {
         }
         self.fonts = fonts;
         self.localization_font_family = localization_font_family;
-        self.load_font_names(resources);
+        self.load_font_names(resources, names, &system);
         self.load_game_font_files(resources);
         self.font_source_versions = source_versions;
         self.fonts_loaded = true;
@@ -837,8 +833,7 @@ impl DesktopMessageDevice {
         }
     }
 
-    fn load_font_names(&mut self, resources: &ResourceIndex) {
-        let names = resource_font_names(resources);
+    fn load_font_names(&mut self, resources: &ResourceIndex, names: BTreeSet<String>, system: &[PathBuf]) {
         for name in names {
             if let Ok(bytes) = shared_resource_font(resources, &name) {
                 let source = Arc::new(FontSource::Bytes(Arc::clone(&bytes)));
@@ -848,8 +843,8 @@ impl DesktopMessageDevice {
         // Discovery remains complete; only rasterizer prewarming is limited.
         // Unselected files contribute sparse name/style/cmap metadata rather
         // than whole outline files or eagerly decoded fontdue faces.
-        for path in system_font_paths() {
-            self.register_system_font_path(&path);
+        for path in system {
+            self.register_system_font_path(path);
         }
     }
 

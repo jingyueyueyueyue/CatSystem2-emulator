@@ -53,11 +53,13 @@ pub(super) struct SceneCompositor {
     #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
     legacy_prefix: Option<LegacyPrefix>,
     pub(super) graphics_frame: Option<RgbaFrame>,
-    pub(super) graphics_revision: Option<u64>,
+    graphics_revision: Option<u64>,
     pub(super) revision: Option<u64>,
     pub(super) stateless_frame: Option<(super::scene_snapshot::StatelessScene, Canvas)>,
     #[cfg(all(windows, feature = "gpu-raster"))]
     pub(super) back_buffer: Option<Canvas>,
+    #[cfg(all(windows, feature = "gpu-raster"))]
+    pub(super) readback_scratch: cs2_renderer::CanvasReadbackScratch,
 }
 
 #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
@@ -95,23 +97,53 @@ impl ImagePrefix {
 }
 
 impl SceneCompositor {
-    pub(super) fn clear_scene(&mut self, target: &mut Canvas) -> Result<()> {
+    /// Freeze at most one view per composition. The synchronous compositor
+    /// and worker capture share the same invalidation rule and pixel identity.
+    pub(super) fn take_graphics_snapshot(&mut self, graphics: &Canvas) -> Option<RgbaFrame> {
+        let revision = graphics.content_revision();
+        let previous = self.graphics_revision.replace(revision);
+        self.graphics_frame.take().filter(|frame| {
+            previous == Some(revision) && frame.dimensions() == graphics.dimensions()
+        })
+    }
+
+    /// Return the displaced frame when installing a shared blank. A host
+    /// requiring CPU verification may reclaim its private readback storage.
+    pub(super) fn clear_scene(&mut self, target: &mut Canvas) -> Option<Canvas> {
         #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
         if super::gpu_raster::available() {
             if let Some(blank) = self.blank_scene.as_ref().filter(|blank| blank.dimensions() == target.dimensions()) {
-                *target = blank.clone();
-            } else {
-                target.clear(CLEAR);
-                self.blank_scene = Some(target.share_snapshot());
+                return Some(std::mem::replace(target, blank.clone()));
             }
-            return Ok(());
+            target.clear(CLEAR);
+            self.blank_scene = Some(target.share_snapshot());
+            return None;
         }
         target.clear(CLEAR);
-        Ok(())
+        None
     }
 
     pub(super) fn clear_prefix(&mut self) {
         self.prefix = None;
+    }
+
+    pub(super) fn trim_reusable_frames(&mut self) {
+        // Published canvases, in-flight jobs and feedback own independent leases.
+        self.prefix = None;
+        self.effect_canvas = None;
+        self.graphics_frame = None;
+        self.graphics_revision = None;
+        self.stateless_frame = None;
+        #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
+        {
+            self.blank_scene = None;
+            self.legacy_prefix = None;
+        }
+        #[cfg(all(windows, feature = "gpu-raster"))]
+        {
+            self.back_buffer = None;
+            self.readback_scratch = Default::default();
+        }
     }
 
     pub(super) fn record_static(&mut self, previous: Option<u64>, unchanged: bool) {
@@ -194,6 +226,15 @@ impl SceneCompositor {
             }
         };
 
+        if cached.layers.len() == layers.len()
+            && cached.layers.iter().zip(&layers).all(|(old, new)| same_image(old, new))
+        {
+            let reused = allow_reuse && target.content_revision() == cached.pixels.content_revision();
+            if !reused { cached.install(target, storage)?; }
+            self.prefix = Some(cached);
+            return Ok(reused);
+        }
+
         let columns = size[0].div_ceil(TILE_WIDTH);
         let rows = size[1].div_ceil(TILE_HEIGHT);
         let dirty = &mut self.prefix_dirty_tiles;
@@ -246,7 +287,7 @@ impl SceneCompositor {
 
 fn draw_full(target: &mut Canvas, layers: &[SceneImage], size: [u32; 2]) -> Result<()> {
     let layers = if let Some(first) = layers.first().filter(|layer| opaque_full_surface(layer, size)) {
-        target.try_pixels_mut()?.copy_from_slice(first.frame.pixels());
+        target.copy_frame(&first.frame, &ImageDrawOptions::default())?;
         &layers[1..]
     } else {
         if !layers.first().is_some_and(|image| opaque_cover(image, Rect::new(0, 0, size[0], size[1]))) {
@@ -275,13 +316,11 @@ fn mark_tiles(dirty: &mut [bool], columns: u32, size: [u32; 2], rect: Rect) {
 }
 
 pub(super) fn graphics_source<'a>(
-    graphics: &Canvas,
+    graphics: &mut Canvas,
     snapshot: &'a mut Option<RgbaFrame>,
 ) -> Result<&'a RgbaFrame> {
     if snapshot.is_none() {
-        *snapshot = Some(RgbaFrame::from_rgba8(
-            graphics.width(), graphics.height(), graphics.try_pixels()?.to_vec(),
-        )?);
+        *snapshot = Some(graphics.share_snapshot().try_into_frame()?);
     }
     Ok(snapshot.as_ref().unwrap())
 }
@@ -378,11 +417,12 @@ mod tests {
         let mut graphics = Canvas::new(2, 1).unwrap();
         graphics.clear(Color::rgb(17, 27, 37));
         let mut source = None;
-        let first = graphics_source(&graphics, &mut source).unwrap().clone();
+        let first = graphics_source(&mut graphics, &mut source).unwrap().clone();
+        assert!(std::ptr::eq(first.pixels(), graphics.pixels()));
         graphics.clear(Color::rgb(14, 24, 34));
-        let second = graphics_source(&graphics, &mut source).unwrap();
+        let second = graphics_source(&mut graphics, &mut source).unwrap();
         assert!(std::ptr::eq(first.pixels(), second.pixels()));
-        let next_frame = graphics_source(&graphics, &mut None).unwrap().clone();
+        let next_frame = graphics_source(&mut graphics, &mut None).unwrap().clone();
         assert_ne!(next_frame.pixels(), first.pixels());
     }
 }

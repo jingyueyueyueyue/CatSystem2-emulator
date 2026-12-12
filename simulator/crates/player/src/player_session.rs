@@ -61,14 +61,28 @@ impl HeadlessPlayer {
             Ok((root, scan))
         })?;
         let _timing = measure_host_phase(HostPhase::OpenInitialize);
-        let (sound_groups, discovered_sound_config_enabled) =
-            discover_sound_groups(&scan.resources);
-        let sound_config = discover_sound_config(&scan.resources);
-        let sound_config_enabled = if !sound_config.source_loaded {
-            discovered_sound_config_enabled
-        } else {
-            1
-        };
+        let files = StartupFiles::new(&scan.resources);
+        let default_entry = files.start_entry();
+        let resolve = || cs2_runtime::native_table::StartupBindings::resolve_startup(&scan, default_entry.as_deref());
+        // Only immutable scan data crosses this boundary. Neither the audio
+        // host nor the GPU/device context may be initialized on this worker.
+        let (bindings, font, sound, startup) = std::thread::scope(|scope| {
+            let worker = if scan.engine.primary_executable.is_some()
+                && std::thread::available_parallelism().is_ok_and(|cores| cores.get() > 1)
+            {
+                std::thread::Builder::new().name("cs2-startup-natives".into())
+                    .spawn_scoped(scope, resolve).ok()
+            } else { None };
+            let sound = discover_sound(&files);
+            let font = load_font(&scan.resources);
+            let startup = files.settings();
+            let bindings = match worker {
+                Some(worker) => worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                None => resolve(),
+            };
+            (bindings, font, sound, startup)
+        });
+        let (sound_groups, mut sound_config, sound_config_enabled) = sound;
         let save_root = save_root.unwrap_or_else(|| {
             let current = save_root_for(&scan.engine.signature);
             if current.is_dir() {
@@ -81,12 +95,10 @@ impl HeadlessPlayer {
                 .filter(|previous| previous.is_dir())
                 .unwrap_or(current)
         });
-        let mut sound_config = sound_config;
         sound_config.load_overrides(&save_root);
         let audio_host = audio_host_for_resources(&scan.resources);
         let movie_host = MpegMovieHost::from_resources(&scan.resources);
-        let font = load_font(&scan.resources).into();
-        let [canvas_width, canvas_height] = discover_screen_size(&scan.resources)?;
+        let [canvas_width, canvas_height] = startup.screen_size?;
         let canvas = Canvas::new(canvas_width, canvas_height)
             .map_err(|error| anyhow::anyhow!(error))
             .context("create game logical canvas")?;
@@ -99,7 +111,7 @@ impl HeadlessPlayer {
             compatibility: OnceLock::new(),
             current_task_id: 0,
             save_root,
-            default_entry: None,
+            default_entry,
             frame_phase: PlayerFramePhase::Start,
             visual_progress: visual_progress::VisualProgress::default(),
             host_work_budget: None,
@@ -164,7 +176,7 @@ impl HeadlessPlayer {
             sound_config,
             script_random,
             script_encoding: ScriptTextEncoding::default(),
-            font,
+            font: font.into(),
             events: Vec::new(),
             log: Vec::new(),
             particle_snapshot: PublishedParticles::default(),
@@ -187,12 +199,11 @@ impl HeadlessPlayer {
         for diagnostic in &player.scan.diagnostics {
             player.log.push(format_diagnostic(diagnostic));
         }
-        player.default_entry = discover_start_entry(&player.scan.resources);
         player.load_declared_compatibility()?;
         player.data_services.loose_scene_encoding =
             cst_context_native::LooseSceneEncoding::detect(&player.scan.resources);
-        player.external_size = discover_heap_size(&player.scan.resources);
-        player.auto_select = discover_auto_select(&player.scan.resources);
+        player.external_size = startup.heap_size;
+        player.auto_select = startup.auto_select;
         player.data_services.native_profile = player.scan.engine.primary_executable.as_ref()
             .and_then(|binary| cs2_runtime::native_profile::profile_for_pe_sha256(&binary.sha256, None));
         if let Some(available) = available_memory_bytes {
@@ -204,27 +215,11 @@ impl HeadlessPlayer {
         if available_memory_bytes.is_none() {
             player.data_services.image_list_memory = fes_task_platform::ImageListMemory::for_windows_host();
         }
-        let executable_table = cs2_runtime::native_table::OrdinaryNativeTable::from_game_executable(&player.scan);
-        player.data_services.ordinary_native_table_from_executable = executable_table.is_some();
-        player.data_services.ordinary_native_table = executable_table.or_else(|| {
-            cs2_runtime::native_table::OrdinaryNativeTable::flat_companion_natives(
-                &player.scan, player.default_entry.as_deref()?,
-            )
-        });
-        if player.data_services.ordinary_native_table.is_none() {
-            player.data_services.startup_companion_natives = player.default_entry.as_deref().and_then(|entry| {
-                cs2_runtime::native_table::OrdinaryNativeTable::startup_companion_natives(&player.scan, entry)
-            });
-        }
-        player.configured_shared_slots = discover_shared_slots(&player.scan.resources)
-            .or_else(|| {
-                player.data_services.ordinary_native_table.as_ref()
-                    .and_then(|table| table.shared_slots_default())
-            })
-            .or_else(|| {
-                player.data_services.startup_companion_natives.as_ref()
-                    .and_then(|contract| contract.shared_slots_default)
-            })
+        player.data_services.ordinary_native_table_from_executable = bindings.from_executable;
+        player.data_services.ordinary_native_table = bindings.ordinary;
+        player.data_services.startup_companion_natives = bindings.companion;
+        player.configured_shared_slots = startup.shared_slots
+            .or(bindings.shared_slots)
             .unwrap_or(512);
         player.data_services.ordinary.sequence_file_category = player
             .data_services.ordinary_native_table.as_ref()
@@ -232,25 +227,12 @@ impl HeadlessPlayer {
         if let Some(binary) = player.scan.engine.primary_executable.as_ref() {
             player.data_services.css_task_pe_sha256 = css_task_native::identified_pe_sha256(&binary.sha256);
         }
-        let legacy_kc_view = player.data_services.ordinary_native_table.as_ref()
-            .is_some_and(|table| table.kc_view_binding())
-            || player.data_services.startup_companion_natives.as_ref()
-                .is_some_and(|table| table.kc_view_binding);
-        player.data_services.particle_external.set_legacy_kc_view(legacy_kc_view);
-        if player.data_services.ordinary_native_table.as_ref()
-            .is_some_and(|table| table.emote_task_family())
-            || player.data_services.startup_companion_natives.as_ref()
-                .is_some_and(|table| table.emote_task_family)
-        {
+        player.data_services.particle_external.set_legacy_kc_view(bindings.kc_view);
+        if bindings.emote {
             player.data_services.emote.initialize(&player.scan.resources)
                 .context("initialize registered E-mote CPU backend")?;
         }
-        player.data_services.tasks.message_lists.identify(
-            player.data_services.ordinary_native_table.as_ref()
-                .and_then(|table| table.message_list_base()),
-            player.data_services.startup_companion_natives.as_ref()
-                .and_then(|contract| contract.message_list_base),
-        );
+        player.data_services.tasks.message_lists.identify(bindings.message_list);
         player.data_services.tasks.fes.install_cpu_hooks();
         player.data_services.tasks.install_buffer_receiver(15, list_native::receive);
         player.data_services.tasks.install_buffer_receiver(54, emote_native::receive);
@@ -298,8 +280,7 @@ impl HeadlessPlayer {
         player.initialize_enabled_speech().context("initialize enabled speech provider")?;
         // Prepare one immutable index snapshot during startup. A cold material
         // request must not deep-clone the archive index on the game frame.
-        let material_resources = Arc::new(player.scan.resources.clone());
-        player.data_services.sound_async.resources = Some(Arc::clone(&material_resources));
+        let material_resources = player.scan.resources.shared_snapshot(&mut player.data_services.material_resources);
         player.data_services.emote.set_material_resources(material_resources);
         Ok(player)
     }

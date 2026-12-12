@@ -56,6 +56,17 @@
     "request:u64",
     "body:kind-dependent-v1"
   ],
+  "image_import": [
+    "kind:enum32(8,9)",
+    "request:u64",
+    "display_name:bytes32-if-kind-9"
+  ],
+  "image_import_result": [
+    "request:u64",
+    "action:enum32(0,1,2,3,4,5)",
+    "fd:borrowed-readonly-i32-if-action-1",
+    "display_name:utf8-max1024-if-action-1"
+  ],
   "system_open": [
     "request:u64",
     "target:bytes32",
@@ -84,11 +95,11 @@
     "rgba:remaining"
   ],
   "source_bindings": {
-    "simulator/crates/android/src/lib.rs": "341a46853e4d0ddb992292a0936bbd70123acc06807c52d6622d2e0a1ce6b4eb",
+    "simulator/crates/android/src/lib.rs": "d3adadfc0b67ad5a5e3d4abf576e8e8da3de6e0953305575c14e5e5e2e7b7b39",
     "simulator/crates/player/src/settings_menu_native.rs": "d1078ec2b66546484e49898cb7fc61a1988263bc8e9c1e7b9e1284b4978b8251",
-    "simulator/crates/player/src/tweet_host.rs": "5e35280843465ed9aee1f28b12ae2ed191dab966b6168940980705297defdbc0",
-    "simulator/android/app/src/main/java/org/catsystem2/player/PlayerEngineActivity.java": "f6a00a9f4ae22e62aeedcf33a721045704e6dbf4a5218dc30d0d86e6a1b77090",
+    "simulator/crates/player/src/tweet_host.rs": "fb0f4f364c0e12bf5a5e7108d7b930ed4f67f33ac156749356dfdecf76d34f25",
+    "simulator/android/app/src/main/java/org/catsystem2/player/PlayerEngineActivity.java": "4cff01d3cbe236be77e245524df12cc2bbd23f144d321a25d097f13c41d335eb",
     "simulator/android/app/src/main/java/org/catsystem2/player/AndroidTweetHost.java": "d6adbea5484f778b50b027ce422421694b5db94306e6eae1f162600c472085ac",
-    "simulator/android/app/src/main/kotlin/org/catsystem2/player/PlayerActivity.kt": "73b310a7173d20f7774197ccb7cf78b76d9d389676f46f93844a78e06c99a370"
+    "simulator/android/app/src/main/kotlin/org/catsystem2/player/PlayerActivity.kt": "13e02d1a5c40a9ac26b7a6b1e925eb1bda5493d8de094e686419ab43779c163a"
   }
 }

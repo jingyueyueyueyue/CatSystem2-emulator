@@ -6,6 +6,7 @@
 //! their entire reserved range; their addresses are never VM addresses.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use cs2_formats::CssFile;
 use cs2_runtime::{ResourceIndex, RuntimeError};
@@ -53,6 +54,8 @@ pub(super) struct PreparedDataTables {
 
 #[derive(Default)]
 pub(super) struct DataServices {
+    pub(super) prefetch_scratch: super::script_prefetch::PrefetchScratch,
+    pub(super) material_resources: Option<Arc<ResourceIndex>>,
     pub(super) resource_cache_policy: Option<super::resource_memory::ResourceCachePolicy>,
     pub(super) graph_compatibility: std::cell::RefCell<Option<super::native_tasks::CachedGraphCompatibility>>,
     pub(super) compatibility_digests: super::compatibility_digest::CompatibilityDigests,
@@ -76,6 +79,7 @@ pub(super) struct DataServices {
     pub(super) clipboard: super::clipboard_native::ClipboardState,
     pub(super) system_open: super::system_open_native::SystemOpenState,
     pub(super) dialogs: super::dialog_native::DialogState,
+    pub(super) image_import_enabled: bool,
     pub(super) wallpapers: super::wallpaper_native::WallpaperStore,
     pub(super) tweets: super::tweet_native::TweetStore,
     pub(super) databases: super::database_native::DatabaseStore,

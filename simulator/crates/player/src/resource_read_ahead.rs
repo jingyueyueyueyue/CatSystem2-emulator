@@ -2,10 +2,9 @@
 //! queued jobs/results; an already-started read may finish within its byte cap.
 use super::*;
 use crate::resource_workers::{self, Priority};
-pub(crate) use cs2_runtime::emote::EmoteArchiveVersion as ResourceStamp;
 use std::time::{Duration, Instant};
 
-const MAX_AHEAD: usize = 20;
+pub(super) const MAX_AHEAD: usize = 20;
 const MAX_RESOURCE: usize = 32 * 1024 * 1024;
 const MAX_AHEAD_BYTES: usize = 128 * 1024 * 1024;
 const MAX_CONFIG: usize = 4 * 1024 * 1024;
@@ -34,14 +33,13 @@ struct Entry {
 }
 #[derive(Debug)]
 struct Job {
-    resources: Arc<ResourceIndex>,
+    reader: Arc<PreloadReader>,
     request: AheadRequest,
     result: Weak<Mutex<ReadResult>>,
     limit: usize,
 }
 #[derive(Debug, Clone, Default)]
 pub(super) struct ReadAhead {
-    index: Option<Arc<ResourceIndex>>,
     entries: Vec<Entry>,
     host_budget: Option<usize>,
     window: Vec<AheadRequest>,
@@ -57,7 +55,6 @@ impl ReadAhead {
         if limit == 0 {
             self.entries.clear();
             self.window.clear();
-            self.index = None;
             return;
         }
         let mut left = limit;
@@ -70,20 +67,22 @@ impl ReadAhead {
 
     #[cfg(test)]
     pub(super) fn update(&mut self, resources: &ResourceIndex, names: &[String]) {
-        self.update_requests(resources, &names.iter().cloned().map(AheadRequest::Named).collect::<Vec<_>>());
+        self.update_requests(resources, &names.iter().cloned().map(AheadRequest::Named).collect::<Vec<_>>(), &mut None);
     }
-    pub(super) fn update_requests(&mut self, resources: &ResourceIndex, requests: &[AheadRequest]) {
+    pub(super) fn update_requests(&mut self, resources: &ResourceIndex, requests: &[AheadRequest],
+        reader: &mut Option<Arc<PreloadReader>>) {
         if self.host_budget == Some(0) { return; }
         let requested = &requests[..requests.len().min(MAX_AHEAD)];
         let changed = requested != self.window;
+        if !changed && requested.is_empty() { return; }
         let now = Instant::now();
         if changed || (!requested.is_empty() && self.refreshed.is_none_or(|then| now.duration_since(then) >= REFRESH_INTERVAL)) {
-            if changed { self.window = requested.to_vec(); }
+            if changed { requested.clone_into(&mut self.window); }
             self.refresh(resources, requested);
             self.refreshed = Some(now);
         }
         if self.entries.is_empty() { return; }
-        let index = self.index.get_or_insert_with(|| Arc::new(resources.clone()));
+        let mut queue_full = false;
         let mut ready = 0;
         let mut failed = 0;
         for entry in &mut self.entries {
@@ -97,11 +96,11 @@ impl ReadAhead {
                     failed += usize::from(entry.ready.is_none());
                 }
             }
-            if entry.submitted { continue; }
-            let job = Job { resources: index.clone(), request: entry.request.clone(),
+            if entry.submitted || queue_full { continue; }
+            let job = Job { reader: PreloadReader::shared(reader, resources), request: entry.request.clone(),
                 result: Arc::downgrade(&entry.result), limit: entry.reserved };
-            if resource_workers::submit(Priority::Ahead, job, run_read).is_err() { break; }
-            entry.submitted = true;
+            entry.submitted = resource_workers::submit(Priority::Ahead, job, run_read).is_ok();
+            queue_full = !entry.submitted;
         }
         if ready != 0 { self.note("read-ready (images/audio/model consumers enabled)"); }
         if failed != 0 { self.note("read-miss/routing/budget"); }
@@ -109,30 +108,29 @@ impl ReadAhead {
 
     fn refresh(&mut self, resources: &ResourceIndex, requests: &[AheadRequest]) {
         let budget = self.host_budget.unwrap_or(MAX_AHEAD_BYTES);
-        let mut keep = Vec::new();
-        for request in requests {
-            if keep.iter().any(|other: &AheadRequest| other.matches(request)) { continue; }
-            keep.push(request.clone());
-        }
         let previous_count = self.entries.len();
-        self.entries.retain(|entry| keep.iter().any(|request| entry.request.matches(request)));
+        self.entries.retain(|entry| requests.iter().any(|request| entry.request.matches(request)));
         if self.entries.len() < previous_count { self.note("window-cancelled"); }
         let mut reserved = self.entries.iter().map(|entry| entry.reserved).sum::<usize>();
-        for request in keep {
-            let stamp = match &request {
+        for (position, request) in requests.iter().enumerate() {
+            if requests[..position].iter().any(|other| other.matches(request)) { continue; }
+            let stamp = match request {
                 AheadRequest::Named(name) => resources.with_open_resource(name, ResourceMode::LooseFirst,
                     |candidate, metadata, _| ResourceStamp::observe_metadata(candidate, metadata))
                     .ok().flatten().flatten(),
                 AheadRequest::M2Spec(_) => None,
             };
-            if let Some(index) = self.entries.iter().position(|entry| entry.request.matches(&request)) {
+            if let Some(index) = self.entries.iter().position(|entry| entry.request.matches(request)) {
                 let old = &self.entries[index];
                 let changed_spec = matches!(request, AheadRequest::M2Spec(_))
                     && old.ready.as_ref().is_some_and(|resource| !resource.is_current());
-                if old.stamp == stamp && !changed_spec { continue; }
+                // A transient read error can leave the same file stamp.
+                // An unresolved model spec has no file to retry here.
+                let missed = stamp.is_some() && old.finished && old.ready.is_none();
+                if old.stamp == stamp && !changed_spec && !missed { continue; }
                 reserved -= self.entries.remove(index).reserved;
             }
-            let bytes = match &request {
+            let bytes = match request {
                 AheadRequest::Named(_) => match stamp.as_ref().and_then(|s| usize::try_from(s.payload_size()).ok()) {
                     Some(size) => size, None => continue,
                 },
@@ -142,7 +140,7 @@ impl ReadAhead {
                 self.note("byte-budget"); continue;
             }
             reserved += bytes;
-            self.entries.push(Entry { request, stamp, reserved: bytes,
+            self.entries.push(Entry { request: request.clone(), stamp, reserved: bytes,
                 result: Arc::new(Mutex::new(ReadResult::Pending)), ready: None, submitted: false, finished: false, warmed: false });
         }
     }
@@ -176,10 +174,10 @@ fn run_read(job: Job) {
     if job.result.strong_count() == 0 { return; }
     let name = match &job.request {
         AheadRequest::Named(name) => Some(name.clone()),
-        AheadRequest::M2Spec(spec) => resolve_m2_name(&job.resources, spec),
+        AheadRequest::M2Spec(spec) => resolve_m2_name(&job.reader.resources, spec),
     };
     if job.result.strong_count() == 0 { return; }
-    let resource = name.and_then(|name| read_optional(&job.resources, &name, job.limit).ok()?.0);
+    let resource = name.and_then(|name| job.reader.read(&name, job.limit).ok().flatten());
     let audio = resource.as_ref().filter(|resource| {
         resource.bytes.starts_with(b"OggS") || resource.bytes.starts_with(b"RIFF")
     }).map(|resource| (Arc::downgrade(&resource.bytes), resource.name.clone()));
@@ -289,14 +287,33 @@ mod tests {
     }
 
     #[test]
+    fn read_ahead_retries_a_transient_miss_at_refresh() {
+        let (root, resources) = fixture();
+        let window = [AheadRequest::Named("pic.hg3".into())];
+        let mut cache = ReadAhead::default();
+        cache.refresh(&resources, &window);
+        let entry = &mut cache.entries[0];
+        entry.submitted = true;
+        entry.finished = true;
+        let previous = Arc::downgrade(&entry.result);
+        cache.refresh(&resources, &window);
+        assert!(previous.upgrade().is_none());
+        assert_eq!(cache.len(), 1);
+        assert!(!cache.entries[0].submitted);
+        assert!(!cache.entries[0].finished);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn read_ahead_rejects_oversized_files_before_submitting_io() {
         let (root,_) = fixture();
         std::fs::File::create(root.join("huge.bin")).unwrap().set_len((MAX_RESOURCE+1) as u64).unwrap();
         let resources = ResourceIndex::scan(&root).unwrap();
         let mut cache = ReadAhead::default();
-        cache.update(&resources,&["huge.bin".into()]);
+        let mut reader = None;
+        cache.update_requests(&resources, &[AheadRequest::Named("huge.bin".into())], &mut reader);
         assert_eq!(cache.len(),0);
-        assert!(cache.index.is_none());
+        assert!(reader.is_none());
         assert!(cache.drain_notes().contains(&"byte-budget"));
         std::fs::remove_dir_all(root).unwrap();
     }

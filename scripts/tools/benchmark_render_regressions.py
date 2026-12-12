@@ -137,7 +137,9 @@ def summarize_gpu(path: Path) -> dict:
             for name, value in fields.items():
                 if name not in {"session", "frame", "call"}:
                     samples[workload].setdefault(f"{kind}.{name}", []).append(int(value))
-    if set(samples) != {"text_patch", "ordered_sprites", "live_leases", "scaled_tinted_message"}:
+    original = {"text_patch", "ordered_sprites", "live_leases", "scaled_tinted_message"}
+    extended = original | {"slot_repeat", "slot_patch", "asset_reload"}
+    if set(samples) not in (original, extended):
         raise RuntimeError(f"Missing hardware workloads in {path}")
     if any(len(values.get("completed_us", [])) != 300 for values in samples.values()):
         raise RuntimeError("Each hardware workload must contain exactly 300 samples")

@@ -27,7 +27,7 @@ pub(super) struct Source {
     pub(super) resource: String,
     pub(super) candidate: ResourceCandidate,
     pub(super) sidecars: Result<SidecarRequest, String>,
-    pub(super) version: cs2_runtime::emote::EmoteArchiveVersion,
+    pub(super) version: cs2_runtime::ResourceStamp,
 }
 
 pub(super) struct Ready {
@@ -88,7 +88,7 @@ fn prepare(resources: &ResourceIndex, source: &Source, cached: Option<Arc<Vec<u8
         super::async_load_tests::delay_material(&path.to_string_lossy());
     }
     if owner.strong_count() == 0 { return Err(crate::media_process::error("sound material load cancelled")); }
-    if cs2_runtime::emote::EmoteArchiveVersion::observe(&source.candidate).as_ref() != Some(&source.version) {
+    if cs2_runtime::ResourceStamp::observe(&source.candidate).as_ref() != Some(&source.version) {
         return Err(crate::media_process::error("sound material source changed before preparation"));
     }
     let read = Instant::now();
@@ -104,7 +104,7 @@ fn prepare(resources: &ResourceIndex, source: &Source, cached: Option<Arc<Vec<u8
     let sidecars = if owner.strong_count() == 0 { Err("sound material load cancelled".into()) }
         else { source.sidecars.as_ref().map_err(Clone::clone)
             .and_then(|request| request.prepare(resources).map_err(|cause| cause.to_string())) };
-    if cs2_runtime::emote::EmoteArchiveVersion::observe(&source.candidate).as_ref() != Some(&source.version) {
+    if cs2_runtime::ResourceStamp::observe(&source.candidate).as_ref() != Some(&source.version) {
         return Err(crate::media_process::error("sound material source changed during preparation"));
     }
     Ok(Ready { prepared, sidecars, read_us, prepare_us,

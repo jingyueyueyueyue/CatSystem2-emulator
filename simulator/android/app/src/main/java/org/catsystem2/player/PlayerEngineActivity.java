@@ -26,6 +26,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.CancellationSignal;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
@@ -88,6 +89,9 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Game loop and Android platform adapters used by the Kotlin activity. */
@@ -95,6 +99,9 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
 
     private static final int SELECT_GAME = 1;
     private static final int EXPORT_DIAGNOSTICS = 2;
+    private static final int IMAGE_SELECT = 8, IMAGE_OVERWRITE = 9;
+    private static final int IMAGE_CANCELLED = 0, IMAGE_SELECTED = 1, IMAGE_OPEN_FAILED = 2;
+    private static final int IMAGE_DECLINED = 3, IMAGE_ACCEPTED = 4, IMAGE_CONFIRM_FAILED = 5;
     private static final long DIAGNOSTIC_INTERVAL_MS = 5000;
     private static final long DIAGNOSTIC_LOG_LIMIT = 4 * 1024 * 1024;
     private static final long FRAME_PERIOD_NS = 1_000_000_000L / 60;
@@ -189,6 +196,13 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
     private AlertDialog effectSettingsDialog;
     private AlertDialog menuConfirmationDialog;
     private AlertDialog textEntryDialog;
+    private AlertDialog imageOverwriteDialog;
+    private long imagePickerSession, imagePickerRequest;
+    private int imagePickerCode;
+    private CancellationSignal imageOpenSignal;
+    // Document providers may block. Create a worker only on an actual selection.
+    private final ThreadPoolExecutor imageOpener = new ThreadPoolExecutor(0, 1, 15, TimeUnit.SECONDS,
+        new ArrayBlockingQueue<>(1), work -> new Thread(work, "cs2-document-open"));
     private long gameMenuRequest;
     private ArrayList<GameMenuItem> gameMenuItems;
     private final HashMap<Integer, MessageInspector> messageInspectors = new HashMap<>();
@@ -568,6 +582,27 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (imagePickerCode != 0 && request == imagePickerCode) {
+            final long handle = imagePickerSession, token = imagePickerRequest;
+            imagePickerCode = 0;
+            imagePickerSession = imagePickerRequest = 0;
+            if (destroyed || session != handle || messageUiSession != handle) return;
+            Uri uri = data == null ? null : data.getData();
+            if (result == RESULT_CANCELED) {
+                sendImageImport(handle, token, IMAGE_CANCELLED, null, null);
+            } else if (result != RESULT_OK || uri == null || !"content".equals(uri.getScheme())) {
+                sendImageImport(handle, token, IMAGE_OPEN_FAILED, null, null);
+            } else {
+                CancellationSignal signal = new CancellationSignal();
+                imageOpenSignal = signal;
+                try {
+                    imageOpener.execute(() -> openImageDocument(handle, token, uri, signal));
+                } catch (RuntimeException error) {
+                    sendImageImport(handle, token, IMAGE_OPEN_FAILED, null, null);
+                }
+            }
+            return;
+        }
         if (result != RESULT_OK || data == null || data.getData() == null) return;
         if (request == EXPORT_DIAGNOSTICS) {
             exportDiagnostics(data.getData());
@@ -1378,7 +1413,7 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
                 if (windowRequest != 0) {
                     final long windowSession = session;
                     final int command = windowRequest;
-                    if (command >= 3 && command <= 7) {
+                    if (command >= 3 && command <= IMAGE_OVERWRITE) {
                         final byte[] payload = (byte[]) takeHostEventPayload(HOST_WINDOW_UI);
                         ui.post(() -> applyHostWindowUi(windowSession, command, payload));
                     } else {
@@ -2141,13 +2176,99 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
         });
     }
 
+    private void sendImageImport(long handle, long request, int action, ParcelFileDescriptor descriptor, byte[] name) {
+        // Native sessions are thread-local. The Rust owner duplicates the fd
+        // before JNI returns, so even a declined prompt needs no Java file.
+        if (!worker.post(() -> {
+            try (ParcelFileDescriptor borrowed = descriptor) {
+                if (destroyed || session != handle) return;
+                int fd = borrowed == null ? -1 : borrowed.getFd();
+                int status = nativeImageImportResult(handle, request, action, fd, name);
+                if (status < 0) {
+                    reportOptionalHostFailure(handle, "图片导入回执失败", nativeErrorText());
+                } else if (status > 0 && (action == IMAGE_OPEN_FAILED || action == IMAGE_CONFIRM_FAILED)) {
+                    reportOptionalHostFailure(handle, "无法导入选定的图片", "image request=" + request);
+                }
+            } catch (IOException error) {
+                android.util.Log.w("CS2Player", "Closing image descriptor failed", error);
+            }
+        }) && descriptor != null) {
+            try { descriptor.close(); } catch (IOException ignored) {}
+        }
+    }
+
+    private void openImageDocument(long handle, long request, Uri uri, CancellationSignal signal) {
+        if (destroyed || session != handle || signal.isCanceled()) return;
+        try {
+            final byte[] name;
+            try (Cursor cursor = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME},
+                    null, null, null, signal)) {
+                if (cursor == null || !cursor.moveToFirst()) throw new IOException("Missing image name");
+                String display = cursor.getString(cursor.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME));
+                if (display == null || display.isEmpty() || display.length() > 1024) {
+                    throw new IOException("Invalid image name");
+                }
+                name = display.getBytes(StandardCharsets.UTF_8);
+                if (name.length > 1024) throw new IOException("Image name too long");
+            }
+            if (destroyed || session != handle || signal.isCanceled()) return;
+            ParcelFileDescriptor descriptor = getContentResolver().openFileDescriptor(uri, "r", signal);
+            if (descriptor == null) throw new IOException("Missing image descriptor");
+            sendImageImport(handle, request, IMAGE_SELECTED, descriptor, name);
+        } catch (IOException | RuntimeException error) {
+            if (!signal.isCanceled()) sendImageImport(handle, request, IMAGE_OPEN_FAILED, null, null);
+        }
+    }
+
+    private void showImageImport(long handle, long request, int command, ByteBuffer data) throws IOException {
+        if (command == IMAGE_SELECT) {
+            if (data.hasRemaining()) throw new IOException("Trailing image selection bytes");
+            if (imageOpenSignal != null) imageOpenSignal.cancel();
+            imagePickerSession = handle;
+            imagePickerRequest = request;
+            imagePickerCode = 0x4000 | ((int)request & 0x3fff);
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("image/*").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                .putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"image/bmp", "image/png", "image/jpeg"});
+            try {
+                startActivityForResult(intent, imagePickerCode);
+            } catch (RuntimeException error) {
+                imagePickerCode = 0;
+                imagePickerSession = imagePickerRequest = 0;
+                sendImageImport(handle, request, IMAGE_OPEN_FAILED, null, null);
+            }
+            return;
+        }
+        String name = messageString(data);
+        if (data.hasRemaining()) throw new IOException("Trailing image confirmation bytes");
+        try {
+            final boolean[] approved = {false};
+            AlertDialog dialog = new AlertDialog.Builder(this).setTitle("覆盖确认")
+                .setMessage("图片库已有同名文件，是否覆盖？\n" + name)
+                .setPositiveButton("覆盖", (ignored, which) -> approved[0] = true)
+                .setNegativeButton("取消", null).create();
+            imageOverwriteDialog = dialog;
+            dialog.setOnDismissListener(ignored -> {
+                if (imageOverwriteDialog != dialog) return;
+                imageOverwriteDialog = null;
+                sendImageImport(handle, request, approved[0] ? IMAGE_ACCEPTED : IMAGE_DECLINED, null, null);
+            });
+            dialog.show();
+        } catch (RuntimeException error) {
+            imageOverwriteDialog = null;
+            sendImageImport(handle, request, IMAGE_CONFIRM_FAILED, null, null);
+        }
+    }
+
     private void applyHostWindowUi(long handle, int command, byte[] payload) {
         if (destroyed || messageUiSession != handle) return;
         try {
             ByteBuffer data = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN);
             if (messageWord(data) != command || data.remaining() < 8) throw new IOException("Window UI kind mismatch");
             final long request = data.getLong();
-            if (command == 3) {
+            if (command == IMAGE_SELECT || command == IMAGE_OVERWRITE) {
+                showImageImport(handle, request, command, data);
+            } else if (command == 3) {
                 showSettings(handle, request, data);
             } else if (command == 4) {
                 messageWord(data); // Original menu resource identity68/69.
@@ -2580,6 +2701,17 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
 
     private void clearMessageInspectors() {
         messageUiSession = 0;
+        imagePickerCode = 0;
+        imagePickerSession = imagePickerRequest = 0;
+        if (imageOpenSignal != null) {
+            imageOpenSignal.cancel();
+            imageOpenSignal = null;
+        }
+        if (imageOverwriteDialog != null) {
+            imageOverwriteDialog.setOnDismissListener(null);
+            imageOverwriteDialog.dismiss();
+            imageOverwriteDialog = null;
+        }
         for (AlertDialog dialog : new ArrayList<>(directoryDialogs)) {
             dialog.setOnDismissListener(null); dialog.dismiss();
         }
@@ -3319,6 +3451,7 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
     }
     @Override protected void onDestroy() {
         destroyed = true;
+        imageOpener.shutdownNow();
         ui.removeCallbacks(watchNativeStep);
         synchronized (surfaceLock) {
             renderSurface = null;

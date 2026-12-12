@@ -1,13 +1,12 @@
 //! Immutable source leases and bounded FES frame reuse. A fresh route/version
-//! observation guards each lease; content hashing is only the cold fallback.
+//! observation guards each lease; equal-length reloads use exact byte comparison.
 use std::cell::RefCell;
-use std::collections::{VecDeque, hash_map::DefaultHasher};
-use std::hash::Hasher;
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, Weak, atomic::{AtomicUsize, Ordering}};
 use anyhow::{Context, Result};
 use cs2_formats::HgFile;
 use cs2_renderer::RgbaFrame;
-use cs2_runtime::{ResourceIndex, ResourceCandidate, emote::EmoteArchiveVersion};
+use cs2_runtime::{ResourceIndex, ResourceCandidate, ResourceStamp};
 
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SOURCES: usize = 16;
@@ -22,25 +21,27 @@ impl PrefetchCharge {
     }
 }
 impl Drop for PrefetchCharge { fn drop(&mut self) { PREFETCH_BYTES.fetch_sub(self.0, Ordering::AcqRel); } }
-struct Prefetched { id: u32, finished: bool, decoded: Option<Decoded>, _charge: Arc<PrefetchCharge> }
+struct Prefetched { id: u32, finished: bool, decoded: Option<Decoded>, charge: Arc<PrefetchCharge> }
 type Ahead = Mutex<Vec<Prefetched>>;
-struct PrefetchJob { bytes: Arc<Vec<u8>>, frame: cs2_formats::HgFrame, slot: Weak<Ahead>, _charge: Arc<PrefetchCharge> }
+struct PrefetchJob { bytes: Arc<Vec<u8>>, frame: cs2_formats::HgFrame, slot: Weak<Ahead>, charge: Arc<PrefetchCharge> }
 fn run_prefetch(job: PrefetchJob) {
-    if job.slot.strong_count() == 0 { return; }
+    // The queued job and its pending entry share one reservation. Demand
+    // or a budget trim can remove the entry before the worker starts.
+    if Arc::strong_count(&job.charge) == 1 { return; }
     let decoded = job.frame.decode_pixels_rgba8(&job.bytes).ok().and_then(|pixels|
         RgbaFrame::from_rgba8(job.frame.width, job.frame.height, pixels).ok())
         .map(|image| (image, job.frame.offset, job.frame.base));
     if let Some(slot) = job.slot.upgrade() && let Ok(mut slot) = slot.lock()
-        && let Some(entry) = slot.iter_mut().find(|entry| entry.id == job.frame.id) {
+        && let Some(entry) = slot.iter_mut().find(|entry| Arc::ptr_eq(&entry.charge, &job.charge)) {
         entry.decoded = decoded; entry.finished = true;
     }
 }
 
 struct Source {
-    fingerprint: u64, bytes: Arc<Vec<u8>>, directory: HgFile,
+    bytes: Arc<Vec<u8>>, directory: HgFile, directory_bytes: usize,
     frames: VecDeque<(u32, Decoded)>, retained_bytes: usize, ahead: Arc<Ahead>,
 }
-struct Lease { candidate: ResourceCandidate, version: EmoteArchiveVersion, bytes: Weak<Vec<u8>> }
+struct Lease { candidate: ResourceCandidate, version: ResourceStamp, bytes: Weak<Vec<u8>> }
 pub(super) struct HgFrameCache {
     sources: VecDeque<Source>, leases: VecDeque<Lease>, retained_bytes: usize, budget: usize,
 }
@@ -65,11 +66,11 @@ impl HgFrameCache {
         self.budget = budget;
     }
     fn read(&mut self, resources: &ResourceIndex, candidate: &ResourceCandidate) -> Result<Arc<Vec<u8>>> {
-        let before = EmoteArchiveVersion::observe(candidate).context("FES source version unavailable")?;
+        let before = ResourceStamp::observe(candidate).context("FES source version unavailable")?;
         if let Some(lease) = self.leases.iter().find(|lease| lease.candidate == *candidate && lease.version == before)
             && let Some(bytes) = lease.bytes.upgrade() { return Ok(bytes); }
         let bytes = Arc::new(resources.read_candidate(candidate)?);
-        anyhow::ensure!(EmoteArchiveVersion::observe(candidate).as_ref() == Some(&before), "FES source changed during read");
+        anyhow::ensure!(ResourceStamp::observe(candidate).as_ref() == Some(&before), "FES source changed during read");
         self.leases.retain(|lease| lease.bytes.strong_count() != 0 && lease.candidate != *candidate);
         while self.leases.len() >= MAX_SOURCES { self.leases.pop_front(); }
         self.leases.push_back(Lease { candidate: candidate.clone(), version: before, bytes: Arc::downgrade(&bytes) });
@@ -78,69 +79,89 @@ impl HgFrameCache {
     #[cfg(test)]
     pub(super) fn decode(&mut self, bytes: Vec<u8>, frame_id: u32) -> Result<Decoded> { self.decode_shared(Arc::new(bytes), frame_id) }
     fn decode_shared(&mut self, bytes: Arc<Vec<u8>>, frame_id: u32) -> Result<Decoded> {
-        let identity = self.sources.iter().position(|source| Arc::ptr_eq(&source.bytes, &bytes));
-        let (index, fingerprint) = if let Some(index) = identity { (Some(index), self.sources[index].fingerprint) }
-        else {
-            let mut hasher = DefaultHasher::new(); hasher.write(&bytes); let fingerprint = hasher.finish();
-            (self.sources.iter().position(|source| source.fingerprint == fingerprint && *source.bytes == *bytes), fingerprint)
-        };
+        // Check every lease before touching file contents. The bounded LRU
+        // only reads encoded data for candidates with the same file length.
+        let identity = self.sources.iter().rposition(|source| Arc::ptr_eq(&source.bytes, &bytes));
+        let index = identity.or_else(|| self.sources.iter().rposition(|source| {
+            source.bytes.len() == bytes.len() && source.bytes.as_slice() == bytes.as_slice()
+        }));
         let mut source = if let Some(index) = index {
-            let mut source = self.sources.remove(index).expect("existing HG cache source");
+            let mut source = self.sources.remove(index).context("missing HG cache source")?;
             self.retained_bytes -= source.retained_bytes;
-            if identity.is_none() { source.bytes = bytes; }
+            if identity.is_none() {
+                source.retained_bytes = source.retained_bytes - source.bytes.capacity() + bytes.capacity();
+                source.bytes = bytes;
+            }
             source
         } else {
             let directory = HgFile::parse(&bytes).context("parse FES HG image")?;
-            let retained_bytes = bytes.capacity() + directory_bytes(&directory) + 4 * size_of::<Source>();
-            Source { fingerprint, bytes, directory, frames: VecDeque::new(), retained_bytes, ahead: Arc::default() }
+            let directory_bytes = directory_bytes(&directory);
+            let retained_bytes = bytes.capacity() + directory_bytes + 4 * size_of::<Source>();
+            Source { bytes, directory, directory_bytes, frames: VecDeque::new(), retained_bytes, ahead: Arc::default() }
         };
-        let completed = {
+        // Both the foreground decode and lookahead start at the first record
+        // for this ID, even when the HG directory contains duplicates.
+        let at = source.directory.frames.iter().position(|frame| frame.id == frame_id)
+            .with_context(|| format!("FES HG image has no frame with ID {frame_id}"))?;
+        if source.directory.frames.len() > 1 {
             let mut ahead = source.ahead.lock().unwrap_or_else(|e| e.into_inner());
-            let mut completed = Vec::new(); let mut at = 0;
-            while at < ahead.len() {
-                if ahead[at].finished { completed.push(ahead.swap_remove(at)); } else { at += 1; }
+            let mut completed = Vec::new();
+            let mut pending = 0;
+            while pending < ahead.len() {
+                if ahead[pending].finished {
+                    completed.push(ahead.swap_remove(pending));
+                } else if ahead[pending].id == frame_id {
+                    // The foreground will decode now without waiting on a worker.
+                    ahead.swap_remove(pending);
+                } else {
+                    pending += 1;
+                }
             }
-            completed
-        };
-        for entry in completed { if let Some(decoded) = entry.decoded { Self::cache_frame(&mut source, entry.id, decoded, self.budget); } }
+            drop(ahead);
+            for entry in completed {
+                if let Some(decoded) = entry.decoded { Self::cache_frame(&mut source, entry.id, decoded, self.budget); }
+            }
+        }
         let decoded = if let Some(index) = source.frames.iter().position(|(id, _)| *id == frame_id) {
-            let cached = source.frames.remove(index).unwrap(); let decoded = cached.1.clone(); source.frames.push_back(cached); decoded
+            let cached = source.frames.remove(index).context("missing decoded HG frame")?;
+            let decoded = cached.1.clone();
+            source.frames.push_back(cached);
+            decoded
         } else {
-            // First matching directory record retains the historical FES rule.
-            let frame = source.directory.frames.iter().find(|frame| frame.id == frame_id)
-                .with_context(|| format!("FES HG image has no frame with ID {frame_id}"))?;
+            let frame = &source.directory.frames[at];
             let pixels = frame.decode_pixels_rgba8(&source.bytes)?;
             let image = RgbaFrame::from_rgba8(frame.width, frame.height, pixels)?;
             let decoded = (image, frame.offset, frame.base);
             Self::cache_frame(&mut source, frame_id, decoded.clone(), self.budget); decoded
         };
-        if source.retained_bytes <= self.budget { Self::prefetch(&source, frame_id, self.budget); }
+        if at + 1 < source.directory.frames.len() && source.retained_bytes <= self.budget {
+            Self::prefetch(&source, at, self.budget);
+        }
         self.retain(source); Ok(decoded)
     }
     fn cache_frame(source: &mut Source, id: u32, decoded: Decoded, budget: usize) {
         if source.frames.iter().any(|(cached, _)| *cached == id) { return; }
         let cost = decoded_bytes(&decoded);
-        let base = source.retained_bytes - source.frames.iter().map(|(_, frame)| decoded_bytes(frame)).sum::<usize>();
+        let base = source.bytes.capacity() + source.directory_bytes + 4 * size_of::<Source>();
         if base.saturating_add(cost) > budget { return; }
         while source.frames.len() >= MAX_FRAMES_PER_SOURCE || source.retained_bytes.saturating_add(cost) > budget {
             let Some((_, oldest)) = source.frames.pop_front() else { break; }; source.retained_bytes -= decoded_bytes(&oldest);
         }
         source.retained_bytes += cost; source.frames.push_back((id, decoded));
     }
-    fn prefetch(source: &Source, id: u32, budget: usize) {
-        let Some(at) = source.directory.frames.iter().position(|frame| frame.id == id) else { return; };
+    fn prefetch(source: &Source, at: usize, budget: usize) {
         let mut ahead = source.ahead.lock().unwrap_or_else(|e| e.into_inner());
-        for frame in source.directory.frames.iter().skip(at + 1).take(2) {
-            // Duplicate IDs always decode their first directory record.
-            if source.directory.frames.iter().position(|entry| entry.id == frame.id).is_none_or(|first| first <= at)
-                || source.frames.iter().any(|(id, _)| *id == frame.id) || ahead.iter().any(|entry| entry.id == frame.id) { continue; }
+        let frames = &source.directory.frames;
+        for (index, frame) in frames.iter().enumerate().skip(at + 1).take(2) {
             if ahead.len() >= 2 { break; }
+            if source.frames.iter().any(|(id, _)| *id == frame.id) || ahead.iter().any(|entry| entry.id == frame.id)
+                || frames[..index].iter().any(|entry| entry.id == frame.id) { continue; }
             let Some(cost) = (frame.width as usize).checked_mul(frame.height as usize).and_then(|n| n.checked_mul(4)) else { continue; };
-            let Some(reserve) = source.bytes.len().checked_add(cost).and_then(|n| n.checked_add(directory_bytes(&source.directory))) else { continue; };
+            let Some(reserve) = source.bytes.capacity().checked_add(cost).and_then(|n| n.checked_add(source.directory_bytes)) else { continue; };
             if reserve > budget { continue; }
             let Some(charge) = PrefetchCharge::reserve(reserve, budget).map(Arc::new) else { continue; };
-            ahead.push(Prefetched { id: frame.id, finished: false, decoded: None, _charge: charge.clone() });
-            let job = PrefetchJob { bytes: source.bytes.clone(), frame: frame.clone(), slot: Arc::downgrade(&source.ahead), _charge: charge };
+            ahead.push(Prefetched { id: frame.id, finished: false, decoded: None, charge: charge.clone() });
+            let job = PrefetchJob { bytes: source.bytes.clone(), frame: frame.clone(), slot: Arc::downgrade(&source.ahead), charge };
             if super::resource_workers::submit(super::resource_workers::Priority::Prefetch, job, run_prefetch).is_err() { ahead.pop(); }
         }
     }
@@ -152,7 +173,7 @@ impl HgFrameCache {
         self.retained_bytes += source.retained_bytes; self.sources.push_back(source);
     }
 }
-fn decoded_bytes(decoded: &Decoded) -> usize { decoded.0.pixels().len() + 4 * size_of::<(u32, Decoded)>() }
+fn decoded_bytes(decoded: &Decoded) -> usize { decoded.0.pixel_capacity_bytes() + 4 * size_of::<(u32, Decoded)>() }
 fn directory_bytes(file: &HgFile) -> usize {
     size_of::<HgFile>() + file.frames.capacity() * size_of::<cs2_formats::HgFrame>() + file.frames.iter().map(|frame|
         frame.tags.capacity() * size_of::<cs2_formats::hg::HgTag>()
@@ -227,9 +248,9 @@ mod tests {
     #[test]
     fn shared_source_prefetches_two_directory_frames_and_reuses_their_pixels() -> Result<()> {
         let mut bytes = b"HG-3".to_vec(); bytes.extend([12u32, 0x300].into_iter().flat_map(u32::to_le_bytes));
-        for (index, id) in [0u32, 7, 3].into_iter().enumerate() {
+        for (index, id) in [0u32, 7, 3, 7].into_iter().enumerate() {
             let mut frame = hg_alpha(20 + index as u8).split_off(12);
-            let next = if index == 2 { 0 } else { frame.len() as u32 };
+            let next = if index == 3 { 0 } else { frame.len() as u32 };
             frame[..4].copy_from_slice(&next.to_le_bytes()); frame[4..8].copy_from_slice(&id.to_le_bytes()); bytes.extend(frame);
         }
         let bytes = Arc::new(bytes); let mut cache = HgFrameCache::default();
@@ -244,11 +265,26 @@ mod tests {
         let prefetched = ahead.lock().unwrap().iter().find(|entry| entry.id == 7).unwrap().decoded.as_ref().unwrap().0.clone();
         let actual = cache.decode_shared(bytes.clone(), 7)?;
         assert!(actual.0.pixel_identity().matches(&prefetched));
+        assert_eq!(actual.0.pixels(), &[234, 234, 234, 255], "first record wins for duplicate ID 7");
         assert!(Arc::ptr_eq(&cache.sources[0].bytes, &bytes));
         // Standalone img_al is inverted grayscale with opaque alpha, rather
         // than a JPEG/WebP alpha plane. Match its actual decoded pixel contract.
         assert_eq!(cache.decode_shared(bytes, 3)?.0.pixels(), &[233, 233, 233, 255]);
         assert!(cache.retained_bytes <= MAX_BYTES);
+        Ok(())
+    }
+
+    #[test]
+    fn retired_prefetch_cannot_publish_into_a_new_reservation_for_the_same_id() -> Result<()> {
+        let bytes = Arc::new(hg_alpha(37));
+        let frame = HgFile::parse(&bytes)?.frames.remove(0);
+        let old = Arc::new(PrefetchCharge(0));
+        let slot = Arc::new(Mutex::new(vec![Prefetched {
+            id: frame.id, finished: false, decoded: None, charge: Arc::new(PrefetchCharge(0)),
+        }]));
+        run_prefetch(PrefetchJob { bytes, frame, slot: Arc::downgrade(&slot), charge: old.clone() });
+        let pending = slot.lock().map_err(|_| anyhow::anyhow!("prefetch slot poisoned"))?;
+        assert!(!pending[0].finished && pending[0].decoded.is_none());
         Ok(())
     }
 
@@ -297,18 +333,47 @@ mod tests {
     }
 
     #[test]
-    fn changed_bytes_and_hash_collisions_do_not_reuse_stale_frames() -> Result<()> {
+    fn changed_bytes_and_equal_length_collisions_do_not_reuse_stale_frames() -> Result<()> {
         let mut cache = HgFrameCache::default();
-        let first = cache.decode(hg_alpha(37), 0)?;
-        let changed = hg_alpha(38);
-        let mut hash = DefaultHasher::new(); hash.write(&changed);
-        // Deliberately collide the index; exact bytes still reject the hit.
-        cache.sources[0].fingerprint = hash.finish();
-        let second = cache.decode(changed, 0)?;
+        let bytes = hg_alpha(37);
+        let first = cache.decode(bytes.clone(), 0)?;
+        // Keep the file length, signature and compressed pixels identical.
+        // Only the stdinfo X offset changes.
+        let mut moved = bytes.clone();
+        moved[48..52].copy_from_slice(&11i32.to_le_bytes());
+        let moved = cache.decode(moved, 0)?;
+        assert_eq!(moved.1, [11, 3]);
+        assert!(!first.0.pixel_identity().matches(&moved.0));
+        assert!(first.0.pixel_identity().matches(&cache.decode(bytes, 0)?.0));
+        let second = cache.decode(hg_alpha(38), 0)?;
         assert!(!first.0.pixel_identity().matches(&second.0));
         assert_ne!(first.0.pixels(), second.0.pixels());
         assert!(cache.decode(hg_alpha(37), 99).is_err());
         assert!(cache.decode(b"bad HG".to_vec(), 0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn equal_source_replacement_rebills_capacity_and_keeps_decoded_pixels() -> Result<()> {
+        let original = Arc::new(hg_alpha(29));
+        let mut larger = Vec::with_capacity(original.capacity() + 4096);
+        larger.extend_from_slice(original.as_slice());
+        let larger = Arc::new(larger);
+        let mut cache = HgFrameCache::default();
+        let first = cache.decode_shared(original.clone(), 0)?.0;
+        let initial = cache.retained_bytes;
+        let next = cache.decode_shared(larger.clone(), 0)?.0;
+        assert!(first.pixel_identity().matches(&next));
+        assert!(Arc::ptr_eq(&cache.sources[0].bytes, &larger));
+        assert_eq!(cache.retained_bytes, initial - original.capacity() + larger.capacity());
+        assert_eq!(cache.sources[0].retained_bytes, cache.retained_bytes);
+        cache.decode_shared(original, 0)?;
+        assert_eq!(cache.retained_bytes, initial);
+        cache.set_budget(initial);
+        let uncached = cache.decode_shared(larger, 0)?.0;
+        assert!(first.pixel_identity().matches(&uncached));
+        assert!(cache.sources.is_empty());
+        assert_eq!(cache.retained_bytes, 0);
         Ok(())
     }
 

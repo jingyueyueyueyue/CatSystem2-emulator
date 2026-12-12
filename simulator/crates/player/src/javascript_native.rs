@@ -75,12 +75,12 @@ impl PublishedPlane {
 
 #[derive(Default)]
 struct SceneImages {
-    entries: VecDeque<(super::resource_preload::ResourceStamp, RgbaFrame)>,
+    entries: VecDeque<(cs2_runtime::ResourceStamp, RgbaFrame)>,
     bytes: usize,
 }
 
 impl SceneImages {
-    fn get(&mut self, stamp: &super::resource_preload::ResourceStamp) -> Option<RgbaFrame> {
+    fn get(&mut self, stamp: &cs2_runtime::ResourceStamp) -> Option<RgbaFrame> {
         let index = self.entries.iter().position(|(old, _)| old == stamp)?;
         let entry = self.entries.remove(index)?;
         let frame = entry.1.clone();
@@ -88,7 +88,7 @@ impl SceneImages {
         Some(frame)
     }
 
-    fn remember(&mut self, stamp: super::resource_preload::ResourceStamp, frame: &RgbaFrame) {
+    fn remember(&mut self, stamp: cs2_runtime::ResourceStamp, frame: &RgbaFrame) {
         const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
         const MAX_ENTRIES: usize = 16;
         let size = frame.pixels().len();
@@ -1834,14 +1834,14 @@ fn load_image(host: &mut LoggingHost<'_>, source: &[u8], scene_base: bool) -> Re
         let Some(resource) = names.iter().find_map(|name| host.resources.find(name)) else {
             return Ok(Vec::new());
         };
-        let stamp = super::resource_preload::ResourceStamp::observe(resource);
+        let stamp = cs2_runtime::ResourceStamp::observe(resource);
         let cached = stamp.as_ref().and_then(|stamp| host.data_services.tasks.javascript.image_cache.get(stamp));
         let frame = if let Some(frame) = cached {
             frame
         } else {
             let bytes = host.read_encoded_image_candidate(resource).map_err(|cause| script_error(cause.to_string()))?;
             let Some(frame) = decode_scene_image(&bytes)? else { return Ok(Vec::new()); };
-            if let Some(stamp) = stamp.filter(|stamp| super::resource_preload::ResourceStamp::observe(resource).as_ref() == Some(stamp)) {
+            if let Some(stamp) = stamp.filter(|stamp| cs2_runtime::ResourceStamp::observe(resource).as_ref() == Some(stamp)) {
                 host.data_services.tasks.javascript.image_cache.remember(stamp, &frame);
             }
             frame

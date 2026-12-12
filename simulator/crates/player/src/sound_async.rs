@@ -7,7 +7,6 @@ use crate::{LoggingHost, SoundChannelState, native_play_looped, should_resume_pl
 
 #[derive(Default)]
 pub(super) struct SoundAsyncStore {
-    pub(super) resources: Option<std::sync::Arc<cs2_runtime::ResourceIndex>>,
     pub(super) cancelled: BTreeSet<u32>,
     pub(super) loads: BTreeMap<u32, crate::sound_native::PendingSoundLoad>,
     pub(super) task_loads: BTreeMap<u32, crate::sound_native::PendingTaskSoundLoad>,

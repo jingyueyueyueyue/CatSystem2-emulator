@@ -217,11 +217,16 @@ pub(super) fn run(request: Request, status: Arc<AtomicU32>) -> Outcome {
     };
     let submitted = (|| -> Result<()> {
         let mut ids = Vec::new();
-        for media in &request.media {
-            let bytes = media.bytes.as_ref().map_err(|cause| anyhow::anyhow!("image {}: {cause}", media.name))?;
+        for media in request.media {
+            let bytes = media.bytes.map_err(|cause| anyhow::anyhow!("image {}: {cause}", media.name))?;
             let boundary = format!("cs2{}", platform::nonce()?);
-            let mut body = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"media\"; filename=\"image\"\r\nContent-Type: application/octet-stream\r\n\r\n").into_bytes();
-            body.extend_from_slice(bytes); body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+            let prefix = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"media\"; filename=\"image\"\r\nContent-Type: application/octet-stream\r\n\r\n");
+            let suffix = format!("\r\n--{boundary}--\r\n");
+            let mut body = Vec::with_capacity(prefix.len() + bytes.len() + suffix.len());
+            body.extend_from_slice(prefix.as_bytes());
+            body.extend_from_slice(&bytes);
+            drop(bytes);
+            body.extend_from_slice(suffix.as_bytes());
             let content = format!("multipart/form-data; boundary={boundary}");
             let bytes = successful(signed(backend, &credentials, "POST", "https://upload.twitter.com/1.1/media/upload.json",
                 &[], &[], Some((&content, &body)))?, "media-upload")?;

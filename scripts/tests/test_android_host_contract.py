@@ -36,16 +36,26 @@ class AndroidHostContractTests(unittest.TestCase):
         self.schema = json.loads(contract.WIRE_SCHEMA.read_text(encoding="utf-8"))
 
     def test_every_declared_wire_shape_rejects_mutation(self) -> None:
-        checked = 0
+        wire.validate_schema(self.schema)
+        self.assertEqual(self.schema["image_import"], [
+            "kind:enum32(8,9)", "request:u64", "display_name:bytes32-if-kind-9",
+        ])
+        self.assertEqual(self.schema["image_import_result"], [
+            "request:u64", "action:enum32(0,1,2,3,4,5)",
+            "fd:borrowed-readonly-i32-if-action-1", "display_name:utf8-max1024-if-action-1",
+        ])
+        checked = set()
         for name, value in self.schema.items():
             if not isinstance(value, list):
                 continue
-            altered = copy.deepcopy(self.schema)
-            altered[name][0] += "-mutated"
-            with self.subTest(field=name), self.assertRaises(ValueError):
-                wire.validate_schema(altered)
-            checked += 1
-        self.assertEqual(checked, 15)
+            for index in range(len(value)):
+                altered = copy.deepcopy(self.schema)
+                altered[name][index] += "-mutated"
+                with self.subTest(field=name, index=index), self.assertRaises(ValueError):
+                    wire.validate_schema(altered)
+            checked.add(name)
+        self.assertEqual(len(checked), 17)
+        self.assertTrue({"image_import", "image_import_result"} <= checked)
         altered = copy.deepcopy(self.schema)
         altered["unknown_layout"] = ["word:u32"]
         with self.assertRaises(ValueError):
@@ -111,10 +121,12 @@ class AndroidHostContractTests(unittest.TestCase):
 typedef int32_t (*BorrowBytes)(uint64_t, const uint8_t **, size_t *);
 typedef int32_t (*BorrowWords)(uint64_t, const uint16_t **, size_t *);
 typedef int32_t (*TextEntryResult)(uint64_t, uint64_t, int32_t, const uint8_t *, size_t);
+typedef int32_t (*ImageImportResult)(uint64_t, uint64_t, int32_t, int32_t, const uint8_t *, size_t);
 _Static_assert(_Generic(&cs2_android_message_lists, BorrowBytes:1, default:0), "bytes qualifier mismatch");
 _Static_assert(_Generic(&cs2_android_cursor_image, BorrowBytes:1, default:0), "cursor qualifier mismatch");
 _Static_assert(_Generic(&cs2_android_take_clipboard_wide, BorrowWords:1, default:0), "words qualifier mismatch");
 _Static_assert(_Generic(&cs2_android_text_entry_result, TextEntryResult:1, default:0), "text qualifier mismatch");
+_Static_assert(_Generic(&cs2_android_image_import_result, ImageImportResult:1, default:0), "image import ABI mismatch");
 '''
         source = contract.HEADER.read_text(encoding="ascii") + "\n" + contract.FFI_HEADER.read_text(
             encoding="ascii").replace('#include "cs2_host_abi.h"', "") + source

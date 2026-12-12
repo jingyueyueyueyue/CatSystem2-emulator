@@ -1,15 +1,19 @@
 use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
-    println!("cargo:rerun-if-changed=windows.manifest");
+    link("windows.manifest", "rustc-link-arg-bin=cs2-player");
+}
+
+pub fn link(manifest: &str, directive: &str) {
+    println!("cargo:rerun-if-changed={manifest}");
     println!("cargo:rerun-if-env-changed=WINDRES");
     let target = env::var("TARGET").expect("Cargo TARGET");
     if !target.contains("windows") { return; }
     let source = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("crate directory"))
-        .join("windows.manifest");
+        .join(manifest);
     if target.ends_with("msvc") {
-        println!("cargo:rustc-link-arg-bin=cs2-player=/MANIFEST:EMBED");
-        println!("cargo:rustc-link-arg-bin=cs2-player=/MANIFESTINPUT:{}", source.display());
+        println!("cargo:{directive}=/MANIFEST:EMBED");
+        println!("cargo:{directive}=/MANIFESTINPUT:{}", source.display());
         return;
     }
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
@@ -26,5 +30,5 @@ fn main() {
         .args(["-i", "player.rc", "-O", "coff", "-o"])
         .arg(&resource).status().expect("run windres for Windows manifest");
     assert!(status.success(), "Windows manifest resource compilation failed");
-    println!("cargo:rustc-link-arg-bin=cs2-player={}", resource.display());
+    println!("cargo:{directive}={}", resource.display());
 }

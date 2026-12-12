@@ -2122,7 +2122,13 @@ def reserved_constant_bindings(blobs: dict[str, bytes], source: RustSource) -> d
     table_module = RustSource(blobs[table_path].decode("utf-8-sig"), table_path,
                               require_dispatch=False)
     constructor = table_module.function("from_game_executable")[0] if "from_game_executable" in table_module.functions else ""
+    resolution = rust_mask(table_module.function("resolve_startup")[0]) if "resolve_startup" in table_module.functions else ""
     registered_table = ("OrdinaryNativeTable::from_pe(&bytes)" in source.mask
+        or ("StartupBindings::resolve_startup(&scan, default_entry.as_deref())" in session_mask
+            and "player.data_services.ordinary_native_table = bindings.ordinary" in session_mask
+            and "let executable = OrdinaryNativeTable::from_game_executable(scan)" in resolution
+            and "let ordinary = executable.or_else(|| OrdinaryNativeTable::flat_companion_natives(scan, entry?))" in resolution
+            and "Self::from_pe(&primary_bytes)" in rust_mask(constructor))
         or ("OrdinaryNativeTable::from_game_executable(&player.scan)" in session_mask
             and "player.data_services.ordinary_native_table = executable_table.or_else" in session_mask
             and "Self::from_pe(&primary_bytes)" in rust_mask(constructor)))

@@ -304,7 +304,7 @@ impl LoggingHost<'_> {
         let Some(mut ready) = self.take_image_material(owner)? else { return Ok(Some(NativeReturn::Retry)); };
         let ((name, _), destination) = ready.name.take().zip(ready.records.take())
             .ok_or_else(|| native_state_error("native 703 image preparation lost its destination"))?;
-        ready.prefer_live_preloads(|name| self.data_services.ordinary.cached_resource_with_source(name).is_some());
+        ready.prefer_live_preloads(|name| self.data_services.ordinary.explicit_preload(name).is_some());
         self.data_services.image_manager.prepared_material = Some(ready);
         let result = self.commit_image_records(&name, destination, vm);
         self.data_services.image_manager.prepared_material = None;
@@ -407,7 +407,7 @@ impl LoggingHost<'_> {
     }
 
     fn take_image_material(&mut self, owner: u32) -> Result<Option<material_async::Ready>> {
-        let resources = self.data_services.sound_async.resources.get_or_insert_with(|| Arc::new(self.resources.clone())).clone();
+        let resources = self.resources.shared_snapshot(&mut self.data_services.material_resources);
         self.data_services.image_manager.image_loads.poll(owner, resources)
     }
 
@@ -420,7 +420,7 @@ impl LoggingHost<'_> {
             return self.commit_raw_image_wrapper364(frame);
         }
         if let Some(list) = ready.list.take() {
-            ready.prefer_live_preloads(|name| self.data_services.ordinary.cached_resource_with_source(name).is_some());
+            ready.prefer_live_preloads(|name| self.data_services.ordinary.explicit_preload(name).is_some());
             self.data_services.image_manager.prepared_material = Some(ready);
             let result = self.commit_image_list111(list);
             self.data_services.image_manager.prepared_material = None;
@@ -428,7 +428,7 @@ impl LoggingHost<'_> {
         }
         let Some((name, id)) = ready.name.take() else { return Ok(NativeReturn::Value(0)); };
         if matches!(operation, material_async::Operation::Wrapper | material_async::Operation::Preload) {
-            ready.prefer_live_preloads(|name| self.data_services.ordinary.cached_resource_with_source(name).is_some());
+            ready.prefer_live_preloads(|name| self.data_services.ordinary.explicit_preload(name).is_some());
         }
         let manager = &mut self.data_services.image_manager;
         if !manager.aliases_initialized && let Some(aliases) = ready.aliases.take() {
@@ -1218,14 +1218,19 @@ impl LoggingHost<'_> {
         if name.encode_utf16().count() >= 260 {
             return Err(native_state_error("image manager name exceeds 259 UTF-16 units"));
         }
-        if let Some(resource) = self.data_services.ordinary.cached_resource_with_source(name) {
+        if let Some(resource) = self.data_services.ordinary.explicit_preload(name) {
             return Ok((raw || !resource.bytes.is_empty()).then(|| (name.to_owned(), Arc::clone(&resource.bytes))));
         }
         self.resources.with_open_resource(
             name, cs2_runtime::resource_router::ResourceMode::LooseFirst,
-            |candidate, _, read| {
+            |candidate, metadata, read| {
                 if candidate.size > MAX_FILE as u64 {
                     return Err(native_state_error("image manager resource exceeds 64 MiB"));
+                }
+                // Read-ahead may have completed for a mount that has since
+                // lost priority. Only the current open candidate can use it.
+                if let Some(resource) = self.data_services.ordinary.speculative_for_open(name, candidate, metadata) {
+                    return Ok((raw || !resource.bytes.is_empty()).then(|| (name.to_owned(), Arc::clone(&resource.bytes))));
                 }
                 match self.read_encoded_image_with(candidate, || read(MAX_FILE)) {
                     Ok(Some(bytes)) if !raw && bytes.is_empty() => Ok(None),

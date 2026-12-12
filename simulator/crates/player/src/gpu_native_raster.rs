@@ -1,8 +1,8 @@
 //! Ordered texture RenderPass backend. Integer composition matches the legacy
 //! canvas shader; RGBA8Unorm attachments keep filterable device images.
 
-use super::{Draw, RasterArgs, RasterJob, RasterRect, MAX_RASTER_RECORD_BYTES};
-use cs2_renderer::{FrameAsset, FramePixelIdentity, RgbaFrame};
+use super::{CachedTexture, Draw, RasterArgs, RasterJob, RasterRect, SourceUpload, MAX_RASTER_RECORD_BYTES};
+use cs2_renderer::RgbaFrame;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,12 +16,6 @@ const SHADER_SOURCE: &str = concat!(
 );
 
 struct Source {
-    identity: FramePixelIdentity,
-    asset: Option<(FrameAsset, u64)>,
-    upload_slot: Option<Weak<()>>,
-    size: [u32; 2],
-    bytes: usize,
-    view: wgpu::TextureView,
     opaque: bool,
     layer: Arc<SourceLayer>,
 }
@@ -252,9 +246,13 @@ impl NativeCommands {
             let mut mapped = slice.get_mapped_range_mut();
             let source_stride = frame.width() as usize * 4;
             let start = region.y as usize * source_stride + region.x as usize * 4;
-            for row in 0..region.height as usize {
-                mapped[row * stride..row * stride + row_bytes]
-                    .copy_from_slice(&frame.pixels()[start + row * source_stride..start + row * source_stride + row_bytes]);
+            if row_bytes == stride && stride == source_stride {
+                mapped.copy_from_slice(&frame.pixels()[start..start + bytes]);
+            } else {
+                for row in 0..region.height as usize {
+                    mapped[row * stride..row * stride + row_bytes]
+                        .copy_from_slice(&frame.pixels()[start + row * source_stride..start + row * source_stride + row_bytes]);
+                }
             }
         }
         encoder.copy_buffer_to_texture(wgpu::TexelCopyBufferInfo {
@@ -290,12 +288,14 @@ impl NativeCommands {
         pending.owner = Some(owner);
         let encoder = pending.encoder.get_or_insert_with(|| crate::gpu_raster::profiled_command_encoder(&self.device, &Default::default()));
         let mut frame = encode(encoder)?;
+        // An upload may have retired this device while encoding. Its source
+        // revisions and pending commands belong exclusively to that device.
+        if self.failed.load(Ordering::Relaxed) { return None; }
         if let Some(mesh) = mesh { pending.mesh = Some(mesh.clone()); }
-        pending.source_leases.extend(frame.source_leases.iter().map(|source|
-            PendingLease { _source: Some(source.clone()), _buffer: None }));
+        pending.source_leases.extend(std::mem::take(&mut frame.source_leases).into_iter().map(|source|
+            PendingLease { _source: Some(source), _buffer: None }));
         pending.source_leases.extend(buffers.iter().map(|buffer|
             PendingLease { _source: None, _buffer: Some(buffer.clone()) }));
-        frame.source_leases.clear();
         pending.groups += 1;
         crate::perf_detail::gpu_command(crate::perf_detail::GpuCommand::NativeGroup, 1);
         Some(frame)
@@ -425,7 +425,7 @@ pub(super) struct NativeRaster {
     arguments: wgpu::Buffer,
     targets: LeasePool<NativeTexture>,
     empty: wgpu::TextureView,
-    sources: VecDeque<Source>,
+    sources: VecDeque<CachedTexture<Source>>,
     source_bytes: usize,
     source_budget: usize,
     target_budget: Option<u64>,
@@ -732,7 +732,7 @@ impl NativeRaster {
         // Transient/oversized frames must not bypass the source memory budget
         // by remaining owned through cached TextureViews and BindGroups.
         let cached = |view: &wgpu::TextureView| *view == self.empty
-            || self.sources.iter().any(|source| source.view == *view);
+            || self.sources.iter().any(|source| source.resource.layer.view == *view);
         if cached(source) && cached(mask) {
             if self.ordered_bindings.len() >= 128 { self.ordered_bindings.clear(); }
             self.ordered_bindings.insert(key, binding.clone());
@@ -852,49 +852,32 @@ impl NativeRaster {
         let Some(frame) = frame else { return (self.empty.clone(), false, None); };
         let size = [frame.width(), frame.height()];
         let full = cs2_renderer::Rect { x: 0, y: 0, width: size[0], height: size[1] };
-        let asset = frame.asset_source().map(|key| (key.clone(), frame.asset_revision()));
-        let upload_slot = frame.upload_slot().map(Arc::downgrade);
-        let cached = self.sources.iter().position(|source| source.size == size
-            && (source.identity.matches(frame) || asset.as_ref().zip(source.asset.as_ref())
-                .is_some_and(|(current, old)| current == old)));
-        if let Some(mut source) = cached.and_then(|index| self.sources.remove(index)) {
-            source.identity = frame.pixel_identity();
-            let result = (source.view.clone(), source.opaque, Some(source.layer.clone()));
-            self.sources.push_back(source);
-            return result;
-        }
-        let patch = frame.pixel_patch().and_then(|(previous, region)| {
-            self.sources.iter().position(|source| source.size == size
-                && source.identity.same_allocation(previous)).map(|index| (index, region))
-        }).filter(|(_, region)| u64::from(region.width) * u64::from(region.height)
-            < u64::from(size[0]) * u64::from(size[1]));
-        let slot_index = upload_slot.as_ref().and_then(|slot| self.sources.iter().rposition(|source| {
-            source.size == size && source.upload_slot.as_ref().is_some_and(|old| old.ptr_eq(slot))
-        }));
-        if let Some((index, region)) = patch.or_else(|| slot_index.map(|index| (index, full)))
-            && Arc::strong_count(&self.sources[index].layer) == 1
-            && let Some(mut source) = self.sources.remove(index)
+        let upload = CachedTexture::plan(&self.sources, frame, |entry| Arc::strong_count(&entry.resource.layer) == 1);
+        if let SourceUpload::Resident(index) = upload
+            && let Some(entry) = CachedTexture::resident(&mut self.sources, index, frame)
         {
-            self.commands.upload_texture(encoder, &source.layer, frame, region);
-            source.identity = frame.pixel_identity();
-            source.asset = asset;
-            source.upload_slot = upload_slot;
-            source.opaque = !frame.has_alpha();
-            let result = (source.view.clone(), source.opaque, Some(source.layer.clone()));
-            self.sources.push_back(source);
-            return result;
+            let opaque = entry.resource.opaque && frame.metadata().alpha_flag == 0;
+            let layer = &entry.resource.layer;
+            return (layer.view.clone(), opaque, Some(layer.clone()));
         }
-        let (layer, region) = if let Some((index, region)) = patch {
-                let layer = self.source_layers.acquire(device, size, self.source_budget);
-                let old = &self.sources[index].layer;
-                crate::perf_detail::gpu_command(crate::perf_detail::GpuCommand::TextureCopyBytes,
-                    u64::from(size[0]) * u64::from(size[1]) * 4);
-                encoder.copy_texture_to_texture(wgpu::TexelCopyTextureInfo {
-                    origin: wgpu::Origin3d { x: 0, y: 0, z: old.layer }, ..old.texture.as_image_copy()
-                }, wgpu::TexelCopyTextureInfo {
-                    origin: wgpu::Origin3d { x: 0, y: 0, z: layer.layer }, ..layer.texture.as_image_copy()
-                }, wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 });
-                (layer, region)
+        let (layer, region) = if let SourceUpload::InPlace(index, region) = upload
+            && let Some(entry) = self.sources.remove(index)
+        {
+            self.source_bytes -= entry.bytes;
+            (entry.resource.layer, region)
+        } else if let SourceUpload::CopyPatch(index, region) = upload
+            && let Some(previous) = self.sources.get(index)
+        {
+            let layer = self.source_layers.acquire(device, size, self.source_budget);
+            let old = &previous.resource.layer;
+            crate::perf_detail::gpu_command(crate::perf_detail::GpuCommand::TextureCopyBytes,
+                u64::from(size[0]) * u64::from(size[1]) * 4);
+            encoder.copy_texture_to_texture(wgpu::TexelCopyTextureInfo {
+                origin: wgpu::Origin3d { x: 0, y: 0, z: old.layer }, ..old.texture.as_image_copy()
+            }, wgpu::TexelCopyTextureInfo {
+                origin: wgpu::Origin3d { x: 0, y: 0, z: layer.layer }, ..layer.texture.as_image_copy()
+            }, wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 });
+            (layer, region)
         } else {
             (self.source_layers.acquire(device, size, self.source_budget), full)
         };
@@ -907,20 +890,17 @@ impl NativeRaster {
         // the full image again on every native dispatcher entry.
         let opaque = !frame.has_alpha();
         if bytes <= self.source_budget {
-            if let Some(index) = slot_index.or_else(|| asset.as_ref().and_then(|(key, _)| {
-                self.sources.iter().position(|source| source.asset.as_ref().is_some_and(|(old, _)| old == key))
-            })) && let Some(previous) = self.sources.remove(index) {
-                self.source_bytes -= previous.bytes;
-                self.evict_source_bindings(&previous.view);
-            }
+            // A pinned slot can be sampled again later in this group (A/B/A).
+            // Keep its immutable version discoverable within the normal LRU.
             while self.source_bytes + bytes > self.source_budget || self.sources.len() >= SOURCE_ENTRIES {
                 let Some(previous) = self.sources.pop_front() else { break; };
                 self.source_bytes -= previous.bytes;
-                self.evict_source_bindings(&previous.view);
+                self.evict_source_bindings(&previous.resource.layer.view);
             }
             self.source_bytes += bytes;
-            self.sources.push_back(Source { identity: frame.pixel_identity(), asset, upload_slot, size, bytes,
-                view: view.clone(), opaque, layer: layer.clone() });
+            let source = Source { opaque, layer: layer.clone() };
+            let entry = CachedTexture::new(&mut self.sources, self.source_budget, frame, source);
+            self.sources.push_back(entry);
         }
         (view, opaque, Some(layer))
     }
@@ -954,6 +934,10 @@ impl NativeRaster {
         destination: Option<&NativeFrame>, draws: &[RasterJob<'_>], source: Option<&NativeFrame>,
         plan: NativePlan) -> Option<NativeFrame> {
         let NativePlan { mut parameters, ranges: argument_ranges } = plan;
+        // Argument offsets remain absolute in the validated parameter buffer.
+        let skipped = super::leading_full_copies(size, draws).saturating_sub(1);
+        let draws = &draws[skipped..];
+        let argument_ranges = &argument_ranges[skipped..];
         let output_bytes = u64::from(size[0]) * u64::from(size[1]) * 4;
         if output_bytes > packed.size() || output_bytes > u64::from(limits.max_storage_buffer_binding_size)
             || size.into_iter().any(|axis| axis.div_ceil(8) > limits.max_compute_workgroups_per_dimension)
@@ -1049,7 +1033,7 @@ impl NativeRaster {
                         });
                         // Only retain sources still admitted by the texture
                         // LRU; oversized/transient sources must not bypass it.
-                        if self.sources.iter().any(|source| source.view == inputs[next].0) {
+                        if self.sources.iter().any(|source| source.resource.layer.view == inputs[next].0) {
                             if self.span_bindings.len() >= 64 { self.span_bindings.clear(); }
                             self.span_bindings.insert(key, binding.clone());
                         }
@@ -1096,7 +1080,7 @@ impl NativeRaster {
             render_spans(encoder, &self.draw, &targets[next].view, &bindings);
             index = end;
         }
-        let source_leases = inputs.iter().flat_map(|(_, _, _, source, mask)| source.iter().chain(mask.iter()).cloned()).collect();
+        let source_leases = inputs.into_iter().flat_map(|(_, _, _, source, mask)| source.into_iter().chain(mask)).collect();
         Some(NativeFrame { texture: Arc::clone(&targets[sequence.current]), pack: self.pack.clone(), source_leases })
     }
 
@@ -1275,7 +1259,7 @@ mod tests {
     use cs2_renderer::{BlendMode, CanvasReadback};
 
     #[test]
-    fn full_copy_reset_requires_the_first_operation_to_cover_the_whole_canvas() {
+    fn full_copy_reset_requires_the_first_operation_to_cover_the_whole_canvas() -> anyhow::Result<()> {
         let size = [8, 6];
         let copy = RasterJob { rect: RasterRect { origin: [0; 2], size }, source: None,
             atlas: None, operation: Draw::Copy { source_origin: [3, 2] } };
@@ -1289,6 +1273,14 @@ mod tests {
         assert!(!starts_with_full_copy(size, &[blend]));
         assert!(!starts_with_full_copy(size, &[partial, copy]));
         assert!(!starts_with_full_copy(size, &[]));
+        let opaque = RgbaFrame::from_rgba8(8, 6, vec![255; 8 * 6 * 4])?;
+        let translucent = opaque.replace_region_rgba(cs2_renderer::Rect::new(7, 5, 1, 1), &[255, 255, 255, 254])?;
+        let span = RasterJob { source: Some(&opaque), ..blend };
+        assert!(starts_with_full_copy(size, &[span]));
+        assert!(!starts_with_full_copy(size, &[RasterJob { source: Some(&translucent), ..span }]));
+        let shifted_span = RasterJob { operation: Draw::ImageSpan { source_origin: [1, 0], opacity: 255 }, ..span };
+        assert!(!starts_with_full_copy(size, &[shifted_span]));
+        Ok(())
     }
 
     #[test]
@@ -1594,7 +1586,12 @@ mod tests {
         assert!(raster.native_frame.is_some());
         let frame = raster.publish_device_frame(size, false);
 
-        raster.failed.store(true, Ordering::Relaxed);
+        let rejected = commands.record(|encoder| {
+            let output = raster.native.seed_packed(&raster.device, encoder, size, &raster.target);
+            raster.failed.store(true, Ordering::Relaxed);
+            Some(output)
+        });
+        assert!(rejected.is_none());
         assert!(!commands.flush());
         assert!(commands.record(|_| panic!("retired generation must not encode")).is_none());
         assert!(frame.packed_buffer().is_err());

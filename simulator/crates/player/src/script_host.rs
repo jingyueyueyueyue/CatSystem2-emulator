@@ -336,6 +336,7 @@ impl LoggingHost<'_> {
             49 => self.find_string_native(arguments, vm),
             196 | 197 | 198 | 200 | 203 => self.transition_native(index, arguments, vm),
             111 | 112 | 114 | 117 => self.image_pixels_native(index, arguments, vm),
+            1007 | 1008 => self.image_import_native(index, arguments),
             1009 => self.image_export_native1009(arguments, vm),
             257..=259 | 263 | 339 | 455 | 462 | 463 | 464 | 622..=625 | 657 | 663 | 732 | 862 | 879..=881 =>
                 self.list_batch_native(index, arguments, vm),

@@ -22,7 +22,7 @@ use cs2_script::{
 use std::collections::{BTreeMap, VecDeque};
 use std::{cell::RefCell, sync::Arc};
 
-type EdenMessageProgram = (crate::resource_preload::ResourceStamp, Option<Arc<FesProgram>>);
+type EdenMessageProgram = (cs2_runtime::ResourceStamp, Option<Arc<FesProgram>>);
 
 #[path = "fes_files.rs"]
 mod files;

@@ -115,6 +115,7 @@ pub(super) struct NativeTaskStore {
     pub(super) javascript: super::javascript_native::JavaScriptStore,
     pub(super) render: RenderTaskStore,
     pub(super) exports: ExportTaskStore,
+    pub(super) image_imports: BTreeMap<u32, super::image_import::Import>,
     pub(super) message_lists: MessageListStore,
     pub(super) scene_tools: SceneToolStore,
     pub(super) records: BTreeMap<u32, Record>,
@@ -135,7 +136,7 @@ pub(super) struct NativeTaskStore {
 
 #[derive(Default)]
 pub(super) struct ScriptPrograms {
-    entries: VecDeque<(cs2_runtime::emote::EmoteArchiveVersion, Arc<KcsProgram>, usize)>,
+    entries: VecDeque<(cs2_runtime::ResourceStamp, Arc<KcsProgram>, usize)>,
     bytes: usize,
 }
 
@@ -144,10 +145,10 @@ impl ScriptPrograms {
         &mut self, resources: &cs2_runtime::ResourceIndex, candidate: &cs2_runtime::ResourceCandidate,
         read_error: &'static str,
     ) -> Result<Arc<KcsProgram>> {
-        use cs2_runtime::emote::EmoteArchiveVersion;
+        use cs2_runtime::ResourceStamp;
         const BYTE_LIMIT: usize = 16 * 1024 * 1024;
         const ENTRY_LIMIT: usize = 32;
-        let stamp = EmoteArchiveVersion::observe(candidate);
+        let stamp = ResourceStamp::observe(candidate);
         if let Some(current) = &stamp
             && let Some(index) = self.entries.iter().position(|(old, ..)| old == current)
             && let Some(entry) = self.entries.remove(index)
@@ -159,7 +160,7 @@ impl ScriptPrograms {
         let bytes = resources.read_candidate(candidate).map_err(|_| native_state_error(read_error))?;
         let program = Arc::new(KcsProgram::parse(&bytes)?);
         let retained = program.retained_bytes();
-        if let Some(stamp) = stamp.filter(|stamp| EmoteArchiveVersion::observe(candidate).as_ref() == Some(stamp))
+        if let Some(stamp) = stamp.filter(|stamp| ResourceStamp::observe(candidate).as_ref() == Some(stamp))
             && retained <= BYTE_LIMIT
         {
             while self.entries.len() >= ENTRY_LIMIT || self.bytes + retained > BYTE_LIMIT {
@@ -1781,6 +1782,7 @@ impl LoggingHost<'_> {
             // The render receiver unregisters its callback on command 3.
             // A replacement may register before deferred task destruction.
             self.data_services.tasks.render.release(id);
+            self.data_services.tasks.image_imports.remove(&id);
             if self.data_services.tasks.records[&id].kind == 2 {
                 self.release_plane_history(id);
                 self.clear_plane_mesh(id);
@@ -2018,6 +2020,7 @@ impl LoggingHost<'_> {
                         if kind == 2 {
                             self.advance_plane_history(id, traversal.now)?;
                         }
+                        if kind == 60 { self.poll_image_import(id); }
                         if self.data_services.tasks.records[&id].kind == 15
                             && self.data_services.tasks.fes.platform.lists.get(&id)
                                 .is_some_and(|list| list.enabled)
@@ -2114,6 +2117,7 @@ impl LoggingHost<'_> {
                 }
                 Phase::Unregister => {
                     self.ensure_task_record(id)?;
+                    self.data_services.tasks.image_imports.remove(&id);
                     self.data_services.tasks.records.get_mut(&id).unwrap().registered = false;
                     Phase::NotifyChildren(None)
                 }

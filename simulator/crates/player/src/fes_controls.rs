@@ -19,7 +19,7 @@ use super::fes_driver::{
 use super::fes_tasks::FesTaskView;
 use super::fes_common::intersect_clip;
 use super::{FesRuntime, HeadlessPlayer, InputRegionState, LoggingHost, ScriptTextEncoding};
-use crate::resource_preload::ResourceStamp;
+use cs2_runtime::ResourceStamp;
 
 type Key = (u32, Vec<u8>, i32);
 const MAX_BANKS: usize = 65_536;

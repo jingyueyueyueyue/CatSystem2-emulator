@@ -36,6 +36,7 @@
   - 性能验证使用优化构建：Windows 可运行 `python -B scripts/build/cs2_workspace.py build --integration --release --no-build-cache`；Android 可运行 `python -B scripts/build/android_workspace.py build --integration --profile release --no-build-cache`。Android 默认的 `android-integration` 使用 `opt-level=1`，适合开发迭代；性能对比请选择 `release`，或在前后两次都固定使用 `perf`。
   - 无窗口 CLI 可在 `simulator/` 下运行 `cargo build -p cs2-cli --no-default-features`，直接依赖 CPU 核心，不引入 desktop、winit 或默认 GPU。默认 `desktop-host` 特性保留窗口命令和既有诊断行为；精简构建调用窗口入口会明确提示所需特性。
   - 性能基准入口见 `scripts/tools/benchmark_hotpath_optimizations.py` 和 `scripts/tools/benchmark_render_regressions.py`。真实游戏采样需要本机提供对应资源。
+  - 在 `simulator/` 运行 `cargo test --locked --profile perf -p cs2-player-core --features diagnostics,perf-allocations --lib --no-run` 可生成带分配计数的测试程序。两版使用相同测试夹具，在仓库根运行 `python -B -X utf8 scripts/analysis/compare_resource_paths.py --before <旧测试程序> --after <新测试程序> --game <游戏目录> --output <新归档路径>`。可重复指定 `--game` 交替顺序，比较会话初始化、兼容报告、重复 FES 预读和离线宿主封包，自动核对签名和报告各字段。对同一测试程序运行 `scripts/tools/benchmark_render_regressions.py --gpu-player <测试程序> --label <标签> --output-root <归档路径>` 可测同槽重复帧、局部变化、素材重载等七项 DX12 负载。
   - 正式交互宿主默认在当前帧完成场景绘制后发布画面；可用 `CS2_ASYNC_RENDER_THREAD=1` 显式选择渲染工作线程，该模式也在返回完成前安装本帧。混有 CSS／MDL／Effekseer 的场景自动使用现有精确 GPU 计算格式，常规 Plane、文字与 E-mote 随同一格式绘制。
   - Android 配对性能构建使用 `scripts/build/build_android_render_regression.py`。通过 `--before-source`／`--after-source` 指定源码，`--media-apk` 复用同一份 FFmpeg 库，`--output` 指定日期归档，`--cache` 指定 ASCII 暂存目录，`--cargo-target` 可复用指定目标目录。各版以 `release` 编译 Rust，并打包各自协议签名匹配的 Java／JNI 宿主。`scripts/tools/sample_android_render_regression.py` 使用独立存档采样。`scripts/tools/compare_android_render_regression.py` 合并呈现帧和未换画面的逻辑 tick，按共有逻辑帧比较，分别报告主线程和后台 worker 耗时。
   - Android 剧情性能复跑使用 `scripts/tools/sample_android_render_regression.py` 的 `--game-dir` 和 `--checkpoint`，用 `--checkpoint-seconds <标签> 605` 测量持续十分钟的窗口。`compare_android_render_regression.py --checkpoint <标签>` 对比实际呈现时间戳、逻辑步进和 GPU 工作量。更换 Java／JNI 时，分别打包各自配套的宿主和 ARM64 核心。
@@ -46,6 +47,10 @@
   这些回归需要本机的 Cargo 工具链；需要 `games/`、`archive/` 等本机数据的 PC 批量回放和系统功能回归工具不在本仓库中。
 
 ### 回放与存档测试
+
+运行 `cs2-player preflight "游戏目录路径"` 可在开局前离线检查 KCS 调用。JSON 中的 `high_risk` 给出脚本、偏移、原生编号、参数字节和判定依据，`review_only` 包含动态调用和宿主表待核项目。先检查 `failed`、`unavailable_archives` 和 `errors` 确认扫描范围。预检结果反映静态候选，实际分支可达性需要回放确认。
+
+`image_import_bindings` 列出已识别的图像导入调用。游戏调用 `ImgImport.kcs` 时可选择 BMP、PNG 或 JPG。默认图片库位于本游戏存档目录的 `imglib` 下，同名文件在确认后替换。取消选择或拒绝覆盖会结束本次导入。Windows 使用文件对话框，Android 使用系统文档选择器。
 
 在 `simulator/` 下执行 `cargo test --locked -p cs2-desktop --no-default-features --features diagnostics --example story_replay`，验证按键、窗口、点击位置和路线终点。测试使用示例旁的最小夹具及基准工具共用的启动输入。
 
@@ -77,7 +82,11 @@
 | `simulator/android/` | Android 应用界面、游戏库与播放宿主 |
 | `simulator/vendor/` | 锁定版本的第三方 Rust 依赖源（fontdue、lewton、ttf-parser、wgpu-hal），说明见 [第三方边界](simulator/THIRD_PARTY.md) |
 | `scripts/build/` | Windows 与 Android 的构建、依赖准备和宿主 ABI 生成入口 |
-| `scripts/analysis/` | Android 输入到首个画面呈现的延迟分析，供回归取样工具使用 |
+| `archive/2026-12/20261212_cs2_perf/` | 本地性能基线、回放隔离目录、硬件采样与测试日志 |
+| `archive/2026-12/20261212_cs2_continuation/` | 本地追加的资源复用、架构重构、事件对齐与全量回归证据 |
+| `archive/2026-12/20261212_cs2_review/` | 本地架构复审、同步和异步场景对照、CPU 与 DX12 像素回归、ARM64 库构建日志 |
+| `archive/2026-12/20261212_cs2_image_import/` | ImgImport 兼容性修复的隔离存档、预检、原脚本回放与跨平台回归证据 |
+| `scripts/analysis/` | Android 输入呈现延迟分析和 `compare_resource_paths.py` 的会话、素材与离线宿主请求对照 |
 | `scripts/tests/` | 构建门禁调用的回归测试、静态架构检查和实现清点 |
 | `scripts/tools/` | 性能基准、最小采样输入和 Android 采样工具 |
 | `docs/` | 开发记录（[CHANGELOG](docs/CHANGELOG.md)） |

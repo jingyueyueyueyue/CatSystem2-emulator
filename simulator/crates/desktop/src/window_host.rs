@@ -7,6 +7,7 @@ fn open_window_player(path: &Path) -> Result<HeadlessPlayer> {
     let mut player = HeadlessPlayer::open_window_session(path)
         .with_context(|| format!("open game directory `{}`", path.display()))?;
     player.enable_host_window_requests();
+    player.enable_host_image_import();
     player.initialize_general_window_host(1)?;
     // Both Windows presenters consume one logical input tick at 60 Hz.
     player.set_host_input_update_rate(60);
@@ -29,7 +30,8 @@ pub(super) struct WindowDiagnostics {
 impl WindowDiagnostics {
     pub(super) fn check_and_limit(&mut self, player: &mut HeadlessPlayer) -> Result<()> {
         const NOT_IMPLEMENTED: &[u8] = b"is not implemented";
-        let new_events = &player.events()[self.checked_events..];
+        let events = player.events();
+        let new_events = events.get(self.checked_events..).unwrap_or(events);
         let failure = new_events
             .iter()
             .rev()
@@ -635,6 +637,63 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 }
 
 #[cfg(windows)]
+enum ImportReply {
+    Selection(Result<Option<PathBuf>, String>),
+    Overwrite(Result<bool, String>),
+}
+
+#[cfg(windows)]
+struct ImportDialog {
+    id: u64,
+    overwrite: bool,
+    worker: std::thread::JoinHandle<ImportReply>,
+}
+
+#[cfg(windows)]
+impl ImportDialog {
+    fn fail(player: &mut HeadlessPlayer, id: u64, overwrite: bool, error: String) {
+        if overwrite {
+            player.complete_host_image_import_overwrite(id, Err(error));
+        } else {
+            player.complete_host_image_import_selection(id, Err(error));
+        }
+    }
+
+    fn update(active: &mut Option<Self>, player: &mut HeadlessPlayer, window: &winit::window::Window) {
+        if active.as_ref().is_some_and(|dialog| !dialog.worker.is_finished()) { return; }
+        if let Some(dialog) = active.take() {
+            match dialog.worker.join() {
+                Ok(ImportReply::Selection(reply)) => { player.complete_host_image_import_selection(dialog.id, reply); }
+                Ok(ImportReply::Overwrite(reply)) => { player.complete_host_image_import_overwrite(dialog.id, reply); }
+                Err(_) => Self::fail(player, dialog.id, dialog.overwrite, "image dialog worker exited".into()),
+            }
+        }
+        let Some(request) = player.take_host_image_import_request() else { return; };
+        let (id, overwrite) = match &request {
+            HostImageImportRequest::Select { id, .. } => (*id, false),
+            HostImageImportRequest::ConfirmOverwrite { id, .. } => (*id, true),
+        };
+        let owner = match settings_menu_windows::hwnd(window) {
+            Ok(owner) => owner,
+            Err(error) => return Self::fail(player, id, overwrite, error.to_string()),
+        };
+        // The original kind-60 picker runs outside the logic loop. At most
+        // one owned modal dialog is active for this window at a time.
+        let worker = std::thread::Builder::new().name("cs2-image-picker".into()).spawn(move || match request {
+            HostImageImportRequest::Select { initial_directory, .. } => ImportReply::Selection(
+                select_file(owner, initial_directory.as_deref(), "画像ファイルを選択してください",
+                    "画像ファイル(bmp/png/jpg)\0*.bmp;*.png;*.jpg\0\0").map_err(|error| error.to_string())),
+            HostImageImportRequest::ConfirmOverwrite { destination, .. } => ImportReply::Overwrite(
+                settings_menu_windows::confirm_image_overwrite(owner, &destination).map_err(|error| error.to_string())),
+        });
+        match worker {
+            Ok(worker) => *active = Some(Self { id, overwrite, worker }),
+            Err(error) => Self::fail(player, id, overwrite, error.to_string()),
+        }
+    }
+}
+
+#[cfg(windows)]
 pub fn run_windowed(path: impl AsRef<Path>) -> Result<()> {
     use std::time::Instant;
     use winit::application::ApplicationHandler;
@@ -650,6 +709,7 @@ pub fn run_windowed(path: impl AsRef<Path>) -> Result<()> {
         input: WindowInputState,
         pacer: window_media::WindowPacer,
         diagnostics: WindowDiagnostics,
+        image_dialog: Option<ImportDialog>,
         applied_title: String,
         fullscreen: bool,
         error: Option<String>,
@@ -772,6 +832,7 @@ pub fn run_windowed(path: impl AsRef<Path>) -> Result<()> {
                             return;
                         }
                         let presentation = (|| -> Result<()> {
+                            ImportDialog::update(&mut self.image_dialog, player, window);
                             apply_window_control_requests(player, window, &mut self.fullscreen)?;
                             apply_window_pointer_request(player, window, &mut self.input, event_loop)?;
                             if let Some(presenter) = &self.presenter && completed && !player.fast_forward_preview_skipped() {
@@ -818,6 +879,7 @@ pub fn run_windowed(path: impl AsRef<Path>) -> Result<()> {
         input: WindowInputState::default(),
         pacer: window_media::WindowPacer::default(),
         diagnostics: WindowDiagnostics::default(),
+        image_dialog: None,
         applied_title: String::new(),
         fullscreen: false,
         error: None,
@@ -825,7 +887,9 @@ pub fn run_windowed(path: impl AsRef<Path>) -> Result<()> {
     event_loop
         .run_app(&mut app)
         .context("run Windows event loop")?;
+    if let Some(player) = app.player.as_mut() { player.cancel_host_image_imports(); }
     if let Some(error) = app.error {
+        settings_menu_windows::show_runtime_error(&error);
         bail!("{error}");
     }
     if let Some(player) = app.player.as_mut()
@@ -1084,6 +1148,12 @@ impl WindowHost for WinitWindowHost {
 
 #[cfg(windows)]
 pub fn select_media_file(initial_dir: Option<&Path>) -> Result<Option<PathBuf>> {
+    select_file(0, initial_dir, "Select CatSystem2 media",
+        "CatSystem2 media\0*.wav;*.ogg;*.mpg;*.mpeg;*.m1v;*.mpv;*.webm\0All files\0*.*\0\0")
+}
+
+#[cfg(windows)]
+fn select_file(owner: isize, initial_dir: Option<&Path>, title: &str, filter: &str) -> Result<Option<PathBuf>> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::null_mut;
@@ -1118,13 +1188,11 @@ pub fn select_media_file(initial_dir: Option<&Path>) -> Result<Option<PathBuf>> 
     #[link(name = "comdlg32")]
     unsafe extern "system" {
         fn GetOpenFileNameW(file_name: *mut OpenFileNameW) -> i32;
+        fn CommDlgExtendedError() -> u32;
     }
 
-    let filter: Vec<u16> =
-        "CatSystem2 media\0*.wav;*.ogg;*.mpg;*.mpeg;*.m1v;*.mpv;*.webm\0All files\0*.*\0\0"
-            .encode_utf16()
-            .collect();
-    let title: Vec<u16> = "Select CatSystem2 media\0".encode_utf16().collect();
+    let filter: Vec<u16> = filter.encode_utf16().collect();
+    let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
     let initial = initial_dir
         .map(|path| {
             path.as_os_str()
@@ -1136,7 +1204,7 @@ pub fn select_media_file(initial_dir: Option<&Path>) -> Result<Option<PathBuf>> 
     let mut selected = vec![0_u16; 32_768];
     let mut dialog = OpenFileNameW {
         l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
-        hwnd_owner: null_mut(),
+        hwnd_owner: owner as *mut c_void,
         h_instance: null_mut(),
         lpstr_filter: filter.as_ptr(),
         lpstr_custom_filter: null_mut(),
@@ -1152,7 +1220,7 @@ pub fn select_media_file(initial_dir: Option<&Path>) -> Result<Option<PathBuf>> 
             initial.as_ptr()
         },
         lpstr_title: title.as_ptr(),
-        flags: 0x0000_1000 | 0x0000_0800,
+        flags: 0x0000_1000 | 0x0000_0800 | 0x0000_0008, // FILEMUSTEXIST, PATHMUSTEXIST, NOCHANGEDIR
         n_file_offset: 0,
         n_file_extension: 0,
         lpstr_def_ext: std::ptr::null(),
@@ -1164,6 +1232,8 @@ pub fn select_media_file(initial_dir: Option<&Path>) -> Result<Option<PathBuf>> 
         flags_ex: 0,
     };
     if unsafe { GetOpenFileNameW(&mut dialog) } == 0 {
+        let error = unsafe { CommDlgExtendedError() };
+        if error != 0 { bail!("file selection failed ({error:#x})"); }
         return Ok(None);
     }
     let length = selected

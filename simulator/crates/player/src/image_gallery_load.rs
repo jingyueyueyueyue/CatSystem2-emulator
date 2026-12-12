@@ -2,7 +2,7 @@
 //! frames through the same image manager as synchronous loads.
 use super::{ImageManager, LoggingHost, RgbaFrame, managed_plan_frame_names, material_async};
 use cs2_runtime::ResourceIndex;
-use std::{sync::Arc, task::Poll, vec::IntoIter};
+use std::{task::Poll, vec::IntoIter};
 
 // Each bank has its own transient worker queue. This slot only identifies its
 // current category candidate and cannot collide with a suspended KCS call.
@@ -43,14 +43,13 @@ impl LoggingHost<'_> {
     ) -> anyhow::Result<Poll<Option<RgbaFrame>>> {
         loop {
             if let Some(name) = &load.candidate {
-                let resources = self.data_services.sound_async.resources
-                    .get_or_insert_with(|| Arc::new(self.resources.clone())).clone();
+                let resources = self.resources.shared_snapshot(&mut self.data_services.material_resources);
                 let prepared = match load.loads.poll(CANDIDATE_SLOT, resources) {
                     Ok(Some(mut ready)) => {
                         // An explicit preload may have become live while the
                         // worker was reading. The normal lookup still wins.
                         ready.prefer_live_preloads(|name|
-                            self.data_services.ordinary.cached_resource_with_source(name).is_some());
+                            self.data_services.ordinary.explicit_preload(name).is_some());
                         Some(ready)
                     }
                     Ok(None) => return Ok(Poll::Pending),
@@ -76,7 +75,7 @@ impl LoggingHost<'_> {
             let manager = &self.data_services.image_manager;
             let cached = parts.iter().filter(|(name, id)| {
                 manager.geometry(name, *id).is_some()
-                    || self.data_services.ordinary.cached_resource_with_source(name).is_some()
+                    || self.data_services.ordinary.explicit_preload(name).is_some()
             }).map(|(name, id)| ImageManager::key(name, *id)).collect::<std::collections::BTreeSet<_>>();
             if parts.iter().all(|(name, id)| cached.contains(&ImageManager::key(name, *id))) {
                 if let Some(image) = self.load_gallery_candidate(&name, load.projection_frame)? {

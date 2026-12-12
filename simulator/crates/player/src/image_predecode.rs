@@ -1,6 +1,7 @@
 //! Opportunistic decoding of script-declared HG-3 preloads.
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 
 use cs2_formats::{HgFile, hg::native_image_slices};
 use cs2_renderer::{AnimationFrameSelection, RgbaFrame};
@@ -11,29 +12,76 @@ const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_FRAME_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_INFLATED_BYTES: u64 = 16 * 1024 * 1024;
 
+fn same_encoded(left: &[u8], right: &[u8]) -> bool {
+    let len = left.len();
+    if len != right.len() { return false; }
+    // Large HG variants can share a long prefix. Samples only reject
+    // mismatches; a hit still requires equality of the entire source.
+    if len >= 64 * 1024 {
+        let middle = len / 2;
+        if left[middle..middle + 16] != right[middle..middle + 16]
+            || left[len - 16..] != right[len - 16..] { return false; }
+    }
+    left == right
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct ImagePredecode {
-    entries: VecDeque<Entry>,
+    entries: VecDeque<Arc<Entry>>,
     host_limit: Option<usize>,
 }
 
-type Decoded = Mutex<Option<RgbaFrame>>;
-
-#[derive(Clone, Debug)]
-struct Entry {
-    source: Arc<Vec<u8>>,
-    decoded: Arc<Decoded>,
-}
-
-pub(crate) struct WarmFrame {
-    pub(crate) source: Arc<Vec<u8>>,
-    pub(crate) frame: RgbaFrame,
-}
-
 #[derive(Debug)]
-struct Job {
-    source: Weak<Vec<u8>>,
-    decoded: Weak<Decoded>,
+pub(crate) struct Entry {
+    source: Arc<Vec<u8>>,
+    claimed: AtomicBool,
+    decoded: OnceLock<Option<RgbaFrame>>,
+}
+
+impl Entry {
+    fn new(source: Arc<Vec<u8>>) -> Self {
+        Self { source, claimed: AtomicBool::new(false), decoded: OnceLock::new() }
+    }
+
+    // Called only on resource workers. Demand can claim queued work on a
+    // single-worker host. OnceLock::get never waits for a running decode.
+    fn prepare(&self) -> Option<(&RgbaFrame, bool)> {
+        let already_claimed = self.claimed.swap(true, Ordering::AcqRel);
+        if !already_claimed {
+            let _ = self.decoded.set(decode(&self.source));
+        }
+        self.decoded.get()?.as_ref().map(|frame| (frame, already_claimed))
+    }
+}
+
+pub(crate) enum WarmFrame {
+    Ready { source: Arc<Vec<u8>>, frame: RgbaFrame },
+    Pending(Weak<Entry>),
+}
+
+impl WarmFrame {
+    pub(crate) fn lookup(entries: &[Self], bytes: &Arc<Vec<u8>>) -> Option<(RgbaFrame, bool)> {
+        // Prefer the original allocation. Independently loaded sources must
+        // match every encoded byte before a frame can be shared.
+        for exact in [true, false] {
+            let matches = |source: &Arc<Vec<u8>>| {
+                if exact { Arc::ptr_eq(source, bytes) } else { same_encoded(source, bytes) }
+            };
+            for entry in entries {
+                match entry {
+                    Self::Ready { source, frame } if matches(source) => return Some((frame.clone(), true)),
+                    Self::Pending(weak) => {
+                        if let Some(entry) = weak.upgrade() && matches(&entry.source) {
+                            let (frame, reused) = entry.prepare()?;
+                            return Some((frame.clone(), reused));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        None
+    }
 }
 
 impl ImagePredecode {
@@ -48,12 +96,19 @@ impl ImagePredecode {
 
     pub(super) fn snapshot(&self) -> Vec<WarmFrame> {
         self.entries.iter().filter_map(|entry| {
-            Some(WarmFrame {
-                source: entry.source.clone(),
-                frame: entry.decoded.try_lock().ok()?.as_ref()?.clone(),
-            })
+            if let Some(frame) = entry.decoded.get() {
+                return frame.as_ref().map(|frame| WarmFrame::Ready {
+                    source: entry.source.clone(), frame: frame.clone(),
+                });
+            }
+            Some(WarmFrame::Pending(Arc::downgrade(entry)))
         }).collect()
     }
+    fn source_index(&self, bytes: &[u8]) -> Option<usize> {
+        self.entries.iter().position(|entry| std::ptr::eq(entry.source.as_slice(), bytes))
+            .or_else(|| self.entries.iter().position(|entry| same_encoded(&entry.source, bytes)))
+    }
+
     pub(super) fn submit(&mut self, bytes: &[u8]) {
         if self.host_limit == Some(0)
             || bytes.len() > MAX_SOURCE_BYTES
@@ -61,35 +116,24 @@ impl ImagePredecode {
         {
             return;
         }
-        if self.entries.iter().any(|entry| entry.source.as_slice() == bytes) { return; }
+        if self.source_index(bytes).is_some() { return; }
         self.enqueue(Arc::new(bytes.to_vec()));
     }
 
     pub(super) fn submit_shared(&mut self, source: &Arc<Vec<u8>>) {
-        if source.len() > MAX_SOURCE_BYTES || !source.starts_with(b"HG-3") { return; }
-        if self.entries.iter().any(|entry| Arc::ptr_eq(&entry.source, source) || entry.source == *source) { return; }
+        if self.host_limit == Some(0) || source.capacity() > MAX_SOURCE_BYTES || !source.starts_with(b"HG-3") { return; }
+        if self.source_index(source).is_some() { return; }
         self.enqueue(Arc::clone(source));
     }
 
     fn enqueue(&mut self, source: Arc<Vec<u8>>) {
         let limit = self.host_limit.unwrap_or(MAX_ENTRIES);
         if limit == 0 { return; }
-        let entry = Entry {
-            source,
-            decoded: Default::default(),
-        };
-        let job = Job {
-            source: Arc::downgrade(&entry.source),
-            decoded: Arc::downgrade(&entry.decoded),
-        };
-        match crate::resource_workers::submit(crate::resource_workers::Priority::Prefetch, job, run_job) {
-            Ok(()) => {
-                if self.entries.len() >= limit {
-                    self.entries.pop_front();
-                }
-                self.entries.push_back(entry);
-            }
-            Err(_) => {}
+        let entry = Arc::new(Entry::new(source));
+        if crate::resource_workers::submit(crate::resource_workers::Priority::Prefetch,
+            Arc::downgrade(&entry), run_job).is_ok() {
+            if self.entries.len() >= limit { self.entries.pop_front(); }
+            self.entries.push_back(entry);
         }
     }
 
@@ -97,12 +141,9 @@ impl ImagePredecode {
         if self.entries.is_empty() || id != 0 || !bytes.starts_with(b"HG-3") {
             return None;
         }
-        // Stamped reads share the encoded allocation. Independent reads can
-        // compare exact bytes because this cache holds only four small files.
-        let index = self.entries.iter().position(|entry| std::ptr::eq(entry.source.as_slice(), bytes))
-            .or_else(|| self.entries.iter().position(|entry| entry.source.as_slice() == bytes))?;
+        let index = self.source_index(bytes)?;
         let entry = self.entries.remove(index)?;
-        entry.decoded.try_lock().ok()?.take()
+        entry.decoded.get()?.clone()
     }
 
     pub(super) fn clear(&mut self) {
@@ -110,13 +151,8 @@ impl ImagePredecode {
     }
 }
 
-fn run_job(job: Job) {
-    let Some(source) = job.source.upgrade() else { return; };
-    if job.decoded.strong_count() == 0 { return; }
-    let Some(frame) = decode(&source) else { return; };
-    if let Some(decoded) = job.decoded.upgrade()
-        && let Ok(mut slot) = decoded.lock()
-    { *slot = Some(frame); }
+fn run_job(job: Weak<Entry>) {
+    if let Some(entry) = job.upgrade() { let _ = entry.prepare(); }
 }
 
 fn decode(bytes: &[u8]) -> Option<RgbaFrame> {
@@ -170,6 +206,22 @@ mod tests {
     }
 
     #[test]
+    fn large_source_samples_only_reject_and_shared_storage_wins() {
+        let source = Arc::new(vec![0x41; 64 * 1024]);
+        let mut copy = source.as_ref().clone();
+        for offset in [123, copy.len() / 2, copy.len() - 1] {
+            copy[offset] ^= 1;
+            assert!(!same_encoded(&source, &copy));
+            copy[offset] ^= 1;
+        }
+        assert!(same_encoded(&source, &copy));
+        let mut cache = ImagePredecode::default();
+        cache.entries.push_back(Arc::new(Entry::new(Arc::new(copy))));
+        cache.entries.push_back(Arc::new(Entry::new(source.clone())));
+        assert_eq!(cache.source_index(&source), Some(1));
+    }
+
+    #[test]
     fn worker_result_matches_the_normal_decoder_and_current_bytes() {
         let asset = hg_frame([120, 156, 83, 5, 0, 0, 38, 0, 38]);
         let changed = hg_frame([120, 156, 83, 3, 0, 0, 39, 0, 39]);
@@ -181,7 +233,7 @@ mod tests {
         predecode.submit(&asset);
         assert_eq!(predecode.entries.len(), 1);
         let deadline = Instant::now() + Duration::from_secs(3);
-        while predecode.entries[0].decoded.lock().unwrap().is_none() {
+        while predecode.entries[0].decoded.get().is_none() {
             assert!(
                 Instant::now() < deadline,
                 "image predecode worker did not complete"
@@ -198,13 +250,47 @@ mod tests {
     }
 
     #[test]
+    fn queued_decode_is_claimed_once_and_late_results_are_shared() {
+        let source = Arc::new(hg_frame([120, 156, 83, 5, 0, 0, 38, 0, 38]));
+        let changed = Arc::new(hg_frame([120, 156, 83, 3, 0, 0, 39, 0, 39]));
+        let mut predecode = ImagePredecode::default();
+        predecode.entries.push_back(Arc::new(Entry::new(source.clone())));
+        let snapshot = predecode.snapshot();
+        assert!(WarmFrame::lookup(&snapshot, &changed).is_none());
+        let (first, reused) = WarmFrame::lookup(&snapshot, &source).unwrap();
+        assert!(!reused, "demand claimed the queued job");
+        run_job(Arc::downgrade(&predecode.entries[0]));
+        let copied = Arc::new(source.as_ref().clone());
+        let (second, reused) = WarmFrame::lookup(&snapshot, &copied).unwrap();
+        assert!(reused);
+        assert!(first.pixel_identity().matches(&second));
+        let ordinary = predecode.take(&source, 0).unwrap();
+        assert!(first.pixel_identity().matches(&ordinary));
+        assert!(WarmFrame::lookup(&snapshot, &source).is_none());
+    }
+
+    #[test]
+    fn pending_snapshot_never_waits_for_an_active_or_revoked_job() {
+        let source = Arc::new(hg_frame([120, 156, 83, 5, 0, 0, 38, 0, 38]));
+        let mut predecode = ImagePredecode::default();
+        predecode.entries.push_back(Arc::new(Entry::new(source.clone())));
+        let snapshot = predecode.snapshot();
+        let entry = &predecode.entries[0];
+        entry.claimed.store(true, Ordering::Release);
+        assert!(WarmFrame::lookup(&snapshot, &source).is_none());
+        let completed = decode(&source).unwrap();
+        assert!(entry.decoded.set(Some(completed.clone())).is_ok());
+        let (late, reused) = WarmFrame::lookup(&snapshot, &source).unwrap();
+        assert!(reused && completed.pixel_identity().matches(&late));
+        predecode.set_host_budget(0);
+        assert!(WarmFrame::lookup(&snapshot, &source).is_none());
+    }
+
+    #[test]
     fn pending_predecode_can_fall_back_and_reset() {
         let asset = hg_frame([120, 156, 83, 5, 0, 0, 38, 0, 38]);
         let mut predecode = ImagePredecode::default();
-        let pending = Entry {
-            source: Arc::new(asset.clone()),
-            decoded: Default::default(),
-        };
+        let pending = Arc::new(Entry::new(Arc::new(asset.clone())));
         predecode.entries.push_back(pending.clone());
         assert!(predecode.take(&asset, 0).is_none());
         assert!(predecode.entries.is_empty());

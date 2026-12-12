@@ -236,31 +236,26 @@ pub(super) fn read_font_file(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(super) fn load_font(resources: &ResourceIndex) -> Vec<LoadedFont> {
-    let mut fonts = Vec::new();
-    let names = resources
+pub(super) fn resource_font_names(resources: &ResourceIndex) -> impl Iterator<Item = String> {
+    resources
         .files()
         .iter()
-        .map(|file| file.relative_path.to_string_lossy().replace('\\', "/"))
+        .map(|file| file.relative_path.to_string_lossy())
         .chain(resources.archives().iter().flat_map(|archive| {
-            archive
-                .entries
-                .iter()
-                .map(|entry| entry.name.replace('\\', "/"))
-        }));
+            archive.entries.iter().map(|entry| std::borrow::Cow::Borrowed(entry.name.as_str()))
+        }))
+        .filter(|name| crate::resource_extension(name).is_some_and(|extension| {
+            ["ttf", "ttc", "otf"].iter().any(|known| extension.eq_ignore_ascii_case(known))
+        }))
+        .map(|name| name.replace('\\', "/"))
+        .filter(move |name| use_resource_font(resources, name))
+}
+
+pub(super) fn load_font(resources: &ResourceIndex) -> Vec<LoadedFont> {
+    let mut fonts = Vec::new();
     let mut seen = BTreeSet::new();
-    for name in names {
-        if !use_resource_font(resources, &name) { continue; }
-        let extension = Path::new(&name)
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .unwrap_or_default();
-        if !["ttf", "ttc", "otf"]
-            .iter()
-            .any(|known| extension.eq_ignore_ascii_case(known))
-        {
-            continue;
-        }
+    for name in resource_font_names(resources) {
+        if fonts.len() >= 64 { break; }
         if !seen.insert(name.to_ascii_lowercase()) {
             continue;
         }

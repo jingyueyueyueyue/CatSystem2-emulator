@@ -513,8 +513,7 @@ pub(super) fn deferred_scene_readback_enabled() -> bool {
 pub(super) fn discard_scene_plane_output() {
     RASTER.with_borrow_mut(|slot| {
         if let Some(raster) = slot.as_mut() {
-            raster.previous_planes = None;
-            raster.previous_continuation = None;
+            raster.discard_plane_output();
         }
     });
 }
@@ -1409,7 +1408,8 @@ struct Raster {
     empty_source: wgpu::TextureView,
     empty_atlas: wgpu::TextureView,
     empty_page_table: wgpu::Buffer,
-    sources: VecDeque<CachedTexture>,
+    sources: VecDeque<CachedTexture<PackedSource>>,
+    source_batch: u64,
     atlas: Option<AtlasTexture>,
     uploads: RasterUploads,
     source_bytes: usize,
@@ -1459,14 +1459,189 @@ impl Drop for Raster {
     }
 }
 
-struct CachedTexture {
-    identity: FramePixelIdentity,
-    asset: Option<(FrameAsset, u64)>,
-    upload_slot: Option<std::sync::Weak<()>>,
-    size: [u32; 2],
-    bytes: usize,
+// Each raster format owns a separate device cache. Bound the combined CPU
+// pixel history to 24 MiB, and scale it down with the Android source budget.
+const SOURCE_SNAPSHOT_BYTES: usize = 12 * 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+enum SourceUpload {
+    Resident(usize),
+    InPlace(usize, Rect),
+    CopyPatch(usize, Rect),
+    Full,
+}
+
+struct PackedSource {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+    last_batch: u64,
+}
+
+struct CachedTexture<T> {
+    identity: FramePixelIdentity,
+    alias: Option<FramePixelIdentity>,
+    asset: Option<(FrameAsset, u64)>,
+    upload_slot: Option<std::sync::Weak<()>>,
+    snapshot: Option<RgbaFrame>,
+    size: [u32; 2],
+    bytes: usize,
+    resource: T,
+}
+
+impl<T> CachedTexture<T> {
+    fn trim_snapshots(cache: &mut VecDeque<Self>, mut remaining: usize) {
+        for old in cache.iter_mut().rev() {
+            let Some(snapshot) = &old.snapshot else { continue; };
+            let capacity = snapshot.pixel_capacity_bytes();
+            if capacity <= remaining {
+                remaining -= capacity;
+            } else {
+                old.snapshot = None;
+            }
+        }
+    }
+
+    fn new(cache: &mut VecDeque<Self>, budget: usize, frame: &RgbaFrame, resource: T) -> Self {
+        let bytes = frame.pixels().len();
+        let asset = frame.asset_source().map(|key| (key.clone(), frame.asset_revision()));
+        let upload_slot = frame.upload_slot().map(Arc::downgrade);
+        let limit = SOURCE_SNAPSHOT_BYTES.min(budget / 4);
+        let capacity = frame.pixel_capacity_bytes();
+        // Hint-driven producers can move their Vec on the next patch. Keeping
+        // a strong reference here would force a full CPU copy on every edit.
+        let snapshot = if capacity <= limit && frame.pixel_patch().is_none()
+            && (upload_slot.is_some() || asset.is_some())
+        {
+            Self::trim_snapshots(cache, limit - capacity);
+            Some(frame.clone())
+        } else { None };
+        Self { identity: frame.pixel_identity(), alias: None, asset, upload_slot, snapshot,
+            size: [frame.width(), frame.height()], bytes, resource }
+    }
+
+    fn same_slot(&self, frame: &RgbaFrame) -> bool {
+        self.upload_slot.as_ref().zip(frame.upload_slot())
+            .is_some_and(|(old, slot)| old.as_ptr() == Arc::as_ptr(slot))
+    }
+
+    fn matches(&self, frame: &RgbaFrame) -> bool {
+        self.identity.matches(frame) || self.alias.as_ref().is_some_and(|id| id.matches(frame))
+    }
+
+    fn resident<'a>(cache: &'a mut VecDeque<Self>, index: usize, frame: &RgbaFrame) -> Option<&'a mut Self> {
+        if index + 1 != cache.len() {
+            let entry = cache.remove(index)?;
+            cache.push_back(entry);
+        }
+        let entry = cache.back_mut()?;
+        // Keep both identities hot when two names repeatedly draw the same
+        // immutable image. Either identity is also a valid patch predecessor.
+        if !entry.identity.matches(frame) {
+            entry.alias = Some(std::mem::replace(&mut entry.identity, frame.pixel_identity()));
+        }
+        Some(entry)
+    }
+
+    fn plan(cache: &VecDeque<Self>, frame: &RgbaFrame, writable: impl Fn(&Self) -> bool) -> SourceUpload {
+        let size = [frame.width(), frame.height()];
+        if let Some(index) = cache.iter().rposition(|entry| entry.size == size && entry.matches(frame)) {
+            return SourceUpload::Resident(index);
+        }
+        if let Some(asset) = frame.asset_source() && frame.upload_slot().is_none() {
+            // A newer same-size asset must not force a full hash before a
+            // same-name reload can match its resident pixels directly.
+            if let Some(index) = cache.iter().rposition(|entry| entry.size == size
+                && entry.upload_slot.is_none()
+                && entry.asset.as_ref().is_some_and(|(key, _)| key == asset)
+                && entry.snapshot.as_ref().is_some_and(|old| old.pixels() == frame.pixels()))
+            {
+                return SourceUpload::Resident(index);
+            }
+            // Across names a revision is only a filter, never proof of equality.
+            let hit = cache.iter().rposition(|entry| {
+                if entry.size != size || entry.upload_slot.is_some() { return false; }
+                let Some((key, revision)) = &entry.asset else { return false; };
+                match &entry.snapshot {
+                    Some(old) => key != asset && *revision == frame.asset_revision()
+                        && old.pixels() == frame.pixels(),
+                    // A trimmed or oversized asset retains the renderer's
+                    // original path + frame + committed RGBA revision key.
+                    None => key == asset && *revision == frame.asset_revision(),
+                }
+            });
+            if let Some(index) = hit { return SourceUpload::Resident(index); }
+        }
+        let full = Rect::new(0, 0, size[0], size[1]);
+        let update = |index: usize, region| {
+            if writable(&cache[index]) {
+                SourceUpload::InPlace(index, region)
+            } else if region != full {
+                SourceUpload::CopyPatch(index, region)
+            } else {
+                SourceUpload::Full
+            }
+        };
+        if let Some((previous, region)) = frame.pixel_patch()
+            && let Some(index) = cache.iter().rposition(|entry| entry.size == size
+                && (entry.identity.same_allocation(previous)
+                    || entry.alias.as_ref().is_some_and(|id| id.same_allocation(previous))))
+        {
+            return update(index, region);
+        }
+        if frame.upload_slot().is_none() { return SourceUpload::Full; }
+        // Check at most two revisions to cover interleaved A/B/A draws
+        // without comparing a movie frame against the whole cache.
+        let cost = |(index, region): (usize, Rect)| {
+            (u64::from(region.width) * u64::from(region.height), !writable(&cache[index]))
+        };
+        let mut candidate = None;
+        for (index, entry) in cache.iter().enumerate().rev()
+            .filter(|(_, entry)| entry.size == size && entry.same_slot(frame)).take(2)
+        {
+            let Some(region) = entry.snapshot.as_ref().map_or(Some(full), |old| changed_texture_region(old, frame))
+                else { return SourceUpload::Resident(index); };
+            if candidate.is_none_or(|old| cost((index, region)) < cost(old)) {
+                candidate = Some((index, region));
+            }
+        }
+        candidate.map_or(SourceUpload::Full, |(index, region)| update(index, region))
+    }
+}
+
+// Scan unchanged bands with contiguous byte comparisons. Only the two
+// boundary bands need row-level searches, even on tall, narrow textures.
+fn changed_texture_region(old: &RgbaFrame, frame: &RgbaFrame) -> Option<Rect> {
+    if frame.is_empty() { return None; }
+    let width = frame.width() as usize;
+    let stride = width * 4;
+    let band_rows = (32 * 1024 / stride).max(1);
+    let band_bytes = band_rows * stride;
+    let mut bands = old.pixels().chunks(band_bytes).zip(frame.pixels().chunks(band_bytes)).enumerate();
+    let first = bands.find(|(_, (a, b))| a != b)?;
+    let last = match bands.rfind(|(_, (a, b))| a != b) {
+        Some(band) => band,
+        None => first,
+    };
+    let (first_index, (a, b)) = first;
+    let top = first_index * band_rows + a.chunks_exact(stride).zip(b.chunks_exact(stride))
+        .position(|(a, b)| a != b)?;
+    let (last_index, (a, b)) = last;
+    let bottom = last_index * band_rows + a.chunks_exact(stride).zip(b.chunks_exact(stride))
+        .rposition(|(a, b)| a != b)?;
+    let rows = old.pixels().chunks_exact(stride).zip(frame.pixels().chunks_exact(stride));
+    let mut left = width;
+    let mut right = 0;
+    for (a, b) in rows.skip(top).take(bottom - top + 1) {
+        let pixels = || a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0);
+        if a[..left * 4] != b[..left * 4] && let Some(x) = pixels().position(|(a, b)| a != b) {
+            left = x;
+        }
+        if a[right * 4..] != b[right * 4..] && let Some(x) = pixels().rposition(|(a, b)| a != b) {
+            right = x + 1;
+        }
+        if left == 0 && right == width { break; }
+    }
+    Some(Rect::new(left as i32, top as i32, (right - left) as u32, (bottom - top + 1) as u32))
 }
 
 // wgpu handles compare/hash their resource identity. Retaining cloned handles
@@ -1745,8 +1920,7 @@ impl CanvasReadback for DeviceFrame {
         if self.failed.load(Ordering::Relaxed) { return false; }
         let size = self.size.into_iter().map(u64::from).product::<u64>() * 4;
         if output.len() as u64 != size { return false; }
-        let Ok(packed) = self.packed_buffer() else { return false; };
-        self.readback_buffers.read(&self.device, &self.queue, &packed, &self.failed, ReadbackKind::Device, output)
+        self.read_canvas(output)
     }
 
     fn as_any(&self) -> &dyn std::any::Any { self }
@@ -1878,7 +2052,7 @@ impl Raster {
         Ok(Self {
             limits: device.limits(), device, queue, pipeline, native, native_frame: None, layout, device_blend, device_blend_layout, device_blend_params,
             empty_source: source, empty_atlas, empty_page_table,
-            sources: VecDeque::new(), source_bytes: 0, source_cache_budget: SOURCE_CACHE_BYTES,
+            sources: VecDeque::new(), source_batch: 0, source_bytes: 0, source_cache_budget: SOURCE_CACHE_BYTES,
             packed_readback_retry_at: None,
             readback_buffers: Arc::default(), packed_bridge_buffers: Arc::default(),
             target, args_buffer, args_payload, bindings: HashMap::new(), readback, timing, atlas: None,
@@ -1916,56 +2090,56 @@ impl Raster {
         self.source_texture_with_slot(frame, false)
     }
 
-    // Only callers that submit before requesting another revision may
-    // overwrite an existing view through queue.write_texture.
+    fn begin_source_batch(&mut self) -> u64 {
+        self.source_batch = self.source_batch.saturating_add(1);
+        self.source_batch
+    }
+
     fn source_texture_with_slot(&mut self, frame: Option<&RgbaFrame>, reuse_slot: bool) -> wgpu::TextureView {
+        // Single-source triangle scenes submit before the next call. Mesh
+        // batches without an explicit submission boundary stay read-only.
+        let batch = if reuse_slot { self.begin_source_batch() } else { 0 };
+        self.batch_source_texture(frame, batch)
+    }
+
+    fn batch_source_texture(&mut self, frame: Option<&RgbaFrame>, batch: u64) -> wgpu::TextureView {
         let Some(frame) = frame else { return self.empty_source.clone() };
         let size = [frame.width(), frame.height()];
-        let index = self.sources.iter().position(|entry| entry.size == size && entry.identity.matches(frame))
-            .or_else(|| {
-                let asset = frame.asset_source()?;
-                self.sources.iter().position(|entry| entry.size == size && entry.asset.as_ref()
-                    .is_some_and(|(key, revision)| key == asset && *revision == frame.asset_revision()))
-            });
-        if let Some(index) = index {
-            let mut entry = self.sources.remove(index).unwrap();
-            let view = entry.view.clone();
-            entry.identity = frame.pixel_identity();
-            self.sources.push_back(entry);
-            return view;
+        // Queue writes precede the entire submission. Protect each view as
+        // soon as a source or wipe mask binds it, including unslotted parents.
+        let upload = CachedTexture::plan(&self.sources, frame, |entry| {
+            batch != 0 && entry.resource.last_batch != batch && (entry.asset.is_none() || entry.same_slot(frame))
+        });
+        if let SourceUpload::Resident(index) = upload
+            && let Some(entry) = CachedTexture::resident(&mut self.sources, index, frame)
+        {
+            entry.resource.last_batch = batch;
+            return entry.resource.view.clone();
         }
-        if reuse_slot && let Some(slot) = frame.upload_slot()
-            && let Some(index) = self.sources.iter().rposition(|entry| {
-                entry.size == size && entry.upload_slot.as_ref().is_some_and(|old| old.as_ptr() == Arc::as_ptr(slot))
-            })
+        if let SourceUpload::InPlace(index, region) = upload
             && let Some(mut entry) = self.sources.remove(index)
         {
-            let region = frame.pixel_patch().and_then(|(previous, region)|
-                entry.identity.same_allocation(previous).then_some(region));
-            self.write_source_texture(&entry.texture, frame, region);
-            entry.identity = frame.pixel_identity();
-            entry.asset = frame.asset_source().map(|key| (key.clone(), frame.asset_revision()));
-            let view = entry.view.clone();
-            self.sources.push_back(entry);
+            self.write_source_texture(&entry.resource.texture, frame, Some(region));
+            entry.resource.last_batch = batch;
+            let view = entry.resource.view.clone();
+            let updated = CachedTexture::new(&mut self.sources, self.source_cache_budget, frame, entry.resource);
+            self.sources.push_back(updated);
             return view;
         }
-        let bytes = frame.pixels().len();
         let texture = rgba_texture(&self.device, size);
-        let patch = frame.pixel_patch().and_then(|(previous, region)| {
-            let patch_bytes = u64::from(region.width) * u64::from(region.height) * 4;
-            self.sources.iter().find(|entry| entry.size == size && entry.identity.same_allocation(previous))
-                .filter(|_| patch_bytes < bytes as u64).map(|entry| (&entry.texture, region))
-        });
-        if let Some((previous, region)) = patch {
+        if let SourceUpload::CopyPatch(index, region) = upload
+            && let Some(previous) = self.sources.get(index)
+        {
             let mut encoder = crate::gpu_raster::profiled_command_encoder(&self.device, &Default::default());
-            encoder.copy_texture_to_texture(previous.as_image_copy(), texture.as_image_copy(), texture.size());
+            encoder.copy_texture_to_texture(previous.resource.texture.as_image_copy(), texture.as_image_copy(), texture.size());
+            crate::perf_detail::gpu_command(crate::perf_detail::GpuCommand::TextureCopyBytes, previous.bytes as u64);
             submit_gpu_commands(&self.queue, Some(encoder.finish()));
             self.write_source_texture(&texture, frame, Some(region));
         } else {
             self.write_source_texture(&texture, frame, None);
         }
         let view = texture.create_view(&Default::default());
-        self.remember_texture(frame, texture, view.clone());
+        self.remember_texture(frame, texture, view.clone(), batch);
         view
     }
 
@@ -1984,31 +2158,18 @@ impl Raster {
         }, wgpu::Extent3d { width: region.width, height: region.height, depth_or_array_layers: 1 });
     }
 
-    fn remember_texture(&mut self, frame: &RgbaFrame, texture: wgpu::Texture, view: wgpu::TextureView) {
+    fn remember_texture(&mut self, frame: &RgbaFrame, texture: wgpu::Texture, view: wgpu::TextureView, last_batch: u64) {
         let bytes = frame.pixels().len();
         if bytes > self.source_cache_budget { return; }
-        let asset = frame.asset_source().map(|key| (key.clone(), frame.asset_revision()));
-        let mut index = 0;
-        while index < self.sources.len() {
-            let entry = &self.sources[index];
-            if entry.identity.matches(frame) || asset.as_ref().zip(entry.asset.as_ref())
-                .is_some_and(|((key, _), (old, _))| key == old) {
-                let Some(entry) = self.sources.remove(index) else { break; };
-                self.source_bytes -= entry.bytes;
-                self.bindings.retain(|key, _| key.source != entry.view && key.mask != entry.view);
-            } else {
-                index += 1;
-            }
-        }
         while self.source_bytes + bytes > self.source_cache_budget || self.sources.len() >= SOURCE_CACHE_ENTRIES {
             let Some(entry) = self.sources.pop_front() else { break; };
             self.source_bytes -= entry.bytes;
-            self.bindings.retain(|key, _| key.source != entry.view && key.mask != entry.view);
+            self.bindings.retain(|key, _| key.source != entry.resource.view && key.mask != entry.resource.view);
         }
         self.source_bytes += bytes;
-        self.sources.push_back(CachedTexture { identity: frame.pixel_identity(), asset,
-            upload_slot: frame.upload_slot().map(Arc::downgrade),
-            size: [frame.width(), frame.height()], bytes, texture, view });
+        let entry = CachedTexture::new(&mut self.sources, self.source_cache_budget, frame,
+            PackedSource { texture, view, last_batch });
+        self.sources.push_back(entry);
     }
 
     fn retain_full_target(&mut self, frame: &RgbaFrame) {
@@ -2021,6 +2182,11 @@ impl Raster {
         {
             return;
         }
+        if let Some(index) = self.sources.iter().rposition(|entry| entry.size == size && entry.matches(frame))
+            && CachedTexture::resident(&mut self.sources, index, frame).is_some()
+        {
+            return;
+        }
         let texture = rgba_texture(&self.device, size);
         let mut encoder = crate::gpu_raster::profiled_command_encoder(&self.device, &Default::default());
         encoder.copy_buffer_to_texture(wgpu::TexelCopyBufferInfo {
@@ -2030,11 +2196,16 @@ impl Raster {
         }, texture.as_image_copy(), texture.size());
         submit_gpu_commands(&self.queue, Some(encoder.finish()));
         let view = texture.create_view(&Default::default());
-        self.remember_texture(frame, texture, view);
+        self.remember_texture(frame, texture, view, 0);
     }
 
     fn accepts_texture(&self, frame: &RgbaFrame) -> bool {
         !frame.is_empty() && frame.width().max(frame.height()) <= self.limits.max_texture_dimension_2d
+    }
+
+    fn discard_plane_output(&mut self) {
+        self.previous_planes = None;
+        self.previous_continuation = None;
     }
 
     fn draw_jobs(
@@ -2114,8 +2285,14 @@ impl Raster {
         if arg_size > limits.max_buffer_size || arg_size > storage_limit
             || ARGS_BYTES % u64::from(limits.min_storage_buffer_offset_alignment) != 0
         { return Ok(false); }
-        if !source_budget_allows(draws.iter().filter(|draw| draw.atlas.is_none()).filter_map(|draw| draw.source),
-            GROUP_SOURCE_BYTES) { return Ok(false); }
+        // A prefix keeps the CPU allocations alive. A transient dispatch only
+        // needs room for the visible RGBA bytes of non-atlas sources.
+        let retain_result = retain_result && previous_device.is_none()
+            && regions.len() == 1 && target_size <= 16 * 1024 * 1024 && can_retain_plane_inputs(draws);
+        if !retain_result && !source_budget_allows(
+            draws.iter().filter(|draw| draw.atlas.is_none()).filter_map(|draw| draw.source),
+            GROUP_SOURCE_BYTES, |frame| frame.pixels().len())
+        { return Ok(false); }
         let mut parameters = vec![0; arg_size as usize];
         let mut record = [0; MAX_RASTER_RECORD_BYTES as usize - 4];
         let mut atlas_input = None;
@@ -2182,17 +2359,21 @@ impl Raster {
             && canvas.exclusive_deferred_pixels().is_some();
         #[cfg(target_os = "android")]
         let in_place = false;
-        // Keep the reusable CPU-seeded prefix across groups layered over a
-        // changing GPU frame. Its cached canvas owns an immutable buffer.
-        let retain_result = retain_result && previous_device.is_none()
-            && regions.len() == 1 && target_size <= 16 * 1024 * 1024;
-        if !in_place {
-            self.ensure_target_size(target_size);
-        }
-        let before_revision = canvas.content_revision();
+        // A full overwrite has no dependency on prior pixels. In particular,
+        // avoid taking a CPU snapshot or allocating a packed seed on a miss.
+        let full_copies = if direct { leading_full_copies(bounds.size, draws) } else { 0 };
+        let replaces_canvas = full_copies != 0 || (retain_result && target_rect == bounds
+            && draws[0].atlas.is_none() && native_raster::starts_with_full_copy(bounds.size, draws));
+        let before_revision = if retain_result && !replaces_canvas { canvas.content_revision() } else { 0 };
+        // A changed source can invalidate the result without invalidating the
+        // packed seed. Reuse the seed even when the draw arguments changed.
+        let compatible_seed = |old: &CompletedPlanes| old.area == target_rect
+            && old.seed.as_ref().is_some_and(|seed| seed.size() == target_size);
+        let seed_by_revision = retain_result && !cleared && !replaces_canvas
+            && self.previous_planes.as_ref().is_some_and(|old| compatible_seed(old) && old.before_revision == before_revision);
         if retain_result && !cleared && let Some(previous) = &self.previous_planes
             && !previous.native && previous.area == target_rect && previous.parameters == parameters
-            && previous.before_revision == before_revision
+            && (replaces_canvas || seed_by_revision)
             && previous.inputs.len() == draws.len()
             && previous.inputs.iter().zip(draws.iter().zip(&atlas_versions)).all(|((old, version), (new, next_version))| {
                 version == next_version && equal_pixels(old.as_ref(), new.source)
@@ -2209,7 +2390,10 @@ impl Raster {
             }
             return Ok(true);
         }
-        let input = if previous_device.is_none() && !cleared {
+        if !in_place {
+            self.ensure_target_size(target_size);
+        }
+        let input = if previous_device.is_none() && !cleared && !replaces_canvas && !seed_by_revision {
             let pixels = canvas.try_pixels()?;
             if regions.len() == 1 && row_size == stride {
                 &pixels[first..first + target_size as usize]
@@ -2227,9 +2411,10 @@ impl Raster {
         } else {
             &[][..]
         };
-        if retain_result && let Some(previous) = &self.previous_planes
-            && !previous.native && previous.area == target_rect && previous.parameters == parameters
-            && previous.before == input
+        let reuse_seed = seed_by_revision || (retain_result && !replaces_canvas
+            && self.previous_planes.as_ref().is_some_and(|old| compatible_seed(old) && old.before == input));
+        if reuse_seed && !seed_by_revision && let Some(previous) = &self.previous_planes
+            && previous.parameters == parameters && previous.inputs.len() == draws.len()
             && previous.inputs.iter().zip(draws.iter().zip(&atlas_versions)).all(|((old, version), (new, next_version))| {
                 version == next_version && equal_pixels(old.as_ref(), new.source)
             })
@@ -2249,7 +2434,9 @@ impl Raster {
         }
         let mut encoder = crate::gpu_raster::profiled_command_encoder(&self.device, &Default::default());
         self.uploads.set_viewport(bounds.size);
-        let seed = if let Some(previous) = previous_device {
+        let seed = if replaces_canvas {
+            retain_result.then(|| (Vec::new(), None))
+        } else if let Some(previous) = previous_device {
             if previous_native.is_none() && !in_place {
                 let packed = previous.packed_buffer()?;
                 encoder.copy_buffer_to_buffer(&packed, 0, &self.target, 0, target_size);
@@ -2257,13 +2444,11 @@ impl Raster {
             None
         } else if retain_result {
             let previous = self.previous_planes.take();
-            let reuse = previous.as_ref().is_some_and(|old| old.area == target_rect && old.seed.is_some()
-                && old.before == input);
             let (mut before, seed) = previous.map(|old| (old.before, old.seed))
                 .and_then(|(before, seed)| seed.filter(|seed| seed.size() == target_size).map(|seed| (before, seed)))
                 .unwrap_or_else(|| (Vec::new(), buffer(&self.device, target_size,
                     wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC)));
-            if !reuse {
+            if !reuse_seed {
                 before.clear();
                 before.extend_from_slice(input);
                 self.uploads.write_buffer(&self.device, &mut encoder, &seed, input);
@@ -2301,7 +2486,7 @@ impl Raster {
             self.uploads.write_buffer(&self.device, &mut encoder, &self.args_payload, payload);
         }
         self.native_frame = None;
-        if let Some(native) = &previous_native {
+        if !replaces_canvas && let Some(native) = &previous_native {
             if let Some(packed) = &previous_packed {
                 encoder.copy_buffer_to_buffer(packed, 0, &self.target, 0, target_size);
             } else {
@@ -2313,9 +2498,10 @@ impl Raster {
         let packed_list = matches!(output, RasterOutput::CpuPixels { .. });
         let atlas_source = atlas_input.map(|(viewport, overflow)| self.atlas_texture(&mut encoder, viewport, overflow));
         let combine_list_passes = packed_list && list_raster_mode() == ListRasterMode::Batched;
-        let mut first_job = if self.native_frame.is_some() { draws.len() } else { 0 };
+        let mut first_job = full_copies.saturating_sub(1);
         let mut pass_end = 0;
         let mut pass = None;
+        let source_batch = self.begin_source_batch();
         while first_job < draws.len() {
             let RasterJob { source, atlas, operation, .. } = draws[first_job];
             // Oversized uploads intentionally bypass the source cache; a
@@ -2329,10 +2515,11 @@ impl Raster {
                 (Some(_), Some((texture, table))) => {
                     (self.empty_source.clone(), texture.clone(), table.clone())
                 }
-                _ => (self.source_texture(source), self.empty_atlas.clone(), self.empty_page_table.clone()),
+                _ => (self.batch_source_texture(source, source_batch),
+                    self.empty_atlas.clone(), self.empty_page_table.clone()),
             };
             let mask_view = match operation {
-                Draw::Wipe { mask, .. } => self.source_texture(Some(mask)),
+                Draw::Wipe { mask, .. } => self.batch_source_texture(Some(mask), source_batch),
                 _ => self.empty_source.clone(),
             };
             let [groups_x, groups_y] = draws[first_job].rect.workgroups();
@@ -2420,6 +2607,11 @@ impl Raster {
         }
         drop(pass);
         self.uploads.finish();
+        if self.failed.load(Ordering::Relaxed) {
+            self.uploads.discard_unsubmitted();
+            self.discard_atlas();
+            bail!("raster device failed during upload");
+        }
         if direct {
             #[cfg(windows)]
             let materialize = !DeferredSceneReadback::active();
@@ -2441,6 +2633,7 @@ impl Raster {
                     submit_gpu_commands(&self.queue, Some(consumer));
                 }
                 self.uploads.recall();
+                if self.failed.load(Ordering::Relaxed) { bail!("raster device failed during submission"); }
                 canvas.set_deferred_device_pixels(frame);
             } else {
                 #[cfg(windows)]
@@ -2605,13 +2798,9 @@ impl Raster {
         let replaces_canvas = native_raster::starts_with_full_copy(size, draws);
         let bytes = u64::from(size[0]) * u64::from(size[1]) * 4;
         if bytes > u64::from(self.limits.max_storage_buffer_binding_size) { return Ok(false); }
-        // Wipe masks are independent inputs and stay outside the plane cache.
         let retain_prefix = retain_result && canvas.device_pixels().is_none() && bytes <= 16 * 1024 * 1024
-            && native_source.is_none() && draws.iter().all(|draw| !matches!(draw.operation, Draw::Wipe { .. }))
-            && source_budget_allows(draws.iter().filter_map(|draw| draw.source), GROUP_SOURCE_BYTES);
-        // Move the CPU allocation into a shared immutable snapshot. Dynamic
-        // prefixes must not copy an entire seed merely to retain their key.
-        let native_before = retain_prefix.then(|| canvas.share_snapshot());
+            && native_source.is_none() && can_retain_plane_inputs(draws);
+        let native_before = (retain_prefix && !replaces_canvas).then(|| canvas.share_snapshot());
         let previous = device_frame(canvas);
         if previous.is_some_and(|frame| !Arc::ptr_eq(&frame.failed, &self.failed)) { return Ok(false); }
         let native = previous.and_then(|frame| frame.native.clone());
@@ -2633,13 +2822,13 @@ impl Raster {
             *canvas = cached.output.clone();
             return Ok(true);
         }
-        let input = if previous.is_none() && (retain_result || !replaces_canvas) { Some(canvas.try_pixels()?) } else { None };
-        if let Some(before) = native_before.as_ref()
-            && let Some(previous) = &self.previous_planes
+        if retain_prefix && let Some(previous) = &self.previous_planes
             && previous.native && previous.area == (RasterRect { origin: [0; 2], size })
             && &previous.parameters == parameters
-            && let Some(cached_before) = &previous.native_before
-            && cached_before.try_eq(before)?
+            && (replaces_canvas || match &previous.native_before {
+                Some(before) => before.try_eq(canvas)?,
+                None => false,
+            })
             && previous.inputs.len() == draws.len()
             && previous.inputs.iter().zip(draws).all(|((old, _), new)| equal_pixels(old.as_ref(), new.source))
             && let CompletedOutput::Device(output) = &previous.after
@@ -2648,7 +2837,8 @@ impl Raster {
             *canvas = output.clone();
             return Ok(true);
         }
-        let cached_parameters = (native_before.is_some() || continuation.is_some()).then(|| parameters.clone());
+        let input = if previous.is_none() && !replaces_canvas { Some(canvas.try_pixels()?) } else { None };
+        let cached_parameters = (retain_prefix || continuation.is_some()).then(|| parameters.clone());
         self.ensure_target_size(bytes);
         let packed = if !replaces_canvas && native.is_none() { previous.map(DeviceFrame::packed_buffer).transpose()? } else { None };
         let commands = self.native.commands.clone();
@@ -2670,11 +2860,11 @@ impl Raster {
                     sources: draws.iter().map(|job| job.source.map(RgbaFrame::pixel_identity)).collect(),
                     output: canvas.clone(),
                 });
-            } else if let Some(before) = native_before {
+            } else if retain_prefix {
                 self.previous_planes = Some(CompletedPlanes {
-                native: true, area: RasterRect { origin: [0; 2], size }, parameters,
-                before: Vec::new(), before_revision: before.content_revision(), native_before: Some(before),
-                seed: None, after: CompletedOutput::Device(canvas.clone()),
+                    native: true, area: RasterRect { origin: [0; 2], size }, parameters,
+                    before: Vec::new(), before_revision: native_before.as_ref().map_or(0, Canvas::content_revision),
+                    native_before, seed: None, after: CompletedOutput::Device(canvas.clone()),
                     inputs: draws.iter().map(|job| (job.source.cloned(), None)).collect(),
                 });
             }
@@ -2778,15 +2968,39 @@ fn same_source(left: Option<&RgbaFrame>, right: Option<&RgbaFrame>) -> bool {
 }
 
 fn equal_pixels(left: Option<&RgbaFrame>, right: Option<&RgbaFrame>) -> bool {
-    same_source(left, right) || left.zip(right).is_some_and(|(left, right)| left.pixels() == right.pixels())
+    same_source(left, right) || left.zip(right).is_some_and(|(left, right)| {
+        // The renderer records a predecessor only after detecting changed bytes.
+        !right.pixel_patch().is_some_and(|(previous, _)| previous.matches(left))
+            && left.pixels() == right.pixels()
+    })
 }
 
-fn source_budget_allows<'a>(frames: impl Iterator<Item = &'a RgbaFrame>, limit: u64) -> bool {
+// Called after preflight. Only consecutive, in-bounds copies from regular
+// textures can discard earlier source bindings without inspecting pixels.
+fn leading_full_copies(size: [u32; 2], draws: &[RasterJob<'_>]) -> usize {
+    draws.iter().take_while(|draw| {
+        let Draw::Copy { source_origin } = draw.operation else { return false; };
+        let Some(source) = draw.source else { return false; };
+        draw.atlas.is_none() && draw.rect.origin == [0; 2] && draw.rect.size == size
+            && source_origin[0].checked_add(size[0]).is_some_and(|end| end <= source.width())
+            && source_origin[1].checked_add(size[1]).is_some_and(|end| end <= source.height())
+    }).count()
+}
+
+fn can_retain_plane_inputs(draws: &[RasterJob<'_>]) -> bool {
+    // Wipe masks are independent inputs outside the prefix cache key.
+    draws.iter().all(|draw| !matches!(draw.operation, Draw::Wipe { .. }))
+        && source_budget_allows(draws.iter().filter_map(|draw| draw.source),
+            GROUP_SOURCE_BYTES, RgbaFrame::pixel_capacity_bytes)
+}
+
+fn source_budget_allows<'a>(frames: impl Iterator<Item = &'a RgbaFrame>, limit: u64,
+    byte_count: impl Fn(&RgbaFrame) -> usize) -> bool {
     let mut sources = HashSet::new();
     let mut bytes = 0u64;
     for frame in frames {
         if sources.insert(frame.pixels().as_ptr()) {
-            let next = frame.pixels().len() as u64;
+            let next = byte_count(frame) as u64;
             if next > limit.saturating_sub(bytes) { return false; }
             bytes += next;
         }
@@ -2810,6 +3024,285 @@ fn replace_rows(canvas: &mut Canvas, first: usize, stride: usize, row_size: usiz
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn texture_damage_includes_every_channel_and_only_changed_bounds() -> Result<()> {
+        let base = RgbaFrame::from_rgba8(4, 3, vec![0; 48])?;
+        for mask in 0..4096u32 {
+            let mut pixels = base.pixels().to_vec();
+            let mut expected: Option<RasterRect> = None;
+            for i in 0..12 {
+                if mask & (1 << i) == 0 { continue; }
+                pixels[(i * 4 + i % 4) as usize] = 1;
+                let pixel = RasterRect { origin: [i % 4, i / 4], size: [1, 1] };
+                expected = Some(expected.map_or(pixel, |area| area.union(pixel)));
+            }
+            let next = RgbaFrame::from_rgba8(4, 3, pixels)?;
+            assert_eq!(changed_texture_region(&base, &next), expected.map(|area| Rect::new(
+                area.origin[0] as i32, area.origin[1] as i32, area.size[0], area.size[1])), "mask={mask}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn texture_slot_reuses_bytes_and_respects_patches_leases_and_budget() -> Result<()> {
+        let slot = Arc::new(());
+        let frame = |bytes| RgbaFrame::from_rgba8(7, 5, bytes).map(|image| image.with_upload_slot(slot.clone()));
+        let first = frame(vec![0; 140])?;
+        let repeat = frame(first.pixels().to_vec())?;
+        let mut pixels = first.pixels().to_vec();
+        pixels[3] = 17;
+        pixels[(2 * 7 + 3) * 4] = 123;
+        let changed = frame(pixels)?;
+        let region = Rect::new(0, 0, 4, 3);
+        let mut cache = VecDeque::new();
+        let budget = 4 * 2 * first.pixels().len();
+        let entry = CachedTexture::new(&mut cache, budget, &first, ());
+        cache.push_back(entry);
+        assert_eq!(CachedTexture::plan(&cache, &repeat, |_| false), SourceUpload::Resident(0));
+        assert_eq!(CachedTexture::plan(&cache, &changed, |_| true), SourceUpload::InPlace(0, region));
+        assert_eq!(CachedTexture::plan(&cache, &changed, |_| false), SourceUpload::CopyPatch(0, region));
+        let entry = CachedTexture::new(&mut cache, budget, &changed, ());
+        cache.push_back(entry);
+        assert_eq!(CachedTexture::plan(&cache, &repeat, |_| false), SourceUpload::Resident(0));
+        let dense = frame(vec![127; 140])?;
+        assert_eq!(CachedTexture::plan(&cache, &dense, |_| false), SourceUpload::Full);
+        assert_eq!(CachedTexture::plan(&cache, &dense, |entry| entry.matches(&first)),
+            SourceUpload::InPlace(0, Rect::new(0, 0, 7, 5)));
+        let entry = CachedTexture::new(&mut cache, budget, &dense, ());
+        cache.push_back(entry);
+        assert!(cache[0].snapshot.is_none());
+        assert_eq!(cache.iter().filter(|entry| entry.snapshot.is_some()).count(), 2);
+        let resized = RgbaFrame::from_rgba8(5, 7, vec![0; 140])?.with_upload_slot(slot);
+        assert_eq!(CachedTexture::plan(&cache, &resized, |_| true), SourceUpload::Full);
+        CachedTexture::trim_snapshots(&mut cache, 0);
+        let patch = Rect::new(6, 4, 1, 1);
+        let patched = changed.replace_region_rgba(patch, &[9; 4])?;
+        assert_eq!(CachedTexture::plan(&cache, &patched, |_| false), SourceUpload::CopyPatch(1, patch));
+        assert!(CachedTexture::new(&mut cache, budget, &patched, ()).snapshot.is_none());
+        cache.clear();
+        assert_eq!(CachedTexture::plan(&cache, &patched, |_| true), SourceUpload::Full);
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_slot_tracks_new_shared_frames_across_band_boundaries() -> Result<()> {
+        let slot = Arc::new(());
+        let image = |pixels| RgbaFrame::from_shared_vec_rgba8(257, 67, pixels).map(|f| f.with_upload_slot(slot.clone()));
+        let mut bytes = vec![0; 257 * 67 * 4];
+        let original = Arc::new(bytes.clone());
+        let first = image(original.clone())?;
+        let mut cache = VecDeque::new();
+        let entry = CachedTexture::new(&mut cache, SOURCE_CACHE_BYTES, &first, ());
+        cache.push_back(entry);
+        drop(first);
+        // A 1028-byte row yields 31 rows per band. Cross both boundaries,
+        // including the final partial band, with alpha-only changes.
+        for patch in [Rect::new(249, 29, 8, 4), Rect::new(0, 61, 3, 6)] {
+            for y in patch.y as usize..patch.y as usize + patch.height as usize {
+                for x in patch.x as usize..patch.x as usize + patch.width as usize {
+                    bytes[(y * 257 + x) * 4 + 3] = 255;
+                }
+            }
+            let shared = Arc::new(bytes.clone());
+            let updated = image(shared.clone())?;
+            assert_eq!(CachedTexture::plan(&cache, &updated, |_| true), SourceUpload::InPlace(0, patch));
+            cache.pop_front();
+            let entry = CachedTexture::new(&mut cache, SOURCE_CACHE_BYTES, &updated, ());
+            let snapshot = entry.snapshot.as_ref().context("shared slot snapshot")?;
+            assert!(updated.pixel_identity().matches(snapshot));
+            assert_eq!(snapshot.pixels().as_ptr(), shared.as_ptr());
+            cache.push_back(entry);
+            let repeat = image(Arc::new(bytes.clone()))?;
+            assert_eq!(CachedTexture::plan(&cache, &repeat, |_| false), SourceUpload::Resident(0));
+        }
+        assert_eq!(Arc::strong_count(&original), 1);
+        assert!(original.iter().all(|&byte| byte == 0));
+        Ok(())
+    }
+
+    #[test]
+    fn texture_asset_aliases_require_equal_pixels_and_keep_both_predecessors() -> Result<()> {
+        let asset = |name: &str, pixels| RgbaFrame::from_rgba8(2, 2, pixels)
+            .map(|frame| frame.with_asset_source(name.into(), 0));
+        let first = asset("a.hg3", vec![1; 16])?;
+        let alias = asset("b.hg3", first.pixels().to_vec())?;
+        let mut cache = VecDeque::new();
+        let entry = CachedTexture::new(&mut cache, 64, &first, ());
+        cache.push_back(entry);
+        assert_eq!(CachedTexture::plan(&cache, &alias, |_| false), SourceUpload::Resident(0));
+        assert!(CachedTexture::resident(&mut cache, 0, &alias).is_some());
+        let patch = Rect::new(1, 1, 1, 1);
+        for source in [&first, &alias] {
+            assert!(cache[0].matches(source));
+            let edited = source.replace_region_rgba(patch, &[1, 1, 1, 0])?;
+            assert_eq!(CachedTexture::plan(&cache, &edited, |_| false), SourceUpload::CopyPatch(0, patch));
+        }
+        let replaced = asset("a.hg3", vec![2; 16])?;
+        assert_eq!(CachedTexture::plan(&cache, &replaced, |_| true), SourceUpload::Full);
+        let collision = asset("c.hg3", replaced.pixels().to_vec())?;
+        cache[0].asset.as_mut().context("named resident")?.1 = collision.asset_revision();
+        assert_eq!(CachedTexture::plan(&cache, &collision, |_| true), SourceUpload::Full);
+        CachedTexture::trim_snapshots(&mut cache, 0);
+        assert_eq!(CachedTexture::plan(&cache, &collision, |_| true), SourceUpload::Full);
+        cache[0].asset.as_mut().context("trimmed resident")?.1 = first.asset_revision();
+        let reloaded = asset("a.hg3", first.pixels().to_vec())?;
+        assert_eq!(CachedTexture::plan(&cache, &reloaded, |_| false), SourceUpload::Resident(0));
+        assert_eq!(CachedTexture::plan(&cache, &replaced, |_| false), SourceUpload::Full);
+        Ok(())
+    }
+
+    #[test]
+    fn texture_snapshot_charges_spare_capacity_only_to_cpu_history() -> Result<()> {
+        let pixels = || {
+            let mut bytes = Vec::with_capacity(128);
+            bytes.resize(16, 7);
+            bytes
+        };
+        let owned = pixels();
+        let shared = Arc::new(pixels());
+        for (capacity, frame) in [
+            (owned.capacity(), RgbaFrame::from_rgba8(2, 2, owned)?),
+            (shared.capacity(), RgbaFrame::from_shared_vec_rgba8(2, 2, shared)?),
+        ] {
+            let frame = frame.with_upload_slot(Arc::new(()));
+            assert_eq!(frame.pixel_capacity_bytes(), capacity);
+            let mut cache = VecDeque::new();
+            let tight = CachedTexture::new(&mut cache, 4 * (capacity - 1), &frame, ());
+            assert_eq!(tight.bytes, 16);
+            assert!(tight.snapshot.is_none());
+            let exact = CachedTexture::new(&mut cache, 4 * capacity, &frame, ());
+            assert!(exact.snapshot.is_some());
+            cache.push_back(exact);
+            CachedTexture::trim_snapshots(&mut cache, capacity - 1);
+            assert!(cache[0].snapshot.is_none());
+            assert_eq!(cache[0].bytes, 16);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn texture_snapshot_trim_releases_pixels_in_lru_order() -> Result<()> {
+        let mut cache = VecDeque::new();
+        let mut owners = Vec::new();
+        for index in 0..3 {
+            let pixels: Arc<[u8]> = vec![index; 32].into();
+            owners.push(Arc::downgrade(&pixels));
+            let image = RgbaFrame::from_shared_rgba8(4, 2, pixels)?.with_upload_slot(Arc::new(()));
+            let entry = CachedTexture::new(&mut cache, 4 * 96, &image, ());
+            cache.push_back(entry);
+        }
+        let first = cache[0].snapshot.clone().context("retained source")?;
+        assert!(CachedTexture::resident(&mut cache, 0, &first).is_some());
+        drop(first);
+        CachedTexture::trim_snapshots(&mut cache, 64);
+        assert_eq!(owners.iter().map(|owner| owner.strong_count()).collect::<Vec<_>>(), [1, 0, 1]);
+        CachedTexture::trim_snapshots(&mut cache, 0);
+        assert!(owners.iter().all(|owner| owner.upgrade().is_none()));
+        assert_eq!(cache.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a DX12 adapter"]
+    fn covered_copies_and_unslotted_patches_preserve_submitted_versions() -> Result<()> {
+        let _deferred = DeferredSceneReadback::begin();
+        let mut raster = Raster::new()?;
+        raster.test_direct_output = true;
+        let full = RasterRect { origin: [0; 2], size: [65, 3] };
+        let copy = Draw::Copy { source_origin: [0; 2] };
+        for packed in [false, true] {
+            let _format = PackedSceneScope::begin(packed);
+            let hidden = RgbaFrame::from_rgba8(65, 3, vec![0; 65 * 3 * 4])?;
+            let a = RgbaFrame::from_rgba8(65, 3, [29, 53, 71, 255].repeat(65 * 3))?;
+            let b = a.replace_region_rgba(Rect::new(64, 2, 1, 1), &[13, 91, 37, 0])?;
+            let c = b.replace_region_rgba(Rect::new(0, 0, 1, 1), &[213, 19, 7, 127])?;
+            let mut first = Canvas::new(65, 3)?;
+            let draws = [&hidden, &a].map(|source| RasterJob {
+                rect: full, source: Some(source), atlas: None, operation: copy,
+            });
+            let (drawn, details) = crate::perf_detail::HostPerfDetails::capture(false, ||
+                raster.draw_jobs(&mut first, &[full], &draws, RasterOutput::Canvas, false));
+            assert!(drawn? && raster.native.commands.flush());
+            let rows = details.rows(0, 0, 0);
+            assert!(rows.contains("texture_upload_bytes=780 "), "{rows}");
+            assert!(raster.previous_planes.is_none());
+
+            let mut second = Canvas::new(65, 3)?;
+            let changed = [RasterJob { source: Some(&b), ..draws[1] }];
+            let (drawn, details) = crate::perf_detail::HostPerfDetails::capture(false, ||
+                raster.draw_jobs(&mut second, &[full], &changed, RasterOutput::Canvas, false));
+            assert!(drawn? && raster.native.commands.flush());
+            let rows = details.rows(0, 1, 0);
+            assert!(rows.contains("texture_upload_bytes=4 texture_copy_bytes=0 "), "{rows}");
+            if packed { assert!(rows.contains("submits=1 "), "{rows}"); }
+
+            let wide = RasterRect { origin: [0; 2], size: [195, 3] };
+            let mut third = Canvas::new(195, 3)?;
+            let inputs = [&b, &c, &b];
+            let draws = std::array::from_fn::<_, 3, _>(|index| RasterJob {
+                rect: RasterRect { origin: [65 * index as u32, 0], size: full.size },
+                source: Some(inputs[index]), atlas: None, operation: copy,
+            });
+            let (drawn, details) = crate::perf_detail::HostPerfDetails::capture(false, ||
+                raster.draw_jobs(&mut third, &[wide], &draws, RasterOutput::Canvas, false));
+            assert!(drawn?);
+            let rows = details.rows(0, 2, 0);
+            assert!(rows.contains("texture_upload_bytes=4 texture_copy_bytes=780 "), "{rows}");
+            assert_eq!(first.try_pixels()?, a.pixels());
+            assert_eq!(second.try_pixels()?, b.pixels());
+            for (row, pixels) in third.try_pixels()?.chunks_exact(195 * 4).enumerate() {
+                for (piece, input) in pixels.chunks_exact(65 * 4).zip(inputs) {
+                    assert_eq!(piece, &input.pixels()[row * 260..(row + 1) * 260]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a DX12 adapter"]
+    fn texture_slot_interleaved_versions_match_pixels_on_native_and_packed_paths() -> Result<()> {
+        let _deferred = DeferredSceneReadback::begin();
+        let mut raster = Raster::new()?;
+        raster.test_direct_output = true;
+        let size = [65, 5];
+        let full = RasterRect { origin: [0; 2], size: [195, 5] };
+        for packed in [false, true] {
+            let _format = PackedSceneScope::begin(packed);
+            let slot = Arc::new(());
+            let frame = |bytes| RgbaFrame::from_rgba8(size[0], size[1], bytes)
+                .map(|image| image.with_upload_slot(slot.clone()));
+            let mut a = [23, 67, 219, 255].repeat(65 * 5);
+            let mut b = a.clone();
+            b[4 * (65 * 3 + 63) + 3] = 0;
+            for (pass, expected_bytes) in [65 * 5 * 4 + 4, 0, 4].into_iter().enumerate() {
+                if pass == 2 { a[4 * (65 * 5 - 1)] = 198; }
+                let inputs = [frame(a.clone())?, frame(b.clone())?, frame(a.clone())?];
+                let draws = std::array::from_fn::<_, 3, _>(|index| RasterJob {
+                    rect: RasterRect { origin: [index as u32 * 65, 0], size },
+                    source: Some(&inputs[index]), atlas: None, operation: Draw::Copy { source_origin: [0; 2] },
+                });
+                let mut canvas = Canvas::new(full.size[0], full.size[1])?;
+                let (drawn, details) = crate::perf_detail::HostPerfDetails::capture(false, || {
+                    raster.draw_jobs(&mut canvas, &[full], &draws, RasterOutput::Canvas, false)
+                });
+                assert!(drawn?);
+                let rows = details.rows(0, pass as u64, 0);
+                assert!(rows.contains(&format!("texture_upload_bytes={expected_bytes} ")), "{rows}");
+                let copied = if pass == 0 { 65 * 5 * 4 } else { 0 };
+                assert!(rows.contains(&format!("texture_copy_bytes={copied} ")), "{rows}");
+                let mut expected = Vec::new();
+                for row in 0..5 {
+                    for input in &inputs {
+                        expected.extend_from_slice(&input.pixels()[row * 260..(row + 1) * 260]);
+                    }
+                }
+                assert_eq!(canvas.try_pixels()?, expected, "packed={packed} pass={pass}");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn local_list_regions_require_disjoint_exact_coverage() -> Result<()> {
@@ -2851,9 +3344,18 @@ mod tests {
         let first = RgbaFrame::from_rgba8(2, 1, vec![17; 8])?;
         let shared = first.clone();
         let second = RgbaFrame::from_rgba8(3, 1, vec![23; 12])?;
-        assert!(source_budget_allows([&first, &shared, &second].into_iter(), 20));
-        assert!(!source_budget_allows([&first, &shared, &second].into_iter(), 19));
-        assert!(source_budget_allows([&first, &shared].into_iter(), 8));
+        let fits = |frames: &[&RgbaFrame], limit| {
+            source_budget_allows(frames.iter().copied(), limit, RgbaFrame::pixel_capacity_bytes)
+        };
+        assert!(fits(&[&first, &shared, &second], 20));
+        assert!(!fits(&[&first, &shared, &second], 19));
+        assert!(fits(&[&first, &shared], 8));
+        let mut pixels = Vec::with_capacity(128);
+        pixels.resize(8, 17);
+        let oversized = RgbaFrame::from_rgba8(2, 1, pixels)?;
+        assert!(!fits(&[&oversized], 8));
+        assert!(fits(&[&oversized, &oversized], oversized.pixel_capacity_bytes() as u64));
+        assert!(source_budget_allows([&oversized].into_iter(), 8, |frame| frame.pixels().len()));
         Ok(())
     }
 
@@ -2969,22 +3471,17 @@ mod tests {
         let prefix = [RasterJob { rect: full, source: Some(&background), atlas: None, operation: copy }];
         let continuation = [RasterJob { rect: patch, source: Some(&foreground), atlas: None, operation: copy }];
         let mut canvas = Canvas::new(64, 64)?;
-        let seed_allocation = canvas.try_pixels()?.as_ptr();
 
         assert!(raster.draw_jobs(&mut canvas, &[full], &prefix, RasterOutput::Canvas, true)?);
-        if let Some(cached) = &raster.previous_planes && cached.native {
-            let seed = cached.native_before.as_ref().context("native prefix must retain its CPU seed snapshot")?;
-            assert!(seed.device_pixels().is_none(), "native prefix admission must never read back a device seed");
-            assert_eq!(seed.try_pixels()?.as_ptr(), seed_allocation,
-                "native prefix retention must share the original CPU seed allocation");
-            assert!(cached.before.is_empty(), "native retention must not duplicate packed-cache seed bytes");
-        }
+        let cached = raster.previous_planes.as_ref().context("retained full overwrite")?;
+        assert!(cached.native_before.is_none() && cached.before.is_empty() && cached.seed.is_none());
         let prefix_revision = frame_revision(&canvas).context("missing device prefix")?;
         assert!(raster.draw_jobs(&mut canvas, &[patch], &continuation, RasterOutput::Canvas, true)?);
         assert_ne!(frame_revision(&canvas), Some(prefix_revision));
         assert_eq!(canvas.pixel(8, 8)?, cs2_renderer::Color::rgb(77, 55, 33));
 
         let mut next = Canvas::new(64, 64)?;
+        next.clear(cs2_renderer::Color::rgba(31, 29, 7, 41));
         let (drawn, detail) = crate::perf_detail::HostPerfDetails::capture(false, ||
             raster.draw_jobs(&mut next, &[full], &prefix, RasterOutput::Canvas, true));
         assert!(drawn?);
@@ -2997,6 +3494,34 @@ mod tests {
         assert!(raster.draw_jobs(&mut changed_canvas, &[full], &changed_prefix, RasterOutput::Canvas, true)?);
         assert_ne!(frame_revision(&changed_canvas), Some(prefix_revision));
         assert_eq!(changed_canvas.pixels(), changed.pixels(), "source changes must invalidate the cached prefix");
+
+        let mut partial = Canvas::new(64, 64)?;
+        partial.clear(cs2_renderer::Color::rgba(7, 11, 13, 29));
+        let mut repeated = partial.share_snapshot();
+        let seed_allocation = partial.try_pixels()?.as_ptr();
+        assert!(raster.draw_jobs(&mut partial, &[full], &continuation, RasterOutput::Canvas, true)?);
+        let cached = raster.previous_planes.as_ref().context("retained partial prefix")?;
+        if cached.native {
+            let seed = cached.native_before.as_ref().context("partial prefix requires a CPU seed snapshot")?;
+            assert!(seed.device_pixels().is_none());
+            assert_eq!(seed.try_pixels()?.as_ptr(), seed_allocation);
+        } else {
+            assert!(cached.seed.is_some() && !cached.before.is_empty());
+        }
+        let revised = foreground.replace_region_rgba(Rect::new(15, 15, 1, 1), &[9, 31, 57, 255])?;
+        let revised_draws = [RasterJob { source: Some(&revised), ..continuation[0] }];
+        assert!(raster.draw_jobs(&mut repeated, &[full], &revised_draws, RasterOutput::Canvas, true)?);
+        assert_eq!(repeated.pixel(0, 0)?, cs2_renderer::Color::rgba(7, 11, 13, 29));
+        assert_eq!(repeated.pixel(23, 23)?, cs2_renderer::Color::rgb(9, 31, 57));
+        assert_eq!(partial.pixel(23, 23)?, cs2_renderer::Color::rgb(77, 55, 33));
+        let mut alternate = Canvas::new(64, 64)?;
+        let outside = cs2_renderer::Color::rgba(3, 12, 45, 123);
+        alternate.clear(outside);
+        assert!(raster.draw_jobs(&mut alternate, &[full], &continuation, RasterOutput::Canvas, true)?);
+        raster.discard_plane_output();
+        assert!(raster.previous_planes.is_none() && raster.previous_continuation.is_none());
+        assert_eq!(alternate.pixel(0, 0)?, outside);
+        assert_eq!(alternate.pixel(8, 8)?, cs2_renderer::Color::rgb(77, 55, 33));
         Ok(())
     }
 

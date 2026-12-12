@@ -85,6 +85,8 @@ mod script_prefetch;
 mod name_table_format;
 mod image_native;
 mod image_export_native;
+mod image_import;
+pub use image_import::HostImageImportRequest;
 mod image_manager;
 mod image_pixels;
 mod image_blit;

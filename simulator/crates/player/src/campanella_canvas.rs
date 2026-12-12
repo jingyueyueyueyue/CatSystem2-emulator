@@ -301,7 +301,7 @@ impl ParticleCanvas {
         // Its PL programs must exist before the first real particle submission.
         if self.loaded {
             if !self.configured {anyhow::bail!("MDL mesh texture manager has not received command332");}
-            let config=resources.startup_configuration()?.ok_or_else(||anyhow::anyhow!("MDL texture manager lacks startup routing"))?;
+            let config=resources.startup_configuration_ref()?.ok_or_else(||anyhow::anyhow!("MDL texture manager lacks startup routing"))?;
             let mut matching=false;
             for slot in 0..128 {
                 let key=format!("int{slot:02}");

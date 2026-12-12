@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize, ser::{SerializeMap, SerializeSeq}};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
+use std::time::SystemTime;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -89,7 +90,7 @@ pub struct ArchiveResourceEntry {
     pub size: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum ResourceLocation {
     File {
         path: PathBuf,
@@ -117,6 +118,49 @@ pub struct ResourceCandidate {
     pub location: ResourceLocation,
     pub size: u64,
     pub priority: i32,
+}
+
+/// Physical file version and the precise routed payload, including archive range and cipher.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ResourceStamp {
+    location: ResourceLocation,
+    len: u64,
+    modified: SystemTime,
+    created: Option<SystemTime>,
+    #[cfg(unix)]
+    inode: (u64, u64, i64, i64),
+}
+
+impl ResourceStamp {
+    pub fn payload_size(&self) -> u64 {
+        match &self.location {
+            ResourceLocation::File { .. } => self.len,
+            ResourceLocation::Archive { size, .. } => *size,
+        }
+    }
+
+    pub fn observe(candidate: &ResourceCandidate) -> Option<Self> {
+        let metadata = fs::metadata(candidate.location.path()).ok()?;
+        Self::observe_metadata(candidate, &metadata)
+    }
+
+    /// Construct a resource stamp from a transaction-local physical-file
+    /// observation. Callers must never persist the metadata between polls.
+    pub fn observe_metadata(candidate: &ResourceCandidate, metadata: &fs::Metadata) -> Option<Self> {
+        if !metadata.is_file() { return None; }
+        if let ResourceLocation::Archive { offset, size, .. } = &candidate.location
+            && offset.checked_add(*size)? > metadata.len() { return None; }
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            location: candidate.location.clone(),
+            len: metadata.len(),
+            modified: metadata.modified().ok()?,
+            created: metadata.created().ok(),
+            #[cfg(unix)]
+            inode: (metadata.dev(), metadata.ino(), metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -342,7 +386,7 @@ pub struct ResourceIndex {
 
 #[derive(Debug)]
 struct StartupFile {
-    version: crate::emote::EmoteArchiveVersion,
+    version: ResourceStamp,
     document: Arc<ConfigXml>,
 }
 
@@ -688,6 +732,26 @@ impl ResourceIndex {
 
     pub fn game_language(&self) -> GameLanguage {
         self.game_language
+    }
+
+    /// Cloning an index preserves its immutable inventory and routing tables.
+    /// Re-scans and router replacements must invalidate worker snapshots,
+    /// even when they point to the same directory and filenames.
+    pub fn shares_routing_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.candidates, &other.candidates)
+            && Arc::ptr_eq(&self.category_slots, &other.category_slots)
+            && match (&self.routing, &other.routing) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => self.routing_error == other.routing_error,
+                _ => false,
+            }
+    }
+
+    pub fn shared_snapshot(&self, slot: &mut Option<Arc<Self>>) -> Arc<Self> {
+        if slot.as_deref().is_some_and(|old| !self.shares_routing_with(old)) {
+            *slot = None;
+        }
+        Arc::clone(slot.get_or_insert_with(|| Arc::new(self.clone())))
     }
 
     pub fn files(&self) -> &[DirectoryFile] {
@@ -1096,12 +1160,12 @@ impl ResourceIndex {
             }
         }
         let base = if let Some(candidate) = startup {
-            let version = crate::emote::EmoteArchiveVersion::observe(&candidate);
+            let version = ResourceStamp::observe(&candidate);
             let bytes = self.read_candidate(&candidate)?;
             let config = Arc::new(ConfigXml::parse_runtime(&bytes)
                 .map_err(|cause| RuntimeError::Host(format!("startup runtime XML: {cause}")))?);
             if let Some(version) = version
-                && crate::emote::EmoteArchiveVersion::observe(&candidate).as_ref() == Some(&version)
+                && ResourceStamp::observe(&candidate).as_ref() == Some(&version)
             {
                 let mut cache = self.startup_files.lock().unwrap_or_else(|poison| poison.into_inner());
                 cache.push(StartupFile { version, document: Arc::clone(&config) });
@@ -1143,7 +1207,7 @@ impl ResourceIndex {
         let wide = encode_wide_name(name, &mut scratch).ok()?;
         let mode = self.default_resource_mode(wide).ok()?;
         let visited = self.with_routed_resource(wide, mode, |candidate, file, metadata| {
-            let version = crate::emote::EmoteArchiveVersion::observe_metadata(candidate.public(), metadata);
+            let version = ResourceStamp::observe_metadata(candidate.public(), metadata);
             {
                 let cache = self.startup_files.lock().unwrap_or_else(|poison| poison.into_inner());
                 if let Some(entry) = cache.iter().find(|entry| Some(&entry.version) == version.as_ref()) {
@@ -1156,7 +1220,7 @@ impl ResourceIndex {
             let Ok(parsed) = ConfigXml::parse_runtime(&bytes) else { return Ok(None) };
             let document = Arc::new(parsed);
             if let Some(version) = version
-                && crate::emote::EmoteArchiveVersion::observe(candidate.public()).as_ref() == Some(&version)
+                && ResourceStamp::observe(candidate.public()).as_ref() == Some(&version)
             {
                 let mut cache = self.startup_files.lock().unwrap_or_else(|poison| poison.into_inner());
                 if let Some(entry) = cache.iter().find(|entry| entry.version == version) {

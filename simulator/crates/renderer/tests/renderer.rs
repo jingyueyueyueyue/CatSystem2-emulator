@@ -951,6 +951,35 @@ impl CanvasReadback for RetryCanvasReadback {
 }
 
 #[test]
+fn retired_readback_storage_is_reused_only_after_the_last_pixel_lease() {
+    use cs2_renderer::{CanvasMemorySample, CanvasReadbackScratch};
+    use std::sync::Arc;
+
+    let deferred = |value: u8| {
+        let mut canvas = Canvas::new(8, 2).unwrap();
+        let _published = canvas.share_snapshot();
+        canvas.set_deferred_device_pixels(Arc::new(TestCanvasReadback {
+            rgba: vec![value; 64], calls: Default::default(),
+        }));
+        canvas
+    };
+    let mut scratch = CanvasReadbackScratch::default();
+    let first = deferred(1);
+    let (_, cold) = CanvasMemorySample::capture(|| assert_eq!(scratch.try_pixels(&first).unwrap(), [1; 64]));
+    assert_eq!(cold.allocated_bytes, 64);
+    scratch.retire(first);
+    let second = deferred(2);
+    let (_, reused) = CanvasMemorySample::capture(|| assert_eq!(scratch.try_pixels(&second).unwrap(), [2; 64]));
+    assert_eq!(reused.allocated_bytes, 0);
+    let lease = second.clone().try_into_frame().unwrap();
+    scratch.retire(second);
+    let third = deferred(3);
+    let (_, retained) = CanvasMemorySample::capture(|| assert_eq!(scratch.try_pixels(&third).unwrap(), [3; 64]));
+    assert_eq!(retained.allocated_bytes, 64);
+    assert_eq!(lease.pixels(), [2; 64]);
+}
+
+#[test]
 fn device_readback_errors_preserve_the_source_and_identity_for_every_cpu_draw_family() {
     use std::sync::{Arc, atomic::Ordering};
     type Operation = (&'static str, fn(&mut Canvas) -> cs2_renderer::Result<()>);
@@ -1045,6 +1074,50 @@ fn successful_readback_retry_detaches_writes_and_whole_frame_replacement_needs_n
     canvas.copy_from_canvas(&replacement).unwrap();
     assert_eq!(canvas.try_pixels().unwrap(), [7; 8]);
     assert_eq!(source.calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn exact_frame_copy_replaces_device_storage_and_detaches_on_write() {
+    use std::sync::{Arc, atomic::Ordering};
+    let source = Arc::new(TestCanvasReadback { rgba: vec![31; 8], calls: 0.into() });
+    let mut canvas = Canvas::new(2, 1).unwrap();
+    canvas.set_deferred_device_pixels(source.clone());
+    let previous = canvas.share_snapshot();
+    let rgba = Arc::new(vec![8, 9, 10, 11, 12, 13, 14, 15]);
+    let frame = RgbaFrame::from_shared_vec_rgba8(2, 1, rgba.clone()).unwrap();
+    canvas.copy_frame(&frame, &ImageDrawOptions::default()).unwrap();
+    assert_eq!(source.calls.load(Ordering::Relaxed), 0);
+    assert_eq!(canvas.pixels().as_ptr(), rgba.as_ptr());
+    canvas.set_pixel(1, 0, Color::BLACK).unwrap();
+    assert_eq!(frame.pixels(), rgba.as_slice());
+    assert_eq!(previous.try_pixels().unwrap(), source.rgba);
+    let mut partial = previous.clone();
+    let mut options = ImageDrawOptions::default();
+    options.clip = Some(Rect::new(1, 0, 1, 1));
+    partial.copy_frame(&frame, &options).unwrap();
+    assert_eq!(partial.pixels(), &[31, 31, 31, 31, 12, 13, 14, 15]);
+    assert_eq!(source.calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn scaled_copy_clipped_to_canvas_preserves_the_readback_barrier() {
+    use std::sync::{Arc, atomic::Ordering};
+    let source = Arc::new(RetryCanvasReadback {
+        rgba: vec![11; 8], fail: true.into(), calls: 0.into(),
+    });
+    let mut canvas = Canvas::new(2, 1).unwrap();
+    canvas.set_deferred_device_pixels(source.clone());
+    let revision = canvas.content_revision();
+    let frame = RgbaFrame::from_rgba8(2, 1, vec![1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+    let mut options = ImageDrawOptions::default();
+    options.scale_x = 2.0;
+    options.clip = Some(Rect::new(0, 0, 2, 1));
+    assert!(matches!(canvas.copy_frame(&frame, &options), Err(RendererError::DeviceReadbackFailed)));
+    assert_eq!(revision, canvas.content_revision());
+    source.fail.store(false, Ordering::Relaxed);
+    canvas.copy_frame(&frame, &options).unwrap();
+    assert_eq!(source.calls.load(Ordering::Relaxed), 2);
+    assert_eq!(canvas.pixels(), &[1, 2, 3, 4, 1, 2, 3, 4]);
 }
 
 #[test]

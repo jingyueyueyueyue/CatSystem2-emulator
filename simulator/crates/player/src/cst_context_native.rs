@@ -1543,7 +1543,7 @@ impl LoggingHost<'_> {
             return Some(CstSourceProbe::Campanella);
         }
         if let Some(probe) = crate::story_semantics::cst_probe_04_06(
-            self.css_task_sha(), &resource.source.name, &resource.bytes,
+            self.css_task_sha(), &resource.source.name, &matches_digest,
         ) {
             return Some(probe);
         }
@@ -1943,14 +1943,18 @@ impl LoggingHost<'_> {
             }
             context.set_localization(None);
         }
-        let neko_source = success
-            && (diagnostics || matches!(&resource.source.location, ResourceLocation::Archive { .. }))
-            && self.verified_neko_cstl();
         let neko_archive = match &resource.source.location {
-            ResourceLocation::Archive { path, .. } if neko_source => path.file_name().and_then(|name| name.to_str()),
+            ResourceLocation::Archive { path, .. } if success => path.file_name().and_then(|name| name.to_str()),
             _ => None,
         };
-        let neko_resource = neko_archive.and_then(|archive| neko_cst_resource(archive, &resource.source.name));
+        // Only a recognized chapter or a live helper return needs the
+        // reference scene pair. Other games may also have a large 01.cst.
+        let candidate = neko_archive.and_then(|archive| neko_cst_resource(archive, &resource.source.name));
+        let neko_source = success && (diagnostics || candidate.is_some()
+            || self.data_services.cst_text_origins.neko_scene_loads.contains_key(&handle))
+            && self.verified_neko_cstl();
+        let neko_archive = neko_archive.filter(|_| neko_source);
+        let neko_resource = candidate.filter(|_| neko_source);
         let neko_main = neko_resource.filter(|&(_, _, _, table_digest)| table_digest != "-");
         let mut neko_main_table = false;
         let mut adjacent = resolved;
@@ -2509,8 +2513,8 @@ impl LoggingHost<'_> {
     ) -> Result<Option<(SourcedResource, Option<CstDocument>)>> {
         let _timing = measure_host_phase(HostPhase::ScriptRead);
         let mut rejected = None;
-        let scene = self.resources.read_mode_with_open(name, ResourceMode::LooseFirst, |candidate, metadata, read| {
-            let result = match self.cst_read_resolved_with_document(name, candidate, metadata, &mut *read, prepared) {
+        let mut consider = |result: Result<(SourcedResource, Option<CstDocument>)>| {
+            let result = match result {
                 Ok((resource, document)) => {
                     if let Ok(document) = self.validate_automatic_scene(&resource, document) {
                         return Some((resource, document));
@@ -2522,6 +2526,20 @@ impl LoggingHost<'_> {
             // Preserve the original load/result for a standalone scene with no fallback.
             if rejected.is_none() { rejected = Some(result); }
             None
+        };
+        // A completed explicit preload owns both the bytes and their encoding source.
+        // Validate it once, then let a rejected replacement fall through to other sources.
+        let explicit = self.data_services.ordinary.explicit_preload(name);
+        if let Some(resource) = explicit
+            && let Some(scene) = consider(Self::cst_cached_with_document(resource, None, prepared))
+        {
+            return Ok(Some(scene));
+        }
+        let scene = self.resources.read_mode_with_open(name, ResourceMode::LooseFirst, |candidate, metadata, read| {
+            if explicit.is_some_and(|resource| &resource.source == candidate) { return None; }
+            // The explicit queue was already searched once for this virtual name.
+            let cached = self.data_services.ordinary.speculative_for_open(name, candidate, metadata);
+            consider(self.cst_read_resolved_with_document(cached, candidate, metadata, &mut *read, prepared))
         }).map_err(|_| native_state_error("CST resource routing failed"))?;
         if scene.is_some() { Ok(scene) } else { rejected.transpose() }
     }
@@ -2545,7 +2563,8 @@ impl LoggingHost<'_> {
         if self.resources.game_language() == GameLanguage::Automatic {
             let _timing = measure_host_phase(HostPhase::ScriptRead);
             return self.resources.read_mode_with_open(name, ResourceMode::LooseFirst, |candidate, metadata, fetch| {
-                self.cst_read_resolved_with_document(name, candidate, metadata, &mut *fetch, &mut [])
+                let cached = self.data_services.ordinary.cached_resource_with_source(name);
+                self.cst_read_resolved_with_document(cached, candidate, metadata, &mut *fetch, &mut [])
                     .and_then(|(resource, _)| read(resource)).ok().flatten()
             }).map_err(|_| native_state_error("CST resource routing failed"));
         }
@@ -2598,41 +2617,43 @@ impl LoggingHost<'_> {
         // Generic preloading may have selected a loose replacement for this scene.
         if scene && self.resources.game_language() == GameLanguage::Japanese {
             let preferred = self.resources.read_mode_with_open(name, ResourceMode::ArchiveFirst, |candidate, metadata, read| {
-                Some(self.cst_read_resolved_with_document(name, candidate, metadata, &mut *read, prepared))
+                let cached = self.data_services.ordinary.cached_resource_with_source(name);
+                Some(self.cst_read_resolved_with_document(cached, candidate, metadata, &mut *read, prepared))
             }).map_err(|_| native_state_error("CST resource routing failed"))?;
             if let Some(result) = preferred {
                 return result.map(Some);
             }
         }
-        if let Some(resource) = self.cst_cached_resource(name, None)? {
-            let document = super::backlog_native::PreparedScene::take(prepared, &resource.source, Some(&resource), None)
-                .and_then(|(_, document)| document);
-            return Ok(Some((resource, document)));
+        if let Some(resource) = self.data_services.ordinary.explicit_preload(name) {
+            return Self::cst_cached_with_document(resource, None, prepared).map(Some);
         }
         self.resources.read_mode_with_open(name, ResourceMode::LooseFirst, |candidate, metadata, read| {
-            Some(self.cst_read_candidate_with_document(candidate, metadata, &mut *read, prepared))
+            let cached = self.data_services.ordinary.speculative_for_open(name, candidate, metadata);
+            Some(self.cst_read_resolved_with_document(cached, candidate, metadata, &mut *read, prepared))
         }).map_err(|_| native_state_error("CST resource routing failed"))?.transpose()
     }
 
-    fn cst_cached_resource(&self, name: &str, candidate: Option<&ResourceCandidate>) -> Result<Option<SourcedResource>> {
-        let resource = self.data_services.ordinary.cached_resource_with_source(name)
-            .filter(|resource| candidate.is_none_or(|candidate| &resource.source == candidate));
-        if resource.is_some_and(|resource| resource.bytes.len() > MAX_BYTES) {
+    fn cst_cached_with_document(
+        resource: &SourcedResource, metadata: Option<&std::fs::Metadata>,
+        prepared: &mut [Option<super::backlog_native::PreparedScene>],
+    ) -> Result<(SourcedResource, Option<CstDocument>)> {
+        if resource.bytes.len() > MAX_BYTES {
             return Err(native_state_error("CST cached resource exceeds 64 MiB"));
         }
-        Ok(resource.cloned())
+        let document = super::backlog_native::PreparedScene::take(prepared, &resource.source, Some(resource), metadata)
+            .and_then(|(_, document)| document);
+        Ok((resource.clone(), document))
     }
 
     fn cst_read_resolved_with_document(
-        &self, name: &str, candidate: &ResourceCandidate,
+        &self, cached: Option<&SourcedResource>, candidate: &ResourceCandidate,
         metadata: &std::fs::Metadata,
         read: impl FnOnce(usize) -> cs2_runtime::RuntimeResult<Option<Vec<u8>>>,
         prepared: &mut [Option<super::backlog_native::PreparedScene>],
     ) -> Result<(SourcedResource, Option<CstDocument>)> {
-        if let Some(resource) = self.cst_cached_resource(name, Some(candidate))? {
-            let document = super::backlog_native::PreparedScene::take(prepared, candidate, Some(&resource), Some(metadata))
-                .and_then(|(_, document)| document);
-            return Ok((resource, document));
+        // Speculative reads can supply bytes only for the current routed candidate.
+        if let Some(resource) = cached.filter(|resource| &resource.source == candidate) {
+            return Self::cst_cached_with_document(resource, Some(metadata), prepared);
         }
         self.cst_read_candidate_with_document(candidate, metadata, read, prepared)
     }

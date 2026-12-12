@@ -42,6 +42,7 @@ USAGE:
   cs2-player report <game-directory> [--output <json-path>]
   cs2-player report-batch [--output <json-path>] <game-directory>...
   cs2-player audit <game-directory>
+  cs2-player preflight <game-directory>
   cs2-player audit-batch [--output <json-path>] <game-directory>...
   cs2-player window [--json] [<game-directory>]
 
@@ -77,6 +78,7 @@ USAGE:
   cs2-player report <game-directory> [--output <json-path>]
   cs2-player report-batch [--output <json-path>] <game-directory>...
   cs2-player audit <game-directory>
+  cs2-player preflight <game-directory>
   cs2-player audit-batch [--output <json-path>] <game-directory>...
 
 The player reads game files and INT archives directly. It never starts the
@@ -202,6 +204,11 @@ fn run_cli() -> Result<()> {
             Ok(())
         }
         "report-batch" => run_game_report_batch(args.collect()),
+        "preflight" => {
+            let path = required_path(&mut args, "preflight requires <game-directory>")?;
+            ensure_no_args(args, "preflight")?;
+            print_json(&content_audit::preflight::run(&path)?)
+        }
         "audit" => {
             let path = required_path(&mut args, "audit requires <game-directory>")?;
             ensure_no_args(args, "audit")?;

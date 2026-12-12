@@ -9,7 +9,7 @@ use cs2_script::{ExpressionState, FesEvent};
 
 use crate::fes_driver::{FesDriverEffect, FesScriptDriver};
 use crate::{LoggingHost, ScriptTextEncoding, fes_media, trim_nul};
-use crate::resource_preload::ResourceStamp;
+use cs2_runtime::ResourceStamp;
 
 #[derive(Default)]
 pub(crate) struct TableCache {

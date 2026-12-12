@@ -61,7 +61,7 @@ pub use native_sequence::{GalleryEntry, NativeSequence};
 pub use resource::{
     ArchiveIndex, ArchiveLayout, ArchiveResourceEntry, ArchiveStatus, BoundedReader,
     ConfigCandidate, ConfigKind, DirectoryFile, MediaResourceReader, ResourceCandidate, ResourceIndex,
-    ResourceLocation, ResourceReader, ScanDiagnostic,
+    ResourceLocation, ResourceReader, ResourceStamp, ScanDiagnostic,
     ScanDiagnosticLevel,
 };
 pub use save::{

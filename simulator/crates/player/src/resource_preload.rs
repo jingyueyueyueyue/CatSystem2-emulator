@@ -1,8 +1,8 @@
 //! Ordinary 434..438's explicit resource queue and cached bytes.
 //! Interactive hosts run explicit reads on the bounded resource workers.
 //! Offline replay completes the batch synchronously at native 436.
-use cs2_runtime::{ResourceCandidate, ResourceIndex, RuntimeError, resource_router::ResourceMode};
-use cs2_runtime::emote::{CpuMotionModel, EmoteArchiveVersion, EmoteResource};
+use cs2_runtime::{ResourceCandidate, ResourceIndex, ResourceStamp, RuntimeError, resource_router::ResourceMode};
+use cs2_runtime::emote::{CpuMotionModel, EmoteResource};
 use cs2_script::{NativeReturn, Result, Vm};
 use cs2_runtime::compatibility_policy::{CompatibilityContext, CompatibilityDiagnostic, CompatibilityMode, OptionalOperation};
 use std::cell::Cell;
@@ -19,7 +19,6 @@ pub(super) use images::WarmFrame;
 #[path = "resource_read_ahead.rs"]
 mod read_ahead;
 pub(super) use read_ahead::AheadRequest;
-pub(crate) use read_ahead::ResourceStamp;
 
 const MAX_LIVE: usize = 256 * 1024 * 1024;
 const MAX_ENTRIES: usize = 1_000_000;
@@ -40,7 +39,7 @@ struct ExplicitRead {
 }
 
 struct ExplicitJob {
-    resources: Arc<ResourceIndex>,
+    reader: Arc<PreloadReader>,
     name: String,
     limit: usize,
     result: Weak<Mutex<ExplicitReadResult>>,
@@ -48,7 +47,7 @@ struct ExplicitJob {
 
 fn read_explicit(job: ExplicitJob) {
     if job.result.strong_count() == 0 { return; }
-    let resource = read_optional(&job.resources, &job.name, job.limit).ok().and_then(|(resource, _)| resource);
+    let resource = job.reader.read(&job.name, job.limit).ok().flatten();
     if let Some(result) = job.result.upgrade() && let Ok(mut slot) = result.lock() {
         *slot = Some(resource);
     }
@@ -103,8 +102,12 @@ impl FesImages {
     }
 
     fn cached(&self, name: &str) -> Option<&PreparedResource> {
+        self.cached_if(name, PreparedResource::is_current)
+    }
+
+    fn cached_if(&self, name: &str, valid: impl Fn(&PreparedResource) -> bool) -> Option<&PreparedResource> {
         let (resource, last_used) = self.ready.iter().find(|(resource, _)|
-            resource.name.eq_ignore_ascii_case(name) && resource.is_current())?;
+            resource.name.eq_ignore_ascii_case(name) && valid(resource))?;
         self.mark_used(last_used);
         Some(resource)
     }
@@ -132,12 +135,18 @@ impl FesImages {
         self.diagnostics.push((request.owner, diagnostic));
     }
 
-    fn service(&mut self, resources: &ResourceIndex, shared_index: &mut Option<Arc<ResourceIndex>>, fast_forward: bool) {
+    fn service(&mut self, resources: &ResourceIndex, reader: &mut Option<Arc<PreloadReader>>,
+        images: &mut images::ImagePredecode, fast_forward: bool) {
         if let Some(read) = &self.active {
             let Some(result) = read.result.try_lock().ok().and_then(|mut slot| slot.take()) else { return; };
             let Some(FesImageRead { request, .. }) = self.active.take() else { return; };
             match result {
-                Ok(Some(resource)) if resource.is_current() && resource.bytes.capacity() <= MAX_FES_IMAGE_BYTES => self.insert(resource),
+                Ok(Some(resource)) if resource.is_current() && resource.bytes.capacity() <= MAX_FES_IMAGE_BYTES => {
+                    if !fast_forward && resource.bytes.capacity() <= self.host_budget.unwrap_or(MAX_FES_IMAGE_BYTES) {
+                        images.submit_shared(&resource.bytes);
+                    }
+                    self.insert(resource);
+                }
                 Ok(_) => self.failure(&request, "resource absent or unavailable within preload budget"),
                 Err(error) => self.failure(&request, &error),
             }
@@ -147,8 +156,7 @@ impl FesImages {
         use crate::resource_workers::{Priority, submit};
         let Some(request) = self.queued.pop_front() else { return; };
         let result = Arc::new(Mutex::new(None));
-        let index = shared_index.get_or_insert_with(|| Arc::new(resources.clone()));
-        let job = (Arc::clone(index), request.name.clone(), limit, Arc::downgrade(&result));
+        let job = (PreloadReader::shared(reader, resources), request.name.clone(), limit, Arc::downgrade(&result));
         if submit(Priority::Explicit, job, read_fes_image).is_ok() {
             self.active = Some(FesImageRead { request, result });
         } else {
@@ -157,12 +165,12 @@ impl FesImages {
     }
 }
 
-fn read_fes_image((resources, name, limit, result): (Arc<ResourceIndex>, String, usize, Weak<Mutex<Option<FesReadResult>>>)) {
+fn read_fes_image((reader, name, limit, result): (Arc<PreloadReader>, String, usize, Weak<Mutex<Option<FesReadResult>>>)) {
     if result.strong_count() == 0 { return; }
     let resource = (|| {
-        let names = resources.category_names(b"image", &name).map_err(|error| error.to_string())?;
+        let names = reader.resources.category_names(b"image", &name).map_err(|error| error.to_string())?;
         for name in names {
-            let (resource, _) = read_optional(&resources, &name, limit).map_err(|error| error.to_string())?;
+            let resource = reader.read(&name, limit).map_err(|error| error.to_string())?;
             if resource.is_some() { return Ok(resource); }
         }
         Ok(None)
@@ -245,7 +253,7 @@ struct ModelJob {
 #[derive(Debug, Clone)]
 struct ModelPreload {
     name: String,
-    version: EmoteArchiveVersion,
+    version: ResourceStamp,
     subscription: ModelSubscription,
     ready: Option<ReadyModel>,
     finished: bool,
@@ -282,7 +290,7 @@ fn decode_preloaded_model(job: ModelJob) {
 }
 
 fn submit_model(
-    priority: Priority, name: &str, version: EmoteArchiveVersion,
+    priority: Priority, name: &str, version: ResourceStamp,
     bytes: &Arc<Vec<u8>>, budget: &Arc<ModelBudget>,
 ) -> Option<ModelPreload> {
     if bytes.len() > MAX_PACKED_MODEL_BYTES || !bytes.starts_with(b"PSZ\0") {
@@ -308,16 +316,73 @@ pub(super) struct SourcedResource {
     pub bytes: Arc<Vec<u8>>,
 }
 
-pub(super) struct PreparedRead {
+#[derive(Debug)]
+pub(super) struct ReadReference {
     source: ResourceCandidate,
-    stamp: read_ahead::ResourceStamp,
+    stamp: ResourceStamp,
     bytes: Weak<Vec<u8>>,
+}
+
+impl ReadReference {
+    fn new(resource: &PreparedResource) -> Self {
+        Self { source: resource.source.clone(), stamp: resource.stamp.clone(), bytes: Arc::downgrade(&resource.bytes) }
+    }
+
+    fn current_bytes(&self, candidate: &ResourceCandidate, stamp: &ResourceStamp) -> Option<Arc<Vec<u8>>> {
+        if candidate != &self.source || stamp != &self.stamp { return None; }
+        self.bytes.upgrade()
+    }
+}
+
+pub(super) enum PreparedRead {
+    Published(ReadReference),
+    Recent(Weak<PreloadReader>),
 }
 
 impl PreparedRead {
     pub(super) fn current_bytes(&self, candidate: &ResourceCandidate, stamp: &ResourceStamp) -> Option<Arc<Vec<u8>>> {
-        if candidate != &self.source || stamp != &self.stamp { return None; }
-        self.bytes.upgrade()
+        match self {
+            Self::Published(entry) => entry.current_bytes(candidate, stamp),
+            Self::Recent(reader) => reader.upgrade()?.lookup(candidate, stamp),
+        }
+    }
+}
+
+// The pool runs one speculative job at a time. Publish a weak reference here
+// before returning to it, so even jobs queued before the next host poll can
+// reuse a completed read. Only the original budgeted owners retain payloads.
+#[derive(Debug)]
+pub(super) struct PreloadReader {
+    resources: ResourceIndex,
+    recent: Mutex<VecDeque<ReadReference>>,
+}
+
+impl PreloadReader {
+    fn shared(reader: &mut Option<Arc<Self>>, resources: &ResourceIndex) -> Arc<Self> {
+        if reader.as_ref().is_some_and(|old| !resources.shares_routing_with(&old.resources)) {
+            *reader = None;
+        }
+        Arc::clone(reader.get_or_insert_with(|| Arc::new(Self {
+            resources: resources.clone(), recent: Mutex::default(),
+        })))
+    }
+
+    fn read(&self, name: &str, limit: usize) -> Result<Option<PreparedResource>> {
+        read_optional_reusing(&self.resources, name, limit, Some(self))
+    }
+
+    fn lookup(&self, candidate: &ResourceCandidate, stamp: &ResourceStamp) -> Option<Arc<Vec<u8>>> {
+        let recent = self.recent.try_lock().ok()?;
+        recent.iter().rev().find_map(|entry| entry.current_bytes(candidate, stamp))
+    }
+
+    fn remember(&self, resource: &PreparedResource) {
+        const MAX_RECENT: usize = MAX_FES_IMAGES + 2 * read_ahead::MAX_AHEAD;
+        let Ok(mut recent) = self.recent.try_lock() else { return; };
+        if recent.back().is_some_and(|last| last.bytes.as_ptr() == Arc::as_ptr(&resource.bytes)) { return; }
+        recent.retain(|entry| entry.bytes.strong_count() != 0 && entry.source != resource.source);
+        if recent.len() >= MAX_RECENT { recent.pop_front(); }
+        recent.push_back(ReadReference::new(resource));
     }
 }
 
@@ -325,8 +390,8 @@ impl PreparedRead {
 struct PreparedResource {
     resource: SourcedResource,
     name: String,
-    stamp: read_ahead::ResourceStamp,
-    version: Option<EmoteArchiveVersion>,
+    stamp: ResourceStamp,
+    is_model: bool,
 }
 impl std::ops::Deref for PreparedResource {
     type Target = SourcedResource;
@@ -334,7 +399,20 @@ impl std::ops::Deref for PreparedResource {
 }
 impl PreparedResource {
     pub(super) fn is_current(&self) -> bool {
-        read_ahead::ResourceStamp::observe(&self.source).as_ref() == Some(&self.stamp)
+        ResourceStamp::observe(&self.source).as_ref() == Some(&self.stamp)
+    }
+
+    fn warm_explicit(
+        &self, images: &mut images::ImagePredecode, models: &mut VecDeque<ModelPreload>,
+        budget: &Arc<ModelBudget>,
+    ) {
+        images.submit_shared(&self.bytes);
+        if self.is_model && !models.iter().any(|model| model.version == self.stamp)
+            && let Some(model) = submit_model(Priority::Explicit, &self.name, self.stamp.clone(), &self.bytes, budget)
+        {
+            if models.len() >= MAX_MODELS { models.pop_front(); }
+            models.push_back(model);
+        }
     }
 }
 
@@ -354,7 +432,7 @@ pub(super) struct ResourcePreloads {
     async_enabled: bool,
     explicit_active: bool,
     explicit: Option<ExplicitRead>,
-    explicit_index: Option<Arc<ResourceIndex>>,
+    reader: Option<Arc<PreloadReader>>,
     fes_images: FesImages,
     enabled: Option<bool>,
     requests: Vec<Request>,
@@ -400,7 +478,7 @@ impl ResourcePreloads {
         }
         if self.fes_images.queued.len() >= MAX_FES_IMAGES { self.fes_images.queued.pop_front(); }
         self.fes_images.queued.push_back(request);
-        self.fes_images.service(resources, &mut self.explicit_index, self.fast_forward);
+        self.fes_images.service(resources, &mut self.reader, &mut self.images, self.fast_forward);
         true
     }
 
@@ -419,14 +497,7 @@ impl ResourcePreloads {
                     && resource.bytes.capacity() <= MAX_LIVE.saturating_sub(self.bytes));
                 if let Some(resource) = &resource {
                     self.bytes += resource.bytes.capacity();
-                    self.images.submit_shared(&resource.bytes);
-                    if let Some(version) = resource.version.clone()
-                        && !self.models.iter().any(|model| model.version == version)
-                        && let Some(model) = submit_model(Priority::Explicit, &request.name, version, &resource.bytes, &self.model_budget)
-                    {
-                        if self.models.len() >= MAX_MODELS { self.models.pop_front(); }
-                        self.models.push_back(model);
-                    }
+                    resource.warm_explicit(&mut self.images, &mut self.models, &self.model_budget);
                 }
                 request.resource = resource;
                 request.attempted = true;
@@ -441,9 +512,8 @@ impl ResourcePreloads {
             return;
         };
         let result = Arc::new(Mutex::new(None));
-        let index = self.explicit_index.get_or_insert_with(|| Arc::new(resources.clone()));
         let job = ExplicitJob {
-            resources: Arc::clone(index),
+            reader: PreloadReader::shared(&mut self.reader, resources),
             name: request.name.clone(),
             limit: self.host_explicit_budget.unwrap_or(MAX_LIVE).saturating_sub(self.bytes),
             result: Arc::downgrade(&result),
@@ -462,14 +532,35 @@ impl ResourcePreloads {
         self.cached_with_source(name).map(|resource| resource.bytes.as_slice())
     }
 
-    pub(super) fn cached_with_source(&self, name: &str) -> Option<&SourcedResource> {
+    /// Only a completed 435/436 request binds a virtual name to its source until 434.
+    pub(super) fn explicit_with_source(&self, name: &str) -> Option<&SourcedResource> {
         self.requests.iter().find(|request| request.name.eq_ignore_ascii_case(name))
             .and_then(|request| request.resource.as_ref()).filter(|resource| resource.is_current())
-            .or_else(|| self.fes_images.cached(name))
-            .or_else(|| self.ahead.cached(name)).map(|resource| &resource.resource)
+            .map(|resource| &resource.resource)
     }
 
-    pub(super) fn packed_model(&self, source: &ResourceCandidate, version: &EmoteArchiveVersion) -> Option<Arc<Vec<u8>>> {
+    pub(super) fn speculative_with_source(&self, name: &str) -> Option<&SourcedResource> {
+        self.fes_images.cached(name).or_else(|| self.ahead.cached(name))
+            .map(|resource| &resource.resource)
+    }
+
+    pub(super) fn speculative_for_open(
+        &self, name: &str, candidate: &ResourceCandidate, metadata: &std::fs::Metadata,
+    ) -> Option<&SourcedResource> {
+        let valid = |resource: &PreparedResource| {
+            &resource.source == candidate
+                && ResourceStamp::observe_metadata(candidate, metadata).as_ref() == Some(&resource.stamp)
+        };
+        self.fes_images.cached_if(name, valid)
+            .or_else(|| self.ahead.resources().find(|r| r.name.eq_ignore_ascii_case(name) && valid(r)))
+            .map(|resource| &resource.resource)
+    }
+
+    pub(super) fn cached_with_source(&self, name: &str) -> Option<&SourcedResource> {
+        self.explicit_with_source(name).or_else(|| self.speculative_with_source(name))
+    }
+
+    pub(super) fn packed_model(&self, source: &ResourceCandidate, version: &ResourceStamp) -> Option<Arc<Vec<u8>>> {
         self.requests.iter().filter_map(|request| request.resource.as_ref())
             .chain(self.ahead.resources())
             .find(|resource| &resource.source == source && &resource.stamp == version)
@@ -477,7 +568,7 @@ impl ResourcePreloads {
     }
 
     #[cfg(test)]
-    fn enqueue_model(&mut self, name: &str, version: EmoteArchiveVersion, bytes: &Arc<Vec<u8>>) {
+    fn enqueue_model(&mut self, name: &str, version: ResourceStamp, bytes: &Arc<Vec<u8>>) {
         if self.models.iter().any(|model| model.version == version) { return; }
         if let Some(model) = submit_model(Priority::Prefetch, name, version, bytes, &self.model_budget) {
             if self.models.len() >= MAX_MODELS { self.models.pop_front(); }
@@ -512,7 +603,7 @@ impl ResourcePreloads {
         None
     }
 
-    pub(super) fn subscribe_model(&self, version: &EmoteArchiveVersion) -> Option<ModelSubscription> {
+    pub(super) fn subscribe_model(&self, version: &ResourceStamp) -> Option<ModelSubscription> {
         let model = self.models.iter().find(|model| &model.version == version)?;
         model.subscription.promotion.demand();
         Some(model.subscription.clone())
@@ -521,20 +612,22 @@ impl ResourcePreloads {
     pub(super) fn update_prefetch(&mut self, resources: &ResourceIndex,
         requests: &[AheadRequest], boundaries: &[&'static str]) {
         self.service_explicit(resources);
-        self.fes_images.service(resources, &mut self.explicit_index, self.fast_forward);
-        self.ahead.update_requests(resources, requests);
+        self.fes_images.service(resources, &mut self.reader, &mut self.images, self.fast_forward);
+        self.ahead.update_requests(resources, requests, &mut self.reader);
         self.poll_models();
+        // A model held by the current window needs no additional explicit
+        // owner. Checking that owner can involve a long queue and a stat.
         self.models.retain(|model|
-            self.requests.iter().filter_map(|r| r.resource.as_ref()).any(|resource|
-                resource.version.as_ref() == Some(&model.version) && resource.is_current())
-            || self.ahead.resources().any(|resource| resource.version.as_ref() == Some(&model.version)));
+            self.ahead.resources().any(|resource| resource.is_model && resource.stamp == model.version)
+            || self.requests.iter().filter_map(|r| r.resource.as_ref()).any(|resource|
+                resource.is_model && resource.stamp == model.version && resource.is_current()));
         // Each source version generates one warm event. Never compare/copy HG3
         // sources again just because another logical frame elapsed.
         for resource in self.ahead.newly_ready().take(2) {
             self.images.submit_shared(&resource.bytes);
-            if let Some(version) = resource.version.clone() {
-                if self.models.len() >= MAX_MODELS || self.models.iter().any(|model| model.version == version) { continue; }
-                if let Some(model) = submit_model(Priority::Ahead, &resource.name, version, &resource.bytes, &self.model_budget) {
+            if resource.is_model {
+                if self.models.len() >= MAX_MODELS || self.models.iter().any(|model| model.version == resource.stamp) { continue; }
+                if let Some(model) = submit_model(Priority::Ahead, &resource.name, resource.stamp.clone(), &resource.bytes, &self.model_budget) {
                     self.models.push_back(model);
                 } else if self.diagnostics_remaining < 64 {
                     self.diagnostics_remaining += 1;
@@ -542,6 +635,7 @@ impl ResourcePreloads {
                 }
             }
         }
+        if self.diagnostics_remaining >= 64 { return; }
         let stats = self.ahead.stats();
         let current = (stats.0, stats.1, stats.2, self.models.len(), self.model_budget.0.load(Ordering::Acquire));
         if current != self.previous_stats && self.diagnostics_remaining < 64 {
@@ -573,13 +667,12 @@ impl ResourcePreloads {
     }
 
     pub(super) fn image_ahead_snapshot(&self) -> Vec<PreparedRead> {
-        self.requests.iter().filter_map(|request| request.resource.as_ref()).take(20)
+        self.requests.iter().filter_map(|request| request.resource.as_ref()).take(read_ahead::MAX_AHEAD)
             .chain(self.fes_images.ready.iter().map(|(resource, _)| resource))
-            .chain(self.ahead.resources()).map(|resource| PreparedRead {
-            source: resource.source.clone(),
-            stamp: resource.stamp.clone(),
-            bytes: Arc::downgrade(&resource.bytes),
-        }).collect()
+            .chain(self.ahead.resources()).map(|resource| PreparedRead::Published(ReadReference::new(resource)))
+            // A read can finish between demand submission and execution.
+            .chain(self.reader.as_ref().map(|reader| PreparedRead::Recent(Arc::downgrade(reader))))
+            .collect()
     }
 
     pub(super) fn take_predecoded_image(&mut self, bytes: &[u8], id: u32) -> Option<cs2_renderer::RgbaFrame> {
@@ -661,24 +754,16 @@ impl ResourcePreloads {
                             continue;
                         }
                         let remaining = self.host_explicit_budget.unwrap_or(MAX_LIVE).saturating_sub(self.bytes);
-                        let (resource, version) = if let Some(prepared) = self.ahead.cached(&request.name) {
-                            if prepared.bytes.capacity() <= remaining {
-                                (Some(prepared.clone()), prepared.version.clone())
-                            } else { (None,None) }
-                        } else { read_optional(resources, &request.name, remaining)? };
-                        let total = self.bytes + resource.as_ref().map_or(0, |resource| resource.bytes.capacity());
+                        // A surviving read-ahead entry can belong to an earlier route.
+                        // Bind 436 to the current candidate and reuse only matching bytes.
+                        let resource = read_optional_reusing(resources, &request.name, remaining, self.reader.as_deref())?
+                            .filter(|resource| resource.bytes.capacity() <= remaining);
                         if let Some(resource) = &resource {
-                            self.images.submit_shared(&resource.bytes);
-                            if let Some(version) = version
-                                && !self.models.iter().any(|model| model.version == version)
-                                && let Some(model) = submit_model(Priority::Explicit, &request.name, version, &resource.bytes, &self.model_budget) {
-                                if self.models.len() >= MAX_MODELS { self.models.pop_front(); }
-                                self.models.push_back(model);
-                            }
+                            self.bytes += resource.bytes.capacity();
+                            resource.warm_explicit(&mut self.images, &mut self.models, &self.model_budget);
                         }
                         request.resource = resource;
                         request.attempted = true;
-                        self.bytes = total;
                         self.completed_through = request.priority;
                     }
                     self.completed_through = i32::MAX;
@@ -745,27 +830,41 @@ fn formatted(vm: &Vm, address: u32) -> Result<Vec<u8>> {
     Ok(bytes.to_vec())
 }
 
+#[cfg(test)]
 fn read_optional(
     resources: &ResourceIndex, name: &str, remaining: usize,
-) -> Result<(Option<PreparedResource>, Option<EmoteArchiveVersion>)> {
-    let Some(((candidate, stamp), bytes)) = resources.read_mode_bounded_observed(
-        name, ResourceMode::LooseFirst, remaining, |candidate, metadata| {
-            ResourceStamp::observe_metadata(candidate, metadata).map(|stamp| (candidate.clone(), stamp))
-        },
-    )
-        .map_err(|_| native_state_error("native 436 resource routing failed"))? else { return Ok((None, None)); };
+) -> Result<Option<PreparedResource>> {
+    read_optional_reusing(resources, name, remaining, None)
+}
+
+fn read_optional_reusing(
+    resources: &ResourceIndex, name: &str, remaining: usize, reader: Option<&PreloadReader>,
+) -> Result<Option<PreparedResource>> {
+    let selected = resources.with_open_resource(name, ResourceMode::LooseFirst, |candidate, metadata, read| {
+        let stamp = ResourceStamp::observe_metadata(candidate, metadata)?;
+        let cached = reader.and_then(|reader| reader.lookup(candidate, &stamp))
+            .filter(|bytes| bytes.capacity() <= remaining && bytes.len() as u64 == stamp.payload_size());
+        let bytes = match cached {
+            Some(bytes) => Ok(Some(bytes)),
+            None => read(remaining).map(|bytes| bytes.map(Arc::new)),
+        };
+        Some((candidate.clone(), stamp, bytes))
+    }).map_err(|_| native_state_error("native 436 resource routing failed"))?;
+    let Some((candidate, stamp, bytes)) = selected.flatten() else { return Ok(None); };
     match bytes {
-        Ok(bytes) => {
-            if ResourceStamp::observe(&candidate).as_ref() != Some(&stamp) { return Ok((None, None)); }
-            let version = name.rsplit_once('.').filter(|(_, ext)| ext.eq_ignore_ascii_case("psz"))
-                .map(|_| stamp.clone());
-            Ok((bytes.map(|bytes| PreparedResource { resource: SourcedResource { source: candidate, bytes: Arc::new(bytes) }, name: name.into(), stamp,
-                version: version.clone() }), version))
+        Ok(Some(bytes)) => {
+            if ResourceStamp::observe(&candidate).as_ref() != Some(&stamp) { return Ok(None); }
+            let resource = PreparedResource {
+                resource: SourcedResource { source: candidate, bytes }, name: name.into(), stamp,
+                is_model: name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("psz")),
+            };
+            if let Some(reader) = reader { reader.remember(&resource); }
+            Ok(Some(resource))
         }
-        Err(RuntimeError::ResourceNotFound(_)) => Ok((None, None)),
+        Ok(None) | Err(RuntimeError::ResourceNotFound(_)) => Ok(None),
         Err(RuntimeError::Io { source, .. }) if matches!(source.kind(),
             std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
-        ) => Ok((None, None)),
+        ) => Ok(None),
         Err(_) => Err(native_state_error("native 436 resource read failed")),
     }
 }
@@ -773,6 +872,117 @@ fn read_optional(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_reads_recheck_routing_file_version_and_each_budget() -> anyhow::Result<()> {
+        use cs2_runtime::resource_router::{ResourceRouter, ResourceSlot};
+        let scratch = crate::tests::TempDir::new();
+        for directory in ["first", "second"] {
+            std::fs::create_dir(scratch.0.join(directory))?;
+            std::fs::write(scratch.0.join(directory).join("bg.hg3"), directory.as_bytes())?;
+        }
+        let router = |directory: &str| {
+            let mut router = ResourceRouter::default();
+            router.slots[0] = ResourceSlot {
+                prefix: "image".encode_utf16().collect(),
+                loose_directory: directory.encode_utf16().collect(),
+                loose_enabled: true, archive: None,
+            };
+            router
+        };
+        let mut resources = ResourceIndex::scan(&scratch.0)?;
+        resources.set_resource_router(router("first"))?;
+        let mut worker = None;
+        let first_index = resources.shared_snapshot(&mut worker);
+        assert!(Arc::ptr_eq(&first_index, &resources.shared_snapshot(&mut worker)));
+        let mut shared = None;
+        let reader = PreloadReader::shared(&mut shared, &resources);
+        let first = reader.read("image/bg.hg3", 5)?.unwrap();
+        assert!(reader.read("image/bg.hg3", 4)?.is_none());
+        let repeated = reader.read("image/bg.hg3", 5)?.unwrap();
+        assert!(Arc::ptr_eq(&first.bytes, &repeated.bytes));
+        let weak = Arc::downgrade(&first.bytes);
+        drop(repeated);
+        drop(first);
+        assert!(weak.upgrade().is_none(), "the reuse index must not pin encoded bytes");
+
+        let original = reader.read("image/bg.hg3", 16)?.unwrap();
+        let mut player = crate::HeadlessPlayer::open_with_save_root(&scratch.0, scratch.0.join("profile"))?;
+        player.scan.resources = resources.clone();
+        player.with_host(|host| {
+            let name = "image/bg.hg3";
+            let window = [AheadRequest::Named(name.into())];
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while host.data_services.ordinary.cached_resource_with_source(name).is_none() {
+                host.data_services.ordinary.update_prefetch(host.resources, &window, &[]);
+                anyhow::ensure!(std::time::Instant::now() < deadline, "read-ahead stalled");
+                std::thread::yield_now();
+            }
+            let (_, bytes) = host.read_shared_image_asset(name, false)?.unwrap();
+            let prior = host.data_services.ordinary.cached_resource_with_source(name).unwrap();
+            assert!(Arc::ptr_eq(&bytes, &prior.bytes));
+            Ok(())
+        })?;
+        player.scan.resources.set_resource_router(router("second"))?;
+        player.with_host(|host| {
+            let (_, bytes) = host.read_shared_image_asset("image/bg.hg3", false)?.unwrap();
+            assert_eq!(bytes.as_slice(), b"second");
+            assert_eq!(original.bytes.as_slice(), b"first");
+            Ok(())
+        })?;
+        std::fs::write(scratch.0.join("first/bg.hg3"), b"changed")?;
+        let changed = reader.read("image/bg.hg3", 16)?.unwrap();
+        assert!(!Arc::ptr_eq(&original.bytes, &changed.bytes));
+        assert_eq!(changed.bytes.as_slice(), b"changed");
+        resources.set_resource_router(router("second"))?;
+        let next_index = resources.shared_snapshot(&mut worker);
+        assert!(!Arc::ptr_eq(&first_index, &next_index));
+        assert_eq!(first_index.read("image/bg.hg3")?, b"changed");
+        assert_eq!(next_index.read("image/bg.hg3")?, b"second");
+        assert!(!ResourceIndex::scan(&scratch.0)?.shares_routing_with(&resources));
+        let rerouted = PreloadReader::shared(&mut shared, &resources).read("image/bg.hg3", 16)?.unwrap();
+        assert_eq!(rerouted.bytes.as_slice(), b"second");
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_async_read_reuses_ahead_bytes_and_accounts_for_them() -> anyhow::Result<()> {
+        let scratch = crate::tests::TempDir::new();
+        std::fs::write(scratch.0.join("bg.hg3"), b"prepared background")?;
+        let resources = ResourceIndex::scan(&scratch.0)?;
+        let mut preloads = ResourcePreloads { enabled: Some(true), ..Default::default() };
+        preloads.enable_async();
+        let window = [AheadRequest::Named("bg.hg3".into())];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        preloads.update_prefetch(&resources, &window, &[]);
+        let early_snapshot = preloads.image_ahead_snapshot();
+        let ahead = loop {
+            preloads.update_prefetch(&resources, &window, &[]);
+            if let Some(resource) = preloads.ahead.cached("bg.hg3") {
+                let late = early_snapshot.iter().find_map(|read| read.current_bytes(&resource.source, &resource.stamp)).unwrap();
+                assert!(Arc::ptr_eq(&late, &resource.bytes));
+                break Arc::clone(&resource.bytes);
+            }
+            assert!(std::time::Instant::now() < deadline, "read-ahead did not complete");
+            std::thread::yield_now();
+        };
+        preloads.requests.push(Request { name: "bg.hg3".into(), priority: 1, age: 1, attempted: false,
+            scheduled: false, resource: None });
+        let vm = Vm::new();
+        preloads.call(436, &[], &vm, &resources)?;
+        while preloads.call(437, &1u32.to_le_bytes(), &vm, &resources)? != NativeReturn::Value(1) {
+            assert!(std::time::Instant::now() < deadline, "explicit read did not complete");
+            std::thread::yield_now();
+        }
+        preloads.update_prefetch(&resources, &[], &[]);
+        let explicit = preloads.requests[0].resource.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&explicit.bytes, &ahead));
+        assert_eq!(preloads.bytes, ahead.capacity());
+        preloads.call(434, &[], &vm, &resources)?;
+        assert_eq!(preloads.bytes, 0);
+        assert!(preloads.cached("bg.hg3").is_none());
+        Ok(())
+    }
 
     #[test]
     fn fes_preload_publishes_encoded_bytes_and_rejects_replaced_sources() -> anyhow::Result<()> {
@@ -795,7 +1005,7 @@ mod tests {
         assert_eq!(preloads.cached("image.int/bg.hg3"), Some(b"prepared background".as_slice()));
         preloads.set_host_budgets(0, 0, 0, 0, 0);
         assert!(preloads.cached("image.int/bg.hg3").is_none());
-        let (demand, _) = read_optional(&resources, "image.int/bg.hg3", 128)?;
+        let demand = read_optional(&resources, "image.int/bg.hg3", 128)?;
         assert_eq!(demand.as_ref().map(|resource| resource.bytes.as_slice()), Some(b"prepared background".as_slice()));
         std::fs::write(&image, b"changed")?;
         assert!(demand.is_some_and(|resource| !resource.is_current()));
@@ -844,7 +1054,7 @@ mod tests {
             let source = ResourceCandidate { name: format!("model{i}.psz"), size: 16, priority: 0,
                 location: cs2_runtime::ResourceLocation::Archive { path: root.clone(), offset: i * 16,
                     size: 16, name_seed: None, payload_key: None } };
-            cache.enqueue_model(&source.name, EmoteArchiveVersion::observe(&source).unwrap(), &bytes);
+            cache.enqueue_model(&source.name, ResourceStamp::observe(&source).unwrap(), &bytes);
         }
         assert_eq!(cache.models.len(), 2, "preparing one model must not discard the next model");
         std::fs::remove_file(root).unwrap();
@@ -889,7 +1099,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("resource.bin"), b"old").unwrap();
         let resources = ResourceIndex::scan(&root).unwrap();
-        let resource = read_optional(&resources, "resource.bin", 100).unwrap().0;
+        let resource = read_optional(&resources, "resource.bin", 100).unwrap();
         let mut cache = ResourcePreloads::default();
         cache.requests.push(Request { name: "resource.bin".into(), priority: 0, age: 0,
             attempted: true, scheduled: false, resource });
@@ -906,7 +1116,7 @@ mod tests {
         let resources = ResourceIndex::scan_with_name_seed(root, Some(0x0F6BB0AE))?;
         let name = "ca01_l_body_1.psz";
         let candidate = resources.resolve_mode_candidate(&format!("psz.int/{name}"), ResourceMode::LooseFirst)?.unwrap();
-        let version = EmoteArchiveVersion::observe(candidate).unwrap();
+        let version = ResourceStamp::observe(candidate).unwrap();
         let packed = Arc::new(resources.read_candidate(candidate)?);
         let mut preloads = ResourcePreloads::default();
         preloads.enqueue_model(name, version.clone(), &packed);
@@ -936,10 +1146,49 @@ mod tests {
         let resources = ResourceIndex::scan(&root).unwrap();
         std::fs::write(root.join("resource.bin"), b"grown").unwrap();
 
-        assert!(read_optional(&resources, "resource.bin", 4).unwrap().0.is_none());
-        assert!(read_optional(&resources, "missing.bin", 5).unwrap().0.is_none());
-        assert_eq!(read_optional(&resources, "resource.bin", 5).unwrap().0.unwrap().bytes.as_slice(), b"grown");
+        assert!(read_optional(&resources, "resource.bin", 4).unwrap().is_none());
+        assert!(read_optional(&resources, "missing.bin", 5).unwrap().is_none());
+        assert_eq!(read_optional(&resources, "resource.bin", 5).unwrap().unwrap().bytes.as_slice(), b"grown");
         assert_eq!(resources.read("resource.bin").unwrap(), b"grown");
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "offline measurement of repeated FES reads, without image decoding"]
+fn benchmark_repeated_fes_preload() -> anyhow::Result<()> {
+    let scratch = crate::tests::TempDir::new();
+    std::fs::create_dir(scratch.0.join("image"))?;
+    std::fs::write(scratch.0.join("startup.xml"), br#"<?xml version="1.0" encoding="UTF-8"?>
+        <document><INT><int00><name>image</name><int>image.int</int><ext>hg3</ext>
+        <dir>image</dir></int00></INT></document>"#)?;
+    const SIZE: usize = 4 * 1024 * 1024;
+    std::fs::write(scratch.0.join("image/bg.hg3"), vec![0x79; SIZE])?;
+    let resources = ResourceIndex::scan(&scratch.0)?;
+    let mut preloads = ResourcePreloads::default();
+    preloads.enable_async();
+    preloads.set_host_budgets(0, MAX_FES_IMAGE_BYTES, 0, 0, 0);
+    let mut previous = Weak::new();
+    for sample in 0..34 {
+        let started = std::time::Instant::now();
+        assert!(preloads.preload_fes_image(FesPreloadRequest {
+            name: "bg".into(), owner: 1, offset: sample, mode: CompatibilityMode::Tolerant,
+        }, &resources));
+        while preloads.fes_images.active.is_some() || !preloads.fes_images.queued.is_empty() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+            preloads.update_prefetch(&resources, &[], &[]);
+            std::thread::yield_now();
+        }
+        let elapsed = started.elapsed().as_micros();
+        assert!(preloads.drain_fes_preload_diagnostics().is_empty());
+        let current = &preloads.fes_images.cached("image.int/bg.hg3").unwrap().bytes;
+        assert_eq!(current.len(), SIZE);
+        let reused = previous.ptr_eq(&Arc::downgrade(current));
+        if sample >= 2 {
+            println!("fes_read sample={sample} us={elapsed} reused={reused} bytes={SIZE}");
+        }
+        previous = Arc::downgrade(current);
+    }
+    Ok(())
 }

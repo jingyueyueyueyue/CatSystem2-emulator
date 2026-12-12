@@ -67,6 +67,7 @@ struct FaceEntry {
 struct Entry {
     bytes: Weak<Vec<u8>>,
     faces: BTreeMap<u32, FaceEntry>,
+    loading: Arc<Mutex<()>>,
 }
 
 #[derive(Default)]
@@ -82,18 +83,34 @@ fn registry() -> &'static Mutex<Registry> {
 fn cached_bytes<E>(version: FontVersion, read: impl FnOnce() -> std::result::Result<Vec<u8>, E>)
     -> std::result::Result<Arc<Vec<u8>>, E>
 {
-    // Reads are single-flight across the two text backends and concurrent game
-    // opens. Face compilation uses its own per-face OnceLock outside this lock.
-    let mut registry = registry().lock().unwrap_or_else(|error| error.into_inner());
-    if let Some(bytes) = registry.sources.get(&version).and_then(|entry| entry.bytes.upgrade()) {
-        return Ok(bytes);
+    // Serialize reads of one version only. A reader or waiter keeps its gate
+    // alive while unrelated fonts and face-cache hits can still make progress.
+    let loading = {
+        let mut registry = registry().lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(bytes) = registry.sources.get(&version).and_then(|entry| entry.bytes.upgrade()) {
+            return Ok(bytes);
+        }
+        registry.sources.retain(|_, entry| {
+            entry.bytes.strong_count() != 0 || Arc::strong_count(&entry.loading) > 1
+        });
+        if registry.sources.len() >= MAX_SOURCES && !registry.sources.contains_key(&version) {
+            drop(registry);
+            return read().map(Arc::new);
+        }
+        registry.sources.entry(version.clone()).or_default().loading.clone()
+    };
+    let _reader = loading.lock().unwrap_or_else(|error| error.into_inner());
+    {
+        let registry = registry().lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(bytes) = registry.sources.get(&version).and_then(|entry| entry.bytes.upgrade()) {
+            return Ok(bytes);
+        }
     }
-    registry.sources.retain(|_, entry| entry.bytes.strong_count() != 0);
     let bytes = Arc::new(read()?);
-    // No strong byte cache and at most 256 small identity records. An unusually
-    // large active font set still loads correctly without growing the registry.
-    if registry.sources.len() < MAX_SOURCES {
-        registry.sources.insert(version, Entry { bytes: Arc::downgrade(&bytes), ..Entry::default() });
+    let mut registry = registry().lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(entry) = registry.sources.get_mut(&version) {
+        entry.bytes = Arc::downgrade(&bytes);
+        entry.faces.clear();
     }
     Ok(bytes)
 }
@@ -208,6 +225,28 @@ mod tests {
     }
     impl Drop for Fixture {
         fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
+    }
+
+    #[test]
+    fn concurrent_font_reads_share_one_version_and_retry_failures() {
+        let fixture = Fixture::new();
+        let version = FontVersion::file(&fixture.0).unwrap();
+        assert!(cached_bytes(version.clone(), || Err(())).is_err());
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let start = std::sync::Barrier::new(2);
+        let load = || {
+            start.wait();
+            cached_bytes(version.clone(), || {
+                reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                std::fs::read(&fixture.0)
+            }).unwrap()
+        };
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(load);
+            let other = load();
+            assert!(Arc::ptr_eq(&other, &worker.join().unwrap()));
+        });
+        assert_eq!(reads.into_inner(), 1);
     }
 
     #[test]

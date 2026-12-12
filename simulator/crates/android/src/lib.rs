@@ -6,7 +6,7 @@ use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, Weak, atomic::{AtomicU64, Ordering}};
 use std::time::Instant;
-use cs2_player_core::{HeadlessPlayer, HostFrameTiming, HostPerfDetails, HostPresentationFrame};
+use cs2_player_core::{HeadlessPlayer, HostFrameTiming, HostImageImportRequest, HostPerfDetails, HostPresentationFrame};
 use cs2_runtime::{InputEvent, InputKey};
 use cs2_runtime::message_object::MessageTextInputEvent;
 use cs2_runtime::resource_router::GameLanguage;
@@ -42,6 +42,7 @@ struct Sessions {
     tweet: Vec<u8>,
     dialog: Vec<u8>,
     window_ui: Vec<u8>,
+    image_import_ui: BTreeMap<u64, HostImageImportRequest>,
     frame_retries: BTreeMap<u64, FrameRetries>,
 }
 
@@ -441,6 +442,7 @@ unsafe fn open_game(game: *const c_char, saves: *const c_char, story: i32, langu
             .map_err(|error| format!("Open game: {error:#}"))?;
         player.disable_script_evidence_capture();
         player.enable_host_window_requests();
+        player.enable_host_image_import();
         player.initialize_general_window_host(1).map_err(|error| format!("Window configuration: {error:#}"))?;
         // Java schedules completed logical ticks at 60 Hz; budget retries
         // continue the same tick and do not count as another input update.
@@ -519,6 +521,8 @@ pub extern "C" fn cs2_android_close(id: u64) -> i32 {
     call(-1, |sessions| {
         let mut player = sessions.players.remove(&id).ok_or("Android session is absent")?;
         sessions.mailboxes.remove(&id);
+        sessions.image_import_ui.remove(&id);
+        player.cancel_host_image_imports();
         player.cancel_host_tweet_requests();
         let saved = player.persist_host_configuration();
         sessions.frame_retries.remove(&id);
@@ -1098,13 +1102,22 @@ pub unsafe extern "C" fn cs2_android_general_window_caption(
     })
 }
 
-/// 0=no command, 1=toggle fullscreen, 2=minimize, -1=session failure.
+/// Original window commands have priority. Image UI uses the same poll and
+/// payload slots only when the ordinary window queue has no command.
 #[unsafe(no_mangle)]
 pub extern "C" fn cs2_android_take_window_request(id: u64) -> i32 {
     call(-1, |sessions| {
         let player = sessions.players.get_mut(&id).ok_or("Android session is absent")?;
         Ok(match player.take_host_window_request() {
-            None => 0,
+            None => {
+                let Some(request) = player.take_host_image_import_request() else { return Ok(0); };
+                let kind = match &request {
+                    HostImageImportRequest::Select { .. } => 8,
+                    HostImageImportRequest::ConfirmOverwrite { .. } => 9,
+                };
+                sessions.image_import_ui.insert(id, request);
+                kind
+            }
             Some(cs2_player_core::HostWindowRequest::ToggleFullscreen) => 1,
             Some(cs2_player_core::HostWindowRequest::Minimize) => 2,
             Some(cs2_player_core::HostWindowRequest::Settings) => 3,
@@ -1147,9 +1160,74 @@ pub unsafe extern "C" fn cs2_android_window_ui(
         if output.is_null() || length.is_null() { return Err("Window UI output is null".into()); }
         unsafe { *output = std::ptr::null(); *length = 0; }
         let player = sessions.players.get_mut(&id).ok_or("Android session is absent")?;
-        sessions.window_ui = player.host_window_ui_payload().map_err(|error| format!("Window UI: {error:#}"))?;
+        if let Some(request) = sessions.image_import_ui.remove(&id) {
+            let bytes = &mut sessions.window_ui;
+            bytes.clear();
+            match request {
+                HostImageImportRequest::Select { id, .. } => {
+                    append_message_bytes(bytes, &8u32.to_le_bytes())?;
+                    append_message_bytes(bytes, &id.to_le_bytes())?;
+                }
+                HostImageImportRequest::ConfirmOverwrite { id, destination } => {
+                    let name = destination.file_name().and_then(|part| part.to_str())
+                        .ok_or("Image import has no display name")?;
+                    append_message_bytes(bytes, &9u32.to_le_bytes())?;
+                    append_message_bytes(bytes, &id.to_le_bytes())?;
+                    append_message_bytes(bytes, &(name.len() as u32).to_le_bytes())?;
+                    append_message_bytes(bytes, name.as_bytes())?;
+                }
+            }
+        } else {
+            sessions.window_ui = player.host_window_ui_payload().map_err(|error| format!("Window UI: {error:#}"))?;
+        }
         unsafe { *output = sessions.window_ui.as_ptr(); *length = sessions.window_ui.len(); }
         Ok(1)
+    })
+}
+
+/// The Java owner keeps the read-only descriptor alive for this call. Only
+/// the duplicate is retained across JNI and handed to the image copy worker.
+#[cfg(unix)]
+fn duplicate_image_file(fd: i32) -> Result<std::fs::File, String> {
+    use std::os::fd::BorrowedFd;
+    if fd < 0 { return Err("Invalid image descriptor".into()); }
+    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+    borrowed.try_clone_to_owned().map(std::fs::File::from).map_err(|error| error.to_string())
+}
+
+#[cfg(not(unix))]
+fn duplicate_image_file(_: i32) -> Result<std::fs::File, String> {
+    Err("Document descriptors require a Unix host".into())
+}
+
+/// # Safety
+/// For a selection, `name` spans `length` readable UTF-8 bytes and `fd`
+/// remains a valid read-only document descriptor until return.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs2_android_image_import_result(
+    id: u64, request: u64, action: i32, fd: i32, name: *const u8, length: usize,
+) -> i32 {
+    call(-1, |sessions| {
+        let Some(player) = sessions.players.get_mut(&id) else { return Ok(0); };
+        let accepted = match action {
+            0 => player.complete_host_image_import_selection(request, Ok(None)),
+            1 => {
+                let display = if !name.is_null() && (1..=1024).contains(&length) {
+                    std::str::from_utf8(unsafe { std::slice::from_raw_parts(name, length) }).ok()
+                } else { None };
+                match display.ok_or_else(|| "Invalid image display name".to_owned())
+                    .and_then(|name| duplicate_image_file(fd).map(|file| (name.to_owned(), file)))
+                {
+                    Ok((name, file)) => player.complete_host_image_import_document(request, name, file),
+                    Err(error) => player.complete_host_image_import_selection(request, Err(error)),
+                }
+            }
+            2 => player.complete_host_image_import_selection(request, Err("Document selection or open failed".into())),
+            3 | 4 => player.complete_host_image_import_overwrite(request, Ok(action == 4)),
+            5 => player.complete_host_image_import_overwrite(request, Err("Overwrite confirmation failed".into())),
+            _ => return Err("Invalid image import action".into()),
+        };
+        Ok(i32::from(accepted))
     })
 }
 

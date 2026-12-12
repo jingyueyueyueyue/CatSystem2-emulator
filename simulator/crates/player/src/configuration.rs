@@ -252,6 +252,7 @@ const STARTUP: &[(&str, &str)] = &[
 ];
 
 pub(super) struct ConfigurationState {
+    pub(super) image_import_directory: Option<PathBuf>,
     initialized: bool,
     values: BTreeMap<&'static str, u32>,
     sizes: [u16; 4],
@@ -267,6 +268,7 @@ impl Default for ConfigurationState {
     fn default() -> Self {
         Self {
             initialized: false, values: PLATFORM.iter().copied().collect(),
+            image_import_directory: None,
             sizes: [800,600,800,600], user: None,
             sound_file: PathBuf::from("soundconf.xml"),
             general_defaults: [0, 0, 0, 1],
@@ -556,6 +558,10 @@ impl ConfigurationState {
     }
 
     pub(super) fn apply_user(&mut self, document: &ConfigXml) {
+        self.image_import_directory = document.text(&[b"document", b"ETC", b"imgimport"])
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .filter(|path| !path.is_empty())
+            .map(|path| PathBuf::from(path.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")));
         for &(path, _) in PLATFORM {
             if matches!(path, "WINDOW/full_wide" | "ETC/cache" | "DEPEND/z32" | "DEPEND/use_z") { continue; }
             if let Some(value) = xml_integer(document, &format!("document/{path}")) {
@@ -572,6 +578,13 @@ impl ConfigurationState {
     }
 
     fn write(&self, document: &mut ConfigurationDocument) -> Result<()> {
+        if let Some(path) = self.image_import_directory.as_ref().and_then(|path| path.to_str())
+            && !path.chars().any(char::is_control)
+        {
+            // ConfigurationDocument preserves literal entity bytes.
+            let escaped = path.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+            document.write(&[b"ETC", b"imgimport"], escaped.as_bytes())?;
+        }
         for &(path, _) in PLATFORM {
             document.integer(&path.split('/').map(str::as_bytes).collect::<Vec<_>>(), self.values[path])?;
         }

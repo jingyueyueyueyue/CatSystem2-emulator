@@ -2898,7 +2898,7 @@ fn verified_eden_fes(host: &LoggingHost<'_>, driver: &FesScriptDriver) -> Option
     let names = host.resources.category_names(b"fes", "meswnd.fes").ok()?;
     let candidate = names.iter().find_map(|name| host.resources.find(name))?;
     if candidate.size != MESWND_SIZE as u64 { return None; }
-    use crate::resource_preload::ResourceStamp;
+    use cs2_runtime::ResourceStamp;
     let stamp = ResourceStamp::observe(candidate);
     if let Some((cached_stamp, program)) = driver.eden_message_program.borrow().as_ref()
         && Some(cached_stamp) == stamp.as_ref()

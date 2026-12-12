@@ -2,8 +2,8 @@
 #ifndef CS2_ANDROID_FFI_H
 #define CS2_ANDROID_FFI_H
 #include "cs2_host_abi.h"
-#define CS2_ANDROID_EXPORTS_SIGNATURE UINT64_C(0x2963db3253d099a6)
-#define CS2_ANDROID_WIRE_SIGNATURE UINT64_C(0xf2c00c4b758e6448)
+#define CS2_ANDROID_EXPORTS_SIGNATURE UINT64_C(0x7b346b5d14dec754)
+#define CS2_ANDROID_WIRE_SIGNATURE UINT64_C(0xa87d1ae289b50c22)
 extern uint64_t cs2_android_abi_signature(void);
 extern uint64_t cs2_android_wire_signature(void);
 extern char const * cs2_android_diagnostic(uint64_t id);
@@ -43,6 +43,7 @@ extern int32_t cs2_android_take_window_request(uint64_t id);
 extern int32_t cs2_android_request_fullscreen(uint64_t id, int32_t fullscreen);
 extern int32_t cs2_android_window_mode(uint64_t id, int32_t windowed);
 extern int32_t cs2_android_window_ui(uint64_t id, uint8_t const * * output, size_t * length);
+extern int32_t cs2_android_image_import_result(uint64_t id, uint64_t request, int32_t action, int32_t fd, uint8_t const * name, size_t length);
 extern int32_t cs2_android_window_ui_action(uint64_t id, uint64_t request, uint32_t action, uint32_t a, uint32_t _b, uint32_t _c);
 extern int32_t cs2_android_settings_font_preview(uint64_t id, uint64_t request, uint32_t face, uint32_t bold, uint8_t const * * output, size_t * length);
 extern int32_t cs2_android_settings_apply(uint64_t id, uint64_t request, uint8_t const * bytes, size_t length);

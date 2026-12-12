@@ -4,12 +4,11 @@ use cs2_runtime::compatibility_policy::{CompatibilityAction, CompatibilityContex
 
 pub(super) fn record_diagnostic(policy: &mut cs2_runtime::compatibility_policy::CompatibilityPolicy,
     events: &mut Vec<crate::LogicEvent>, frame: u64, task: u32, diagnostic: CompatibilityDiagnostic) {
+    let Some(diagnostic) = policy.record_for_event(diagnostic) else { return; };
     let detail = format!("code={} operation={:?} severity={:?} mode={:?} action={:?} task={} context={:?} evidence={} detail={}",
         diagnostic.code, diagnostic.operation, diagnostic.severity, diagnostic.mode, diagnostic.action,
         task, diagnostic.context, diagnostic.evidence, diagnostic.detail);
-    if policy.record(diagnostic) {
-        events.push(crate::LogicEvent { frame, kind: "compatibility-decision".into(), detail });
-    }
+    events.push(crate::LogicEvent { frame, kind: "compatibility-decision".into(), detail });
 }
 
 impl crate::LoggingHost<'_> {

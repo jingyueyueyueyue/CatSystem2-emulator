@@ -3,6 +3,7 @@
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
 #include <inttypes.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -492,7 +493,7 @@ JNIEXPORT jint JNICALL JNI(nativePollHostEvents)(JNIEnv *env, jclass type, jlong
             host_payload(env, handle, cs2_android_general_window_caption, "General window caption failed")) != 1)) return -1;
     values[HOST_POLICY] = policy;
     const int window = cs2_android_take_window_request((uint64_t)handle);
-    if (window < 0 || (window >= 3 && window <= 7 &&
+    if (window < 0 || (window >= 3 && window <= 9 &&
         store_host_event(env, payloads, HOST_WINDOW_UI,
             host_payload(env, handle, cs2_android_window_ui, "Window UI snapshot failed")) != 1)) return -1;
     values[HOST_WINDOW] = window;
@@ -506,6 +507,26 @@ JNIEXPORT jint JNICALL JNI(nativePollHostEvents)(JNIEnv *env, jclass type, jlong
     (*env)->SetIntArrayRegion(env, scalars, 0, HOST_SCALAR_COUNT, values);
     return (*env)->ExceptionCheck(env) ? -1 : 0;
 }
+JNIEXPORT jint JNICALL JNI(nativeImageImportResult)(JNIEnv *env, jclass type, jlong handle,
+    jlong request, jint action, jint fd, jbyteArray name) {
+    UNUSED_TYPES;
+    uint8_t bytes[1024];
+    jsize length = 0;
+    if (action == 1) {
+        const int flags = fd < 0 ? -1 : fcntl(fd, F_GETFL);
+        length = name == NULL ? 0 : (*env)->GetArrayLength(env, name);
+        if (flags < 0 || (flags & O_ACCMODE) != O_RDONLY || length < 1 || length > (jsize)sizeof(bytes)) {
+            action = 2;
+            length = 0;
+        } else {
+            (*env)->GetByteArrayRegion(env, name, 0, length, (jbyte *)bytes);
+            if ((*env)->ExceptionCheck(env)) return -1;
+        }
+    }
+    return cs2_android_image_import_result((uint64_t)handle, (uint64_t)request, action, fd,
+        length ? bytes : NULL, (size_t)length);
+}
+
 JNIEXPORT jint JNICALL JNI(nativeTextEntryResult)(JNIEnv *env, jclass type, jlong handle,
     jlong request, jbyteArray value) {
     UNUSED_TYPES;

@@ -6,10 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result};
-use cs2_renderer::{Canvas, Color, RgbaFrame, ScenePlane};
+use cs2_renderer::{Canvas, RgbaFrame, ScenePlane};
 
 use super::{HeadlessPlayer, SceneNode, data_services::DataServices, emote_native, fes_text, message_backend, particle_native,
-    particle_render, particle_vm, plane_native, scene_compositor, scene_snapshot::SceneSnapshot};
+    particle_render, particle_vm, plane_native, scene_compositor, scene_snapshot::{LegacyLayers, SceneSnapshot}};
 
 struct SceneDraw { depth: f32, command: SceneCommand }
 
@@ -35,7 +35,7 @@ struct SceneFrameSnapshot {
     size: [u32; 2],
     prefix: Option<Vec<scene_compositor::SceneImage>>,
     static_prefix: bool,
-    legacy: SceneSnapshot,
+    legacy: LegacyLayers,
     commands: Vec<SceneDraw>,
     effects: Option<super::native_tasks::render_tasks::RenderTaskStore>,
     exclusive: Option<super::movie_plane_render::ExclusiveMovieDraw>,
@@ -76,9 +76,9 @@ impl SceneFrameSnapshot {
         let range = if player.data_services.tasks.render.has_composition() { 0.0..1_000_000.0 }
             else { f32::NEG_INFINITY..f32::INFINITY };
         let prefix_cached = player.image_frame.is_some() || !player.cst_images.is_empty();
-        let Some(legacy) = SceneSnapshot::capture_supported(player, prefix_cached, Self::supports)?
+        let Some(scene) = SceneSnapshot::capture_supported(player, prefix_cached, Self::supports)?
             else { return Ok(None); };
-        if legacy.drawables(&range).filter(|drawable| drawable.kind == 54)
+        if scene.drawables(&range).filter(|drawable| drawable.kind == 54)
             .any(|drawable| !player.data_services.emote.can_capture_scene_task(drawable.id))
         { return Ok(None); }
         let stale_movies = player.movie_host.capture_movie_plane_frame(&player.scene_nodes)?;
@@ -89,24 +89,24 @@ impl SceneFrameSnapshot {
         let size = [player.canvas.width(), player.canvas.height()];
         #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
         {
-            let actors: Vec<_> = legacy.drawables(&range).filter(|drawable| drawable.kind == 54)
+            let actors: Vec<_> = scene.drawables(&range).filter(|drawable| drawable.kind == 54)
                 .map(|drawable| &player.scene_nodes[&drawable.id]).collect();
             if !actors.is_empty() {
                 player.data_services.emote.prepare_scene_tasks(actors, size)?;
             }
         }
-        let mut graphics = None;
+        let mut graphics = player.scene_compositor.take_graphics_snapshot(&player.graphics_canvas);
         let mut commands = Vec::new();
         let effects = player.data_services.tasks.render.has_composition()
             .then(|| player.data_services.tasks.render.clone());
         if effects.is_some() && (player.image_frame.is_some()
             || player.cst.is_some() || !player.cst_images.is_empty())
         { anyhow::bail!("render effect needs the legacy scene's actual drawable depth bindings"); }
-        let mut text = legacy.text(&range).peekable();
-        for drawable in legacy.drawables(&range) {
-            while text.peek().is_some_and(|layer| (layer.priority as f32) < drawable.depth) {
-                let layer = text.next().unwrap();
-                commands.push(SceneDraw { depth: layer.priority as f32, command: SceneCommand::Text(layer.clone()) });
+        let (drawables, text, legacy) = scene.into_parts();
+        let mut text = text.into_iter().filter(|layer| range.contains(&(layer.priority as f32))).peekable();
+        for drawable in drawables.into_iter().filter(|drawable| range.contains(&drawable.depth)) {
+            while let Some(layer) = text.next_if(|layer| (layer.priority as f32) < drawable.depth) {
+                commands.push(SceneDraw { depth: layer.priority as f32, command: SceneCommand::Text(layer) });
             }
             let id = drawable.id;
             if let Some(particle) = player.particles.get(&id).filter(|particle| particle.external_draw == 0) {
@@ -130,7 +130,7 @@ impl SceneFrameSnapshot {
                 continue;
             }
             if player.kx_geometry(id).is_some() {
-                let source = scene_compositor::graphics_source(&player.graphics_canvas, &mut graphics)?;
+                let source = scene_compositor::graphics_source(&mut player.graphics_canvas, &mut graphics)?;
                 if let Some(draw) = player.capture_kx_geometry(id, source)? {
                     commands.push(SceneDraw { depth: drawable.depth, command: SceneCommand::Kx(draw) });
                     continue;
@@ -158,7 +158,7 @@ impl SceneFrameSnapshot {
             if drawable.kind != 2 { continue; }
             let canvas_source = if player.data_services.planes.state(id)
                 .is_some_and(|state| state.shape == plane_native::PlaneShape::Canvas)
-            { Some(scene_compositor::graphics_source(&player.graphics_canvas, &mut graphics)?) }
+            { Some(scene_compositor::graphics_source(&mut player.graphics_canvas, &mut graphics)?) }
             else { None };
             if let Some(plane) = plane_native::capture_scene_plane(node, &player.data_services.planes,
                 canvas_source, &player.movie_host.planes.cameras, &player.movie_host.planes.projection)?
@@ -172,7 +172,8 @@ impl SceneFrameSnapshot {
                 }
             }
         }
-        for layer in text { commands.push(SceneDraw { depth: layer.priority as f32, command: SceneCommand::Text(layer.clone()) }); }
+        player.scene_compositor.graphics_frame = graphics;
+        for layer in text { commands.push(SceneDraw { depth: layer.priority as f32, command: SceneCommand::Text(layer) }); }
         for message in player.capture_message_objects_range(range.start, range.end)? {
             commands.push(SceneDraw { depth: message.node.position[2], command: SceneCommand::Message(message) });
         }
@@ -232,26 +233,26 @@ impl Renderer {
         let canvas = self.canvas.as_mut().unwrap();
         let previous = self.compositor.revision.take();
         let use_device = snapshot.commands.iter().any(|draw| matches!(draw.command, SceneCommand::Emote(_)));
-        if let Some(prefix) = &snapshot.prefix {
+        let inherited_prefix = snapshot.prefix.is_some();
+        if let Some(prefix) = snapshot.prefix.take() {
             use scene_compositor::PrefixStorage;
             let storage = if !use_device { PrefixStorage::SharedCpu }
-                else if snapshot.legacy.legacy_layers().is_empty() { PrefixStorage::Device }
+                else if snapshot.legacy.is_empty() { PrefixStorage::Device }
                 else { PrefixStorage::SharedCpu };
-            let unchanged = self.compositor.compose_prefix(canvas, prefix.clone(), snapshot.static_prefix, storage)?;
+            let unchanged = self.compositor.compose_prefix(canvas, prefix, snapshot.static_prefix, storage)?;
             if snapshot.static_prefix { self.compositor.record_static(previous, unchanged); }
         } else {
             self.compositor.clear_prefix();
-            canvas.clear(Color::rgba(0, 0, 0, 255));
+            self.compositor.clear_scene(canvas);
         }
-        let mut emote_submitted = vec![0usize; snapshot.commands.len()];
+        let mut emote_submitted = if use_device { vec![0usize; snapshot.commands.len()] } else { Vec::new() };
         let mut movies = Vec::new();
         let cache_legacy = snapshot.effects.is_none();
-        let inherited_prefix = snapshot.prefix.is_some();
         let mut draw_range = |canvas: &mut Canvas, lower: f32, upper: f32| -> Result<()> {
             if cache_legacy {
-                self.compositor.compose_legacy_prefix(canvas, snapshot.legacy.legacy_layers(), inherited_prefix, use_device)?;
+                self.compositor.compose_legacy_prefix(canvas, &snapshot.legacy, inherited_prefix, use_device)?;
             } else {
-                snapshot.legacy.draw_legacy_layers(canvas)?;
+                snapshot.legacy.draw(canvas)?;
             }
             let mut draws = snapshot.commands.iter().enumerate();
             while let Some((index, draw)) = draws.next() {
@@ -324,6 +325,7 @@ struct State {
     generation: u64,
     pending: Option<Request>,
     completed: Option<(u64, Result<Completed>)>,
+    trim_requested: bool,
     stopped: bool,
     busy: bool,
     active_sequence: Option<u64>,
@@ -334,9 +336,10 @@ struct State {
 struct Mailbox { state: Mutex<State>, wake: Condvar, has_completion: AtomicBool }
 
 impl Mailbox {
-    fn complete(&self, state: &mut State, sequence: u64, result: Result<Completed>) {
-        state.completed = Some((sequence, result));
+    fn complete(&self, state: &mut State, sequence: u64, result: Result<Completed>) -> Option<(u64, Result<Completed>)> {
+        let replaced = state.completed.replace((sequence, result));
         self.has_completion.store(true, Ordering::Release);
+        replaced
     }
 }
 
@@ -441,10 +444,15 @@ impl SceneRenderJobs {
             loop {
                 let request = {
                     let mut state = shared.state.lock().unwrap_or_else(|poison| poison.into_inner());
-                    while state.pending.is_none() && !state.stopped {
+                    while state.pending.is_none() && !state.stopped && !state.trim_requested {
                         state = shared.wake.wait(state).unwrap_or_else(|poison| poison.into_inner());
                     }
                     if state.stopped { break; }
+                    if std::mem::take(&mut state.trim_requested) {
+                        drop(state);
+                        renderer = Renderer::default();
+                        continue;
+                    }
                     state.busy = true;
                     let request = state.pending.take().unwrap();
                     state.active_sequence = Some(request.sequence);
@@ -466,7 +474,7 @@ impl SceneRenderJobs {
                 let mut state = shared.state.lock().unwrap_or_else(|poison| poison.into_inner());
                 state.busy = false;
                 state.active_sequence = None;
-                if !state.stopped && state.generation == request.generation {
+                let retired = if !state.stopped && state.generation == request.generation {
                     if let (Ok(completed), Some(queued), Some(started)) = (&mut result, request.queued, started) {
                         completed.profile = Some(super::perf_detail::SceneRenderSample {
                             frame: source_frame, sequence: request.sequence,
@@ -475,9 +483,11 @@ impl SceneRenderJobs {
                         });
                         completed.worker_profile = worker_profile;
                     }
-                    shared.complete(&mut state, request.sequence, result);
-                }
+                    shared.complete(&mut state, request.sequence, result)
+                } else { None };
+                drop(state);
                 shared.wake.notify_all();
+                drop(retired);
             }
         }).context("start scene renderer")?;
         Ok(Self { mailbox, worker: Some(worker), sequence: 0, feedback_pending: false, preview_deadline: None })
@@ -487,10 +497,20 @@ impl SceneRenderJobs {
         self.feedback_pending = snapshot.effects.is_some();
         self.sequence = self.sequence.wrapping_add(1);
         let mut state = self.mailbox.state.lock().unwrap_or_else(|poison| poison.into_inner());
-        if state.pending.is_some() { state.replaced_previews = state.replaced_previews.saturating_add(1); }
-        state.pending = Some(Request { generation: state.generation, sequence: self.sequence, snapshot,
+        let generation = state.generation;
+        let retired = state.pending.replace(Request { generation, sequence: self.sequence, snapshot,
             queued: super::perf_detail::enabled().then(std::time::Instant::now) });
+        if retired.is_some() { state.replaced_previews = state.replaced_previews.saturating_add(1); }
+        drop(state);
         self.mailbox.wake.notify_one();
+        drop(retired);
+    }
+
+    pub(super) fn trim_reusable_frames(&self) {
+        let mut state = self.mailbox.state.lock().unwrap_or_else(|poison| poison.into_inner());
+        state.trim_requested = true;
+        drop(state);
+        self.mailbox.wake.notify_all();
     }
 
     pub(super) fn feedback(&self) -> SceneFeedback {
@@ -515,13 +535,18 @@ impl SceneRenderJobs {
         self.preview_deadline = None;
         let mut state = self.mailbox.state.lock().unwrap_or_else(|poison| poison.into_inner());
         state.generation = state.generation.wrapping_add(1);
-        state.pending = None;
-        state.completed = None;
+        let retired = (state.pending.take(), state.completed.take());
         self.mailbox.has_completion.store(false, Ordering::Release);
+        drop(state);
+        self.mailbox.wake.notify_all();
+        drop(retired);
     }
 
     fn flush(&mut self) -> Result<Option<Result<Completed>>> {
         let mut state = self.mailbox.state.lock().unwrap_or_else(|poison| poison.into_inner());
+        if state.pending.is_none() && !state.busy && state.completed.is_none() {
+            return Ok(None);
+        }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while state.pending.is_some() || state.busy {
             if self.worker.as_ref().is_none_or(JoinHandle::is_finished) {
@@ -539,13 +564,13 @@ impl SceneRenderJobs {
 
 impl Drop for SceneRenderJobs {
     fn drop(&mut self) {
-        {
+        let retired = {
             let mut state = self.mailbox.state.lock().unwrap_or_else(|poison| poison.into_inner());
             state.stopped = true;
-            state.pending = None;
-            state.completed = None;
-            self.mailbox.wake.notify_all();
-        }
+            (state.pending.take(), state.completed.take())
+        };
+        self.mailbox.wake.notify_all();
+        drop(retired);
         if let Some(worker) = self.worker.take() { let _ = worker.join(); }
     }
 }
@@ -712,6 +737,7 @@ impl HeadlessPlayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cs2_renderer::Color;
 
     struct Scratch(std::path::PathBuf);
     impl Scratch {
@@ -739,6 +765,7 @@ mod tests {
         player.image_frame = None;
         player.shared_values.push(123);
         let completed = Renderer::default().draw(snapshot)?;
+        assert!(completed.snapshot.prefix.is_none());
         assert_eq!(completed.canvas.pixels(), [71, 5, 9, 255, 71, 5, 9, 255]);
         assert_eq!(player.shared_values[0], 123);
         Ok(())
@@ -785,6 +812,48 @@ mod tests {
         player.movie_host.begin_movie_plane_frame(&player.scene_nodes)?;
         assert!(player.movie_host.scene_movie_presentations().is_empty(),
             "synchronous composition must start a fresh receipt set");
+        Ok(())
+    }
+
+    #[test]
+    fn worker_canvas_captures_share_static_pixels_and_preserve_older_revisions() -> Result<()> {
+        fn source(snapshot: &SceneFrameSnapshot) -> Result<&RgbaFrame> {
+            snapshot.commands.iter().find_map(|draw| match &draw.command {
+                SceneCommand::Planes(planes) => planes.iter().find_map(ScenePlane::source),
+                _ => None,
+            }).context("missing captured canvas plane")
+        }
+
+        let scratch = Scratch::new()?;
+        let mut player = HeadlessPlayer::open_with_save_root(&scratch.0, scratch.0.join("profile"))?;
+        player.canvas = Canvas::new(8, 4)?;
+        player.graphics_canvas = Canvas::new(8, 4)?;
+        player.graphics_canvas.clear(Color::rgb(120, 20, 30));
+        let mut node = SceneNode::new(90, 2, 0, "canvas".into());
+        player.data_services.planes.initialize_list_plane(&mut node, [8, 4]);
+        player.data_services.planes.set_list_plane_visible(&mut node, true);
+        player.scene_nodes.insert(90, node);
+
+        let first = SceneFrameSnapshot::capture(&mut player)?.context("first capture")?;
+        let repeated = SceneFrameSnapshot::capture(&mut player)?.context("static capture")?;
+        let original = source(&first)?.pixel_identity();
+        assert!(original.matches(source(&repeated)?));
+        player.graphics_canvas.set_pixel(3, 1, Color::rgb(7, 83, 211))?;
+        let changed = SceneFrameSnapshot::capture(&mut player)?.context("changed capture")?;
+        let stable = SceneFrameSnapshot::capture(&mut player)?.context("second static capture")?;
+        assert!(!original.matches(source(&changed)?));
+        assert!(source(&changed)?.pixel_identity().matches(source(&stable)?));
+        assert_eq!(&source(&first)?.pixels()[44..48], &[120, 20, 30, 255]);
+        assert_eq!(&source(&changed)?.pixels()[44..48], &[7, 83, 211, 255]);
+
+        let mut jobs = SceneRenderJobs::new()?;
+        jobs.submit(first);
+        let old = jobs.flush()?.context("first worker result")??;
+        jobs.submit(changed);
+        let new = jobs.flush()?.context("changed worker result")??;
+        assert_eq!(old.emote_submitted.capacity(), 0);
+        assert_eq!(old.canvas.pixel(3, 1)?, Color::rgb(120, 20, 30));
+        assert_eq!(new.canvas.pixel(3, 1)?, Color::rgb(7, 83, 211));
         Ok(())
     }
 
@@ -894,6 +963,7 @@ mod tests {
         player.shared_values.push(456);
         jobs.submit(background(&mut player, 2)?);
         jobs.submit(background(&mut player, 3)?);
+        jobs.trim_reusable_frames();
         let feedback = jobs.feedback();
         let fallback = Canvas::new(2, 1)?;
         let mut feedback_canvas = fallback.clone();
@@ -904,6 +974,9 @@ mod tests {
         assert_eq!(feedback_canvas.try_pixels()?[0], 3);
         // Feedback reads retain the receipt for later main-thread adoption.
         assert_eq!(jobs.take_completed().unwrap()?.canvas.pixels()[0], 3);
+        jobs.trim_reusable_frames();
+        jobs.submit(background(&mut player, 4)?);
+        assert_eq!(jobs.flush()?.unwrap()?.canvas.try_pixels()?[0], 4);
         Ok(())
     }
 
@@ -947,7 +1020,7 @@ mod tests {
         completed.canvas.set_deferred_device_pixels(Arc::new(DeviceLease(reads.clone())));
         let mut jobs = SceneRenderJobs::new()?;
         jobs.sequence = 7;
-        jobs.mailbox.complete(&mut jobs.mailbox.state.lock().unwrap(), 7, Ok(completed));
+        assert!(jobs.mailbox.complete(&mut jobs.mailbox.state.lock().unwrap(), 7, Ok(completed)).is_none());
         let fallback = Canvas::new(2, 1)?;
         let mut proxy = fallback.clone();
         proxy.set_deferred_device_pixels(Arc::new(FeedbackReadback { feedback: jobs.feedback(), fallback,

@@ -354,8 +354,17 @@ impl OrdinaryNativeServices {
         read_resource(resources, category, name)
     }
 
-    /// Common resource readers may consume the completed explicit-preload
-    /// buffer. A cache miss keeps their normal ResourceIndex fallback.
+    pub(super) fn explicit_preload(&self, name: &str) -> Option<&super::resource_preload::SourcedResource> {
+        self.preloads.explicit_with_source(name)
+    }
+
+    pub(super) fn speculative_for_open(
+        &self, name: &str, candidate: &cs2_runtime::ResourceCandidate, metadata: &std::fs::Metadata,
+    ) -> Option<&super::resource_preload::SourcedResource> {
+        self.preloads.speculative_for_open(name, candidate, metadata)
+    }
+
+    /// General cache lookups also include speculative reads.
     pub(super) fn cached_resource(&self, name: &str) -> Option<&[u8]> {
         self.preloads.cached(name)
     }
@@ -365,13 +374,13 @@ impl OrdinaryNativeServices {
     }
 
     pub(super) fn subscribe_preloaded_model(
-        &self, version: &cs2_runtime::emote::EmoteArchiveVersion,
+        &self, version: &cs2_runtime::ResourceStamp,
     ) -> Option<super::resource_preload::ModelSubscription> {
         self.preloads.subscribe_model(version)
     }
 
     pub(super) fn packed_model(&self, source: &cs2_runtime::ResourceCandidate,
-        version: &cs2_runtime::emote::EmoteArchiveVersion) -> Option<Arc<Vec<u8>>> {
+        version: &cs2_runtime::ResourceStamp) -> Option<Arc<Vec<u8>>> {
         self.preloads.packed_model(source, version)
     }
 

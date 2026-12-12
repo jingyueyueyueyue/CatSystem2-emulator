@@ -21,10 +21,17 @@ struct MetadataCache {
 pub(crate) fn system_font_metadata(path: &Path) -> io::Result<Arc<Vec<u8>>> {
     static CACHE: OnceLock<Mutex<MetadataCache>> = OnceLock::new();
     let version = FontVersion::file(path)?;
-    let mut cache = CACHE.get_or_init(Mutex::default).lock().unwrap_or_else(|error| error.into_inner());
-    if let Some(view) = cache.entries.get(&version) { return Ok(Arc::clone(view)); }
+    let shared = CACHE.get_or_init(Mutex::default);
+    {
+        let cache = shared.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(view) = cache.entries.get(&version) { return Ok(Arc::clone(view)); }
+    }
+    // Sparse table reads may seek many times. Keep them outside the global
+    // lock and recheck publication before charging a concurrent miss.
     let view = Arc::new(read_metadata_view(path)?);
     version.unchanged(path)?;
+    let mut cache = shared.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(existing) = cache.entries.get(&version) { return Ok(Arc::clone(existing)); }
     while cache.bytes.saturating_add(view.len()) > MAX_CACHE_BYTES || cache.entries.len() >= 512 {
         let Some((_, removed)) = cache.entries.pop_first() else { break };
         cache.bytes -= removed.len();

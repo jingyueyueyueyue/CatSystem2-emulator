@@ -242,6 +242,7 @@ class PlayerActivity : PlayerEngineActivity() {
         @JvmStatic external fun nativeRetryDelay(handle: Long): Int
         @JvmStatic external fun nativeSize(handle: Long, axis: Int): Int
         @JvmStatic external fun nativePollHostEvents(handle: Long, previousPolicy: Int, values: IntArray, payloads: Array<Any?>): Int
+        @JvmStatic external fun nativeImageImportResult(handle: Long, request: Long, action: Int, fd: Int, name: ByteArray?): Int
         @JvmStatic external fun nativeTextEntryResult(handle: Long, request: Long, value: ByteArray?): Int
         @JvmStatic external fun nativeWindowMode(handle: Long, windowed: Int): Int
         @JvmStatic external fun nativeRequestFullscreen(handle: Long, fullscreen: Boolean): Int

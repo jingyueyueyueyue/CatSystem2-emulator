@@ -361,7 +361,7 @@ pub(crate) fn verified_sscript(program: &KcsProgram) -> bool {
 }
 
 pub(crate) fn cst_probe_04_06(
-    pe: Option<&str>, member: &str, bytes: &[u8],
+    pe: Option<&str>, member: &str, matches_digest: impl FnOnce(&str) -> bool,
 ) -> Option<crate::cst_context_native::CstSourceProbe> {
     use crate::cst_context_native::CstSourceProbe;
     use cs2_runtime::engine_identity_quirks::ReviewedEngine;
@@ -379,5 +379,5 @@ pub(crate) fn cst_probe_04_06(
             ("C01_01", "0e65ce910fc3068cd42f0d968bb72d67c3451dfdf1d323e5451b76c334623e8e", CstSourceProbe::Kokonatsu),
         _ => return None,
     };
-    (stem.eq_ignore_ascii_case(scene) && cs2_script::sha256(bytes) == digest).then_some(probe)
+    (stem.eq_ignore_ascii_case(scene) && matches_digest(digest)).then_some(probe)
 }

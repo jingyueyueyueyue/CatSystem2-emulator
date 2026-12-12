@@ -10,6 +10,8 @@ use std::path::{Component, Path, PathBuf};
 
 #[path = "content_compatibility.rs"]
 mod compatibility;
+#[path = "preflight.rs"]
+pub mod preflight;
 use compatibility::{CompatibilityAudit, FesCommandEvidence, FesObjectEvidence};
 
 #[derive(Debug, Serialize)]
@@ -623,6 +625,22 @@ mod synthetic_tests {
         }
         bytes.extend_from_slice(&stored_zlib(&code));
         bytes
+    }
+
+    #[test]
+    fn preflight_isolates_motion_and_continues_after_invalid_kcs() -> Result<()> {
+        let scratch = Scratch(std::env::temp_dir().join(format!("cs2-preflight-{}", std::process::id())));
+        std::fs::create_dir_all(scratch.0.join("kcs"))?;
+        std::fs::create_dir_all(scratch.0.join("mot"))?;
+        std::fs::write(scratch.0.join("kcs/bad.kcs"), b"invalid")?;
+        std::fs::write(scratch.0.join("kcs/main.kcs"), kcs_fixture(&[(7, 4), (1007, 4), (1008, 4), (1086, 0)]))?;
+        std::fs::write(scratch.0.join("mot/a.kcs"), kcs_fixture(&[(7, 4)]))?;
+        let report = preflight::run(&scratch.0)?;
+        assert_eq!(report["failed"], 1);
+        assert_eq!(report["counts"]["explicit_unimplemented"], 1);
+        assert_eq!(report["counts"]["img_import"], 2);
+        assert_eq!(report["counts"]["outside_reviewed_range"], 1);
+        Ok(())
     }
 
     fn fes_fixture(source: &[u8]) -> Vec<u8> {

@@ -42,12 +42,8 @@ struct MessageListTask {
 
 impl MessageListStore {
     pub(crate) fn supports(index: u32) -> bool { matches!(index, 570..=572) }
-    pub(crate) fn identify(
-        &mut self,
-        registered: Option<u32>,
-        companion_registered: Option<u32>,
-    ) {
-        self.base = registered.or(companion_registered);
+    pub(crate) fn identify(&mut self, base: Option<u32>) {
+        self.base = base;
     }
 
     pub(super) fn register(&mut self, id: u32) {

@@ -51,14 +51,19 @@ pub(super) fn render_scene(&mut self) -> Result<bool> {
             Some(canvas) => canvas,
             None => Canvas::new(width, height)?,
         };
-        if previous.device_pixels().is_some() {
-            previous.clear(Color::rgba(0, 0, 0, 255));
+        if previous.device_pixels().is_some()
+            && let Some(retired) = self.scene_compositor.clear_scene(&mut previous)
+            && !gpu_raster::window_device_output_enabled()
+        {
+            self.scene_compositor.readback_scratch.retire(retired);
         }
         std::mem::swap(&mut self.canvas, &mut previous);
         let revision = self.scene_compositor.revision;
         let result = compose(self).and_then(|()| {
             let _timing = measure_host_phase(HostPhase::Compose);
-            if !gpu_raster::window_device_output_enabled() { self.canvas.try_pixels()?; }
+            if !gpu_raster::window_device_output_enabled() {
+                self.scene_compositor.readback_scratch.try_pixels(&self.canvas)?;
+            }
             Ok(())
         });
         match result {
@@ -98,12 +103,7 @@ pub(super) fn compose_scene(&mut self) -> Result<()> {
         let previous_revision = self.scene_compositor.revision.take();
         let previous_static = self.scene_compositor.stateless_frame.take();
         let mut stateless_signature = None;
-        let graphics_revision = self.graphics_canvas.content_revision();
-        let previous_graphics_revision = self.scene_compositor.graphics_revision.take();
-        let mut graphics_snapshot = self.scene_compositor.graphics_frame.take().filter(|buffer| {
-            buffer.dimensions() == self.graphics_canvas.dimensions()
-                && previous_graphics_revision == Some(graphics_revision)
-        });
+        let mut graphics_snapshot = self.scene_compositor.take_graphics_snapshot(&self.graphics_canvas);
         let stale_movies = self
             .movie_host
             .begin_movie_plane_frame(&self.scene_nodes)
@@ -172,7 +172,6 @@ pub(super) fn compose_scene(&mut self) -> Result<()> {
                 self.scene_compositor.stateless_frame = Some((signature, cached));
                 self.scene_compositor.revision = previous_revision;
                 self.scene_compositor.graphics_frame = graphics_snapshot;
-                self.scene_compositor.graphics_revision = Some(graphics_revision);
                 return Ok(());
             }
             let unchanged = if let Some(layers) = prefix {
@@ -187,7 +186,7 @@ pub(super) fn compose_scene(&mut self) -> Result<()> {
                 self.scene_compositor.compose_prefix(&mut self.canvas, layers, static_prefix, storage)?
             } else {
                 self.scene_compositor.clear_prefix();
-                self.scene_compositor.clear_scene(&mut self.canvas)?;
+                self.scene_compositor.clear_scene(&mut self.canvas);
                 false
             };
             if static_prefix {
@@ -209,7 +208,6 @@ pub(super) fn compose_scene(&mut self) -> Result<()> {
         self.movie_host.draw_exclusive_movie(&mut self.canvas)
             .context("compose exclusive movie surface")?;
         self.scene_compositor.graphics_frame = graphics_snapshot;
-        self.scene_compositor.graphics_revision = Some(graphics_revision);
         #[cfg(all(feature = "gpu-raster", target_os = "android"))]
         let defer_submit = self.data_services.frame_capture.enabled == 0
             && !self.data_services.tasks.render.has_composition()
@@ -293,7 +291,7 @@ pub(super) fn scene_image_prefix(&self) -> Vec<scene_compositor::SceneImage> {
                 self.data_services.fes_text.note_rebellions_novel_composed(layer, self.state.clock.frame);
             }
             #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
-            let queue_emote = if gpu_planes || verify_cpu_input {
+            let (queue_emote, verify_legacy_input) = if gpu_planes || verify_cpu_input {
                 let independent = !drawable.foreign_depth
                     && !self.particles.contains_key(&id)
                     && !self.data_services.css_models.owners.contains_key(&id)
@@ -314,11 +312,8 @@ pub(super) fn scene_image_prefix(&self) -> Vec<scene_compositor::SceneImage> {
                 let queue_emote = independent && gpu_planes && drawable.kind == 54;
                 if !queue_emote { self.flush_scene_emote(&mut pending_emote)?; }
                 self.flush_plane_group(&mut pending_planes, graphics_snapshot)?;
-                if verify_cpu_input && (!independent || drawable.kind == 61) {
-                    self.canvas.try_pixels()?;
-                }
-                queue_emote
-            } else { false };
+                (queue_emote, verify_cpu_input && (!independent || drawable.kind == 61))
+            } else { (false, false) };
             #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
             let _scene_draw = gpu_raster::scene_draw_scope(id, drawable.kind);
             if particle_native::draw_ordinary_task(
@@ -328,9 +323,13 @@ pub(super) fn scene_image_prefix(&self) -> Vec<scene_compositor::SceneImage> {
             )? { continue; }
             if self.data_services.css_models.draw(id, &mut self.canvas, &self.scan.resources, self.script_encoding)? { continue; }
             if self.data_services.particle_external.draw(id, &mut self.canvas, &self.particles)? { continue; }
+            // Particles and models can continue a device canvas directly. Their
+            // CPU fallbacks request pixels fallibly at the first actual access.
+            #[cfg(all(feature = "gpu-raster", any(windows, target_os = "android")))]
+            if verify_legacy_input { self.canvas.try_pixels()?; }
             if self.kx_geometry(id).is_some() {
                 let _timing = measure_host_phase(HostPhase::ComposeKx);
-                let source = scene_compositor::graphics_source(&self.graphics_canvas, graphics_snapshot)?;
+                let source = scene_compositor::graphics_source(&mut self.graphics_canvas, graphics_snapshot)?;
                 if self.draw_kx_geometry(id, source).context("compose live KX plane mesh")? {
                     continue;
                 }
@@ -382,7 +381,7 @@ pub(super) fn scene_image_prefix(&self) -> Vec<scene_compositor::SceneImage> {
                 let canvas_source = if node.kind == 2 && self.data_services.planes.state(id)
                     .is_some_and(|state| state.shape == plane_native::PlaneShape::Canvas)
                 {
-                    Some(scene_compositor::graphics_source(&self.graphics_canvas, graphics_snapshot)?)
+                    Some(scene_compositor::graphics_source(&mut self.graphics_canvas, graphics_snapshot)?)
                 } else { None };
                 plane_native::draw_plane_with_view(
                     &mut self.canvas,
@@ -439,7 +438,7 @@ pub(super) fn scene_image_prefix(&self) -> Vec<scene_compositor::SceneImage> {
         let source = if pending.iter().any(|&id| planes.state(id)
             .is_some_and(|state| state.shape == plane_native::PlaneShape::Canvas))
         {
-            Some(scene_compositor::graphics_source(&self.graphics_canvas, graphics_snapshot)?)
+            Some(scene_compositor::graphics_source(&mut self.graphics_canvas, graphics_snapshot)?)
         } else { None };
         let cameras = &self.movie_host.planes.cameras;
         let projection = &self.movie_host.planes.projection;

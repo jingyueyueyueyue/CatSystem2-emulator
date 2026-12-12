@@ -92,6 +92,24 @@ pub(super) fn show_fes_menu_info(player: &mut HeadlessPlayer, window: &Window) -
     if result == 0 { bail!("menu information dialog failed: {}", std::io::Error::last_os_error()); }
     player.complete_host_fes_menu_info(info.id)
 }
+pub(super) fn show_runtime_error(error: &str) {
+    // The window event loop has returned and its HWND may already be gone.
+    let text = wide(&error.replace('\0', " "));
+    let title = wide("CatSystem2 Player");
+    unsafe { MessageBoxW(0, text.as_ptr(), title.as_ptr(), 0x10); }
+}
+
+pub(super) fn confirm_image_overwrite(owner: isize, destination: &std::path::Path) -> Result<bool> {
+    let title = wide("上書き確認");
+    let message = wide(&format!("同名のファイルが既に登録されています。上書きしてもよろしいですか？\n{}",
+        destination.display()));
+    match unsafe { MessageBoxW(owner, message.as_ptr(), title.as_ptr(), 0x104) } {
+        6 => Ok(true),
+        7 => Ok(false),
+        _ => bail!("image overwrite confirmation failed: {}", std::io::Error::last_os_error()),
+    }
+}
+
 struct Context {
     player: *mut HeadlessPlayer, owner: isize, request: HostEffectSettings, values: Vec<HostSettingsEdit>,
     modified: bool, filling: bool, failure: Option<String>,

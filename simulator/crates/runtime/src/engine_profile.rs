@@ -213,6 +213,13 @@ impl<'a> CapabilityResolver<'a> {
             .unwrap_or(CapabilitySpec { value: SoundRegistryAbi::Unavailable, source: EvidenceSource::Unresolved })
     }
 
+    pub fn has_image_import(self) -> bool {
+        match self.ordinary {
+            Some(table) => table.has_image_import(),
+            None => self.companion.is_some_and(|table| table.image_import),
+        }
+    }
+
     pub fn feature_constant(self, index: u32) -> Option<CapabilitySpec<ConstantNativeReturn>> {
         if let Some(table) = self.ordinary {
             // A present table with an unrecognized/nonconstant body vetoes an

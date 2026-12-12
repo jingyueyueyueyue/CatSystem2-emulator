@@ -5,10 +5,13 @@
 //! unsupported features. No blank-frame or constant-success backend exists.
 //! Evidence: reports/recovery_A_20261116_emote.json.
 
-use std::{collections::BTreeMap, fmt, fs, sync::{Arc, OnceLock}, time::SystemTime};
+use std::{collections::BTreeMap, fmt, sync::{Arc, OnceLock}};
 
 use flate2::{Decompress, FlushDecompress, Status};
 
+#[cfg(test)]
+use std::fs;
+#[cfg(test)]
 use crate::{ResourceCandidate, ResourceLocation};
 
 #[path = "emote_clamp.rs"]
@@ -202,52 +205,8 @@ pub struct EmoteResource {
     bytes: Arc<Vec<u8>>,
 }
 
-/// Identity of the routed payload and its filesystem version. The historical
-/// name also covers loose files, so they can share the same decoded-model cache.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EmoteArchiveVersion {
-    location: ResourceLocation,
-    len: u64,
-    modified: SystemTime,
-    created: Option<SystemTime>,
-    #[cfg(unix)]
-    inode: (u64, u64, i64, i64),
-}
-
-impl EmoteArchiveVersion {
-    pub fn payload_size(&self) -> u64 {
-        match &self.location {
-            ResourceLocation::File { .. } => self.len,
-            ResourceLocation::Archive { size, .. } => *size,
-        }
-    }
-
-    pub fn observe(candidate: &ResourceCandidate) -> Option<Self> {
-        let path = match &candidate.location {
-            ResourceLocation::Archive { path, .. } | ResourceLocation::File { path } => path,
-        };
-        let metadata = fs::metadata(path).ok()?;
-        Self::observe_metadata(candidate, &metadata)
-    }
-
-    /// Construct a resource stamp from a transaction-local physical-file
-    /// observation. Callers must never persist the metadata between polls.
-    pub fn observe_metadata(candidate: &ResourceCandidate, metadata: &fs::Metadata) -> Option<Self> {
-        if !metadata.is_file() { return None; }
-        if let ResourceLocation::Archive { offset, size, .. } = &candidate.location
-            && offset.checked_add(*size)? > metadata.len() { return None; }
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        Some(Self {
-            location: candidate.location.clone(),
-            len: metadata.len(),
-            modified: metadata.modified().ok()?,
-            created: metadata.created().ok(),
-            #[cfg(unix)]
-            inode: (metadata.dev(), metadata.ino(), metadata.ctime(), metadata.ctime_nsec()),
-        })
-    }
-}
+/// Compatibility name for callers using the original model-loading API.
+pub use crate::ResourceStamp as EmoteArchiveVersion;
 
 pub enum CpuM2ModelSource<'a> {
     Decoded(&'a EmoteResource, Option<EmoteArchiveVersion>),

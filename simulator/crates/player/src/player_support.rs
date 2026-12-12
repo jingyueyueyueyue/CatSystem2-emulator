@@ -537,12 +537,13 @@ pub(super) fn select_host_executable(scan: &GameScan) -> Option<String> {
         .map(|(_, _, path)| path)
 }
 
-pub(super) fn resource_extension(name: &str) -> Option<String> {
-    Path::new(&name.replace('\\', "/"))
+pub(super) fn resource_extension(name: &str) -> Option<&str> {
+    // Archive entries use either separator even on Android.
+    let filename = name.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next()?;
+    Path::new(filename)
         .extension()
         .and_then(|extension| extension.to_str())
         .filter(|extension| !extension.is_empty())
-        .map(str::to_ascii_lowercase)
 }
 
 pub(super) fn read_pe_summary(path: &Path) -> std::result::Result<PeSummary, String> {
@@ -1258,116 +1259,95 @@ pub(super) fn sound_audio_channel(resource: &str) -> AudioChannel {
     }
 }
 
+const STARTUP_PATHS: [&str; 4] = [
+    "config/startup.xml", "startup.xml", "system/config/startup.xml", "system/startup.xml",
+];
+
+/// One open observes each route at most once, including missing or malformed XML.
+pub(super) struct StartupFiles<'a> {
+    resources: &'a ResourceIndex,
+    routes: [std::cell::OnceCell<Option<Arc<ConfigXml>>>; STARTUP_PATHS.len()],
+}
+
+pub(super) struct StartupSettings {
+    pub(super) screen_size: Result<[u32; 2]>,
+    pub(super) heap_size: usize,
+    pub(super) shared_slots: Option<usize>,
+    pub(super) auto_select: u32,
+}
+
+impl<'a> StartupFiles<'a> {
+    pub(super) fn new(resources: &'a ResourceIndex) -> Self {
+        Self { resources, routes: Default::default() }
+    }
+
+    fn documents(&self, limit: usize) -> impl Iterator<Item = (&'static str, &ConfigXml)> {
+        STARTUP_PATHS.into_iter().zip(&self.routes).take(limit).filter_map(move |(name, file)| {
+            let config = file.get_or_init(|| self.resources.discover_startup_file(name));
+            Some((name, config.as_deref()?))
+        })
+    }
+
+    pub(super) fn start_entry(&self) -> Option<String> {
+        for (_, config) in self.documents(STARTUP_PATHS.len()) {
+            if let Some(start) = config.text(&[b"document", b"SCRIPT", b"start"]).filter(|s| !s.is_empty()) {
+                return Some(String::from_utf8_lossy(start).replace('\\', "/"));
+            }
+        }
+        ["main.kcs", "system/main.kcs", "start.kcs", "system/start.kcs"].into_iter()
+            .find(|name| self.resources.find(name).is_some()).map(str::to_owned)
+    }
+
+    pub(super) fn settings(self) -> StartupSettings {
+        let mut screen_size = None;
+        let mut heap_size = 0;
+        let mut shared_slots = None;
+        let mut auto_select = None;
+        for (name, config) in self.documents(STARTUP_PATHS.len()) {
+            // SCREEN belongs to the first parsed document, even if absent.
+            if screen_size.get_or_insert_with(|| startup_screen_size(name, config)).is_err() { break; }
+            if heap_size == 0 {
+                let value = config.integer(&[b"document", b"ETC", b"heap"], 0);
+                if value > 0 { heap_size = value as usize; }
+            }
+            if shared_slots.is_none() {
+                let value = config.integer(&[b"document", b"GAME", b"flag", b"max"], -1);
+                shared_slots = usize::try_from(value).ok();
+            }
+            if auto_select.is_none() {
+                let value = config.integer(&[b"document", b"GAME", b"autoselect"], i32::MIN);
+                if value != i32::MIN { auto_select = Some(value as u32); }
+            }
+            if heap_size != 0 && shared_slots.is_some() && auto_select.is_some() { break; }
+        }
+        StartupSettings { screen_size: screen_size.unwrap_or(Ok([800, 600])),
+            heap_size, shared_slots, auto_select: auto_select.unwrap_or(0) }
+    }
+}
+
+// Runtime profile checks must observe replacements after the session opened.
 pub(super) fn discover_start_entry(resources: &ResourceIndex) -> Option<String> {
-    for name in [
-        "config/startup.xml",
-        "startup.xml",
-        "system/config/startup.xml",
-        "system/startup.xml",
-    ] {
-        let Some(config) = resources.discover_startup_file(name) else {
-            continue;
-        };
-        let Some(start) = config.text(&[b"document", b"SCRIPT", b"start"]) else {
-            continue;
-        };
-        let start = String::from_utf8_lossy(start).replace('\\', "/");
-        if !start.is_empty() {
-            return Some(start);
-        }
-    }
-    for fallback in [
-        "main.kcs",
-        "system/main.kcs",
-        "start.kcs",
-        "system/start.kcs",
-    ] {
-        if resources.find(fallback).is_some() {
-            return Some(fallback.to_string());
-        }
-    }
-    None
+    StartupFiles::new(resources).start_entry()
 }
 
-pub(super) fn discover_screen_size(resources: &ResourceIndex) -> Result<[u32; 2]> {
-    for name in [
-        "config/startup.xml", "startup.xml", "system/config/startup.xml", "system/startup.xml",
-    ] {
-        let Some(config) = resources.discover_startup_file(name) else { continue };
-        let width = config.integer(&[b"document", b"SCREEN", b"width"], 800);
-        let height = config.integer(&[b"document", b"SCREEN", b"height"], 600);
-        let width = config.integer(&[b"document", b"SCREEN", b"v_width"], width);
-        let height = config.integer(&[b"document", b"SCREEN", b"v_height"], height);
-        if width <= 0 || height <= 0 ||
-            (width as u64) * (height as u64) * 4 > 64 * 1024 * 1024 {
-            bail!("invalid logical canvas dimensions in {name}: {width}x{height}");
-        }
-        return Ok([width as u32, height as u32]);
+fn startup_screen_size(name: &str, config: &ConfigXml) -> Result<[u32; 2]> {
+    let width = config.integer(&[b"document", b"SCREEN", b"width"], 800);
+    let height = config.integer(&[b"document", b"SCREEN", b"height"], 600);
+    let width = config.integer(&[b"document", b"SCREEN", b"v_width"], width);
+    let height = config.integer(&[b"document", b"SCREEN", b"v_height"], height);
+    if width <= 0 || height <= 0 ||
+        (width as u64) * (height as u64) * 4 > 64 * 1024 * 1024 {
+        bail!("invalid logical canvas dimensions in {name}: {width}x{height}");
     }
-    Ok([800, 600])
+    Ok([width as u32, height as u32])
 }
 
-pub(super) fn discover_heap_size(resources: &ResourceIndex) -> usize {
-    for name in [
-        "config/startup.xml",
-        "startup.xml",
-        "system/config/startup.xml",
-        "system/startup.xml",
-    ] {
-        let Some(config) = resources.discover_startup_file(name) else {
-            continue;
-        };
-        let value = config.integer(&[b"document", b"ETC", b"heap"], 0);
-        if value > 0 {
-            return usize::try_from(value).unwrap_or(0);
-        }
-    }
-    0
-}
-
-pub(super) fn discover_shared_slots(resources: &ResourceIndex) -> Option<usize> {
-    for name in [
-        "config/startup.xml",
-        "startup.xml",
-        "system/config/startup.xml",
-        "system/startup.xml",
-    ] {
-        let Some(config) = resources.discover_startup_file(name) else { continue };
-        let value = config.integer(&[b"document", b"GAME", b"flag", b"max"], -1);
-        if value >= 0 {
-            return usize::try_from(value).ok();
-        }
-    }
-    None
-}
-
-pub(super) fn discover_auto_select(resources: &ResourceIndex) -> u32 {
-    for name in [
-        "config/startup.xml",
-        "startup.xml",
-        "system/config/startup.xml",
-        "system/startup.xml",
-    ] {
-        let Some(config) = resources.discover_startup_file(name) else {
-            continue;
-        };
-        let value = config.integer(&[b"document", b"GAME", b"autoselect"], i32::MIN);
-        if value != i32::MIN {
-            return value as u32;
-        }
-    }
-    0
-}
-
-pub(super) fn discover_sound_groups(resources: &ResourceIndex) -> (Vec<SoundGroup>, u32) {
+pub(super) fn discover_sound(files: &StartupFiles<'_>) -> (Vec<SoundGroup>, DesktopSoundConfig, u32) {
     let mut sound_conf_candidates = vec![
         "config/soundconf.xml".to_owned(),
         "soundconf.xml".to_owned(),
     ];
-    for startup in ["config/startup.xml", "startup.xml"] {
-        let Some(config) = resources.discover_startup_file(startup) else {
-            continue;
-        };
+    for (startup, config) in files.documents(2) {
         let Some(name) = config.text(&[b"document", b"SOUNDCONFIG"]) else {
             continue;
         };
@@ -1384,66 +1364,119 @@ pub(super) fn discover_sound_groups(resources: &ResourceIndex) -> (Vec<SoundGrou
     sound_conf_candidates.sort();
     sound_conf_candidates.dedup();
 
+    let mut groups = Vec::new();
+    let mut settings = None;
     for name in sound_conf_candidates {
-        let Ok(bytes) = read_entry_with_fallback(resources, &name) else {
+        let Ok(bytes) = read_entry_with_fallback(files.resources, &name) else {
             continue;
         };
         let Ok(config) = ConfigXml::parse_runtime(&bytes) else {
             continue;
         };
-        let groups = parse_sound_groups(&config, true);
-        if !groups.is_empty() {
-            return (groups, 1);
+        // The first valid settings and the first nonempty groups can live
+        // in different files. Preserve their independent selection order.
+        if settings.is_none() {
+            settings = desktop_sound_config(&config).ok();
+        }
+        if groups.is_empty() {
+            groups = parse_sound_groups(&config, true);
+        }
+        if !groups.is_empty() && settings.is_some() {
+            break;
         }
     }
-
-    for startup in ["config/startup.xml", "startup.xml"] {
-        let Some(config) = resources.discover_startup_file(startup) else {
-            continue;
-        };
-        let groups = parse_sound_groups(&config, false);
-        if !groups.is_empty() {
-            return (groups, 0);
+    let enabled = u32::from(settings.is_some() || !groups.is_empty());
+    if groups.is_empty() {
+        for (_, config) in files.documents(2) {
+            groups = parse_sound_groups(config, false);
+            if !groups.is_empty() { break; }
         }
     }
-    (Vec::new(), 0)
+    (groups, settings.unwrap_or_default(), enabled)
 }
 
-pub(super) fn discover_sound_config(resources: &ResourceIndex) -> DesktopSoundConfig {
-    let mut candidates = vec![
-        "config/soundconf.xml".to_owned(),
-        "soundconf.xml".to_owned(),
-    ];
-    for startup in ["config/startup.xml", "startup.xml"] {
-        let Some(config) = resources.discover_startup_file(startup) else {
-            continue;
-        };
-        if let Some(name) = config.text(&[b"document", b"SOUNDCONFIG"]) {
-            let name = String::from_utf8_lossy(name).replace('\\', "/");
-            if !name.is_empty() {
-                candidates.push(name.clone());
-                if !name.contains('/') {
-                    let parent = Path::new(startup).parent().unwrap_or_else(|| Path::new(""));
-                    candidates.push(parent.join(&name).to_string_lossy().replace('\\', "/"));
-                }
-            }
-        }
-    }
-    candidates.sort();
-    candidates.dedup();
-    for name in candidates {
-        let Ok(bytes) = read_entry_with_fallback(resources, &name) else {
-            continue;
-        };
-        if let Ok(config) = parse_desktop_sound_config(&bytes) {
-            return config;
-        }
-    }
-    DesktopSoundConfig::default()
+#[cfg(test)]
+#[test]
+fn startup_routes_keep_independent_priority_and_refresh_on_reopen() -> Result<()> {
+    let scratch = crate::tests::TempDir::new();
+    let root = &scratch.0;
+    fs::create_dir_all(root.join("config"))?;
+    fs::create_dir_all(root.join("system/config"))?;
+    fs::write(root.join("config/startup.xml"), br#"<?xml version="1.0" encoding="UTF-8"?>
+        <document><SCREEN><width>40</width><v_width>32</v_width><height>24</height></SCREEN>
+        <GAME><flag><max>0</max></flag></GAME><ETC><heap>0</heap></ETC></document>"#)?;
+    fs::write(root.join("startup.xml"), br#"<?xml version="1.0" encoding="UTF-8"?>
+        <document><SCRIPT><start>kcs.int\old.kcs</start></SCRIPT><SCREEN><width>0</width></SCREEN>
+        <GAME><flag><max>99</max></flag></GAME></document>"#)?;
+    fs::write(root.join("system/config/startup.xml"), br#"<?xml version="1.0" encoding="UTF-8"?>
+        <document><ETC><heap>512</heap></ETC><SOUNDGROUP><group00><id>9</id></group00></SOUNDGROUP></document>"#)?;
+    fs::write(root.join("system/startup.xml"), br#"<?xml version="1.0" encoding="UTF-8"?>
+        <document><ETC><heap>1024</heap></ETC><GAME><autoselect>17</autoselect></GAME></document>"#)?;
+    let resources = ResourceIndex::scan(root)?;
+    let files = StartupFiles::new(&resources);
+    assert_eq!(files.start_entry().as_deref(), Some("kcs.int/old.kcs"));
+    assert!(discover_sound(&files).0.is_empty());
+    assert!(files.routes[2].get().is_none());
+    fs::write(root.join("startup.xml"), br#"<?xml version="1.0" encoding="UTF-8"?>
+        <document><SCRIPT><start>replacement.kcs</start></SCRIPT><ETC><heap>123</heap></ETC></document>"#)?;
+    assert_eq!(files.start_entry().as_deref(), Some("kcs.int/old.kcs"));
+    let settings = files.settings();
+    assert_eq!(settings.screen_size?, [32, 24]);
+    assert_eq!((settings.heap_size, settings.shared_slots, settings.auto_select), (512, Some(0), 17));
+    assert_eq!(discover_start_entry(&resources).as_deref(), Some("replacement.kcs"));
+    let reopened = HeadlessPlayer::open_with_save_root(root, root.join("profile"))?;
+    assert_eq!(reopened.default_entry.as_deref(), Some("replacement.kcs"));
+    assert_eq!((reopened.external_size, reopened.configured_shared_slots, reopened.auto_select), (123, 0, 17));
+    Ok(())
 }
 
+#[cfg(test)]
+#[test]
+fn startup_screen_uses_first_document_and_script_falls_back_independently() -> Result<()> {
+    let scratch = crate::tests::TempDir::new();
+    fs::create_dir(scratch.0.join("config"))?;
+    let first = scratch.0.join("config/startup.xml");
+    fs::write(&first, br#"<?xml version="1.0" encoding="UTF-8"?><document><ETC><heap>4</heap></ETC></document>"#)?;
+    fs::write(scratch.0.join("startup.xml"), br#"<?xml version="1.0" encoding="UTF-8"?>
+        <document><SCREEN><width>1280</width><height>720</height></SCREEN></document>"#)?;
+    fs::write(scratch.0.join("main.kcs"), b"fixture")?;
+    let resources = ResourceIndex::scan(&scratch.0)?;
+    let files = StartupFiles::new(&resources);
+    assert_eq!(files.start_entry().as_deref(), Some("main.kcs"));
+    assert_eq!(files.settings().screen_size?, [800, 600]);
+    fs::write(&first, br#"<?xml version="1.0" encoding="UTF-8"?>
+        <document><SCREEN><v_width>0</v_width></SCREEN></document>"#)?;
+    let error = StartupFiles::new(&resources).settings().screen_size.err().context("invalid SCREEN")?;
+    assert!(error.to_string().contains("config/startup.xml: 0x600"));
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn startup_sound_settings_and_groups_keep_independent_precedence() -> Result<()> {
+    let scratch = crate::tests::TempDir::new();
+    fs::write(scratch.0.join("startup.xml"), br#"<?xml version="1.0" encoding="UTF-8"?>
+        <document><SOUNDCONFIG>audio.xml</SOUNDCONFIG>
+        <SOUNDGROUP><group03><id>17</id></group03></SOUNDGROUP></document>"#)?;
+    let (groups, settings, enabled) = discover_sound(&StartupFiles::new(&ResourceIndex::scan(&scratch.0)?));
+    assert_eq!((groups[0].key, groups[0].id, settings.source_loaded, enabled), (3, 17, false, 0));
+    fs::write(scratch.0.join("audio.xml"), br#"<?xml version="1.0" encoding="UTF-8"?>
+        <document><MASTER><volume>43</volume></MASTER></document>"#)?;
+    fs::write(scratch.0.join("soundconf.xml"), br#"<?xml version="1.0" encoding="UTF-8"?>
+        <document><MASTER><volume>92</volume></MASTER>
+        <SOUNDGROUP><group02><id>9</id></group02></SOUNDGROUP></document>"#)?;
+    let (groups, settings, enabled) = discover_sound(&StartupFiles::new(&ResourceIndex::scan(&scratch.0)?));
+    assert_eq!((groups[0].key, groups[0].id, settings.master_volume, enabled), (9, 9, Some(43), 1));
+    Ok(())
+}
+
+#[cfg(test)]
 pub(super) fn parse_desktop_sound_config(bytes: &[u8]) -> Result<DesktopSoundConfig> {
     let config = ConfigXml::parse_runtime(bytes).map_err(|_| anyhow::anyhow!("sound XML is malformed"))?;
+    desktop_sound_config(&config)
+}
+
+fn desktop_sound_config(config: &ConfigXml) -> Result<DesktopSoundConfig> {
     let mut root = SoundXmlNode {
         name: b"document".to_vec(),
         text: Vec::new(),

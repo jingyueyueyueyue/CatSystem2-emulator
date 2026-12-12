@@ -319,6 +319,40 @@ pub trait CanvasReadback: std::any::Any + std::fmt::Debug + Send + Sync {
     fn as_any(&self) -> &dyn std::any::Any;
 }
 
+/// One CPU allocation from a retired device frame. Never keeps a device
+/// lease alive or borrows pixels from a still-published canvas or image.
+#[derive(Default)]
+pub struct CanvasReadbackScratch(Vec<u8>);
+
+impl CanvasReadbackScratch {
+    pub fn retire(&mut self, canvas: Canvas) {
+        if let CanvasStorage::Device(device) = canvas.pixels.storage
+            && let Some(device) = Arc::into_inner(device)
+            && let Some(pixels) = device.pixels.into_inner().and_then(Arc::into_inner)
+            && pixels.capacity() == device.bytes
+        {
+            self.0 = pixels;
+        }
+    }
+
+    #[track_caller]
+    pub fn try_pixels<'a>(&mut self, canvas: &'a Canvas) -> Result<&'a [u8]> {
+        if !self.0.is_empty() {
+            if let CanvasStorage::Device(device) = &canvas.pixels.storage
+                && device.bytes == self.0.len()
+            {
+                if device.pixels.get().is_none() {
+                    let mut recycled = device.recycled.lock().unwrap_or_else(|error| error.into_inner());
+                    if recycled.is_empty() { *recycled = std::mem::take(&mut self.0); }
+                }
+            } else {
+                self.0 = Vec::new();
+            }
+        }
+        canvas.try_pixels()
+    }
+}
+
 #[derive(Debug)]
 struct CanvasPixels {
     storage: CanvasStorage,
@@ -1066,13 +1100,28 @@ impl Canvas {
         ) else {
             return Ok(());
         };
-        self.pixels.try_make_cpu()?;
         if options.scale_x == 1.0
             && options.scale_y == 1.0
             && options.filter == ScaleFilter::Nearest
             && options.opacity == 255
             && options.mask.is_none()
         {
+            // An exact replacement never consumes the old canvas. Keep a
+            // shared source immutable until the next actual pixel mutation.
+            if bounds == (0, 0, self.width, self.height)
+                && options.position == Point::new(0, 0) && self.dimensions() == frame.dimensions()
+            {
+                if let FramePixelBytes::SharedVec(bytes) = &frame.pixels.bytes
+                    && bytes.capacity() == bytes.len()
+                {
+                    self.pixels = CanvasPixels::new(CanvasStorage::SharedCpu(Arc::clone(bytes)));
+                } else {
+                    self.pixels.overwrite().copy_from_slice(frame.pixels());
+                    memory_profile::copied(frame.pixels().len());
+                }
+                return Ok(());
+            }
+            self.pixels.try_make_cpu()?;
             let source_x = (i64::from(bounds.0) - i64::from(options.position.x)) as usize;
             let row_bytes = (bounds.2 - bounds.0) as usize * 4;
             for y in bounds.1..bounds.3 {
@@ -1084,6 +1133,7 @@ impl Canvas {
             }
             return Ok(());
         }
+        self.pixels.try_make_cpu()?;
         for y in bounds.1..bounds.3 {
             for x in bounds.0..bounds.2 {
                 let source_x =
@@ -2043,6 +2093,15 @@ impl RgbaFrame {
 
     pub fn pixels(&self) -> &[u8] {
         &self.pixels
+    }
+
+    /// Pixel storage retained by a frame, including unused vector capacity.
+    pub fn pixel_capacity_bytes(&self) -> usize {
+        match &self.pixels.bytes {
+            FramePixelBytes::Owned(bytes) => bytes.capacity(),
+            FramePixelBytes::Shared(bytes) => bytes.len(),
+            FramePixelBytes::SharedVec(bytes) => bytes.capacity(),
+        }
     }
 
     pub fn metadata(&self) -> FrameMetadata {

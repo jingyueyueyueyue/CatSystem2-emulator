@@ -182,7 +182,7 @@ impl Loads {
             return Err(rejected("M2 preparation target changed"));
         }
         if let Some(work) = pending.next.take() {
-            let resources = self.resources.get_or_insert_with(|| Arc::new(resources.clone())).clone();
+            let resources = resources.shared_snapshot(&mut self.resources);
             let job = Job { resources, work,
                 filter: pending.filter, result: Arc::downgrade(&pending.result), budget: self.budget.clone(),
                 #[cfg(test)] gate: self.gate.clone(),

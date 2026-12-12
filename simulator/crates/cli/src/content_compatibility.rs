@@ -19,6 +19,7 @@ pub struct CompatibilityAudit {
     pub script_evidence_authorizes_execution: bool,
     pub coverage: &'static str,
     pub calls_by_candidate_table: BTreeMap<String, NativeCallObservations>,
+    pub image_import_bindings: Vec<serde_json::Value>,
     pub risks: Vec<CompatibilityRisk>,
     pub risk_count_before_limit: usize,
     pub risk_limit: usize,
@@ -103,6 +104,7 @@ pub(super) fn audit_capabilities(scan: &GameScan, scripts: &ScriptAudit) -> Comp
         .with_fingerprint_variant(Some(&scan.engine.variant))
         .with_declared_quirks(declared.as_ref().ok().and_then(Option::as_ref));
     let mut calls_by_candidate_table = BTreeMap::<String, NativeCallObservations>::new();
+    let mut image_import_bindings = Vec::new();
     let mut risks = Vec::new();
     if let Err(error)=&declared {
         risks.push(CompatibilityRisk { code:"declared_compatibility_rejected",level:"evidence-conflict",
@@ -117,6 +119,12 @@ pub(super) fn audit_capabilities(scan: &GameScan, scripts: &ScriptAudit) -> Comp
             if let (Some(index), Some(width)) = (call.index, call.argument_bytes) {
                 calls_by_candidate_table.entry(program.host_table_hint.into()).or_default()
                     .observe(index, width as usize);
+            }
+            if image_import_bound(program.host_table_hint, call, resolver) {
+                if image_import_bindings.len() < 128 {
+                    image_import_bindings.push(image_import_site(&program.resource, call));
+                }
+                continue;
             }
             let key = (program.host_table_hint, call.index, call.argument_bytes);
             if !reviewed.insert(key) { continue; }
@@ -186,7 +194,21 @@ pub(super) fn audit_capabilities(scan: &GameScan, scripts: &ScriptAudit) -> Comp
         startup_entry, ordinary_table_recovered: ordinary.is_some(), startup_companion_recovered: companion.is_some(),
         script_evidence_authorizes_execution: false,
         coverage: "static ordinary constants/state-tree/sound ABI and identity-bound manifest; all PPI callback models use the runtime recognizer; particle/motion KCS registration remains separate; FES declaration validation is not platform-construction or command-semantic coverage; no dynamic execution inferred",
-        calls_by_candidate_table, risks, risk_count_before_limit, risk_limit: LIMIT,particle_plugins,quirk_review_draft }
+        calls_by_candidate_table, image_import_bindings, risks, risk_count_before_limit, risk_limit: LIMIT,particle_plugins,quirk_review_draft }
+}
+
+pub(super) fn image_import_bound(table: &str, call: &NativeCallSite, resolver: CapabilityResolver<'_>) -> bool {
+    table == "ordinary" && matches!(call.index, Some(1007 | 1008))
+        && call.argument_bytes == Some(4) && resolver.has_image_import()
+}
+
+pub(super) fn image_import_site(resource: &str, call: &NativeCallSite) -> serde_json::Value {
+    serde_json::json!({
+        "resource": resource, "candidate_table": "ordinary", "offset": call.instruction_offset,
+        "native_index": call.index, "argument_bytes": call.argument_bytes, "code": "img_import_bound",
+        "evidence": "registered 1007/1008 wrapper pair, kind 60 commands 577/578, one task DWORD",
+        "reachability_verified": false, "host_interaction_verified": false,
+    })
 }
 
 fn load_declared(scan:&GameScan)->Result<Option<DeclaredQuirks>,String> {
@@ -216,6 +238,9 @@ fn native_risk(program: &KcsProgramAudit, call: &NativeCallSite, resolver: Capab
                 "KCS 0x2b argument-width operand is not an immediate DWORD")
         } else if resolver.feature_constant(index).is_some() {
             return None;
+        } else if matches!(index, 1007 | 1008) {
+            ("img_import", "recovery-required", format!("ordinary slot {index} lacks a matching image import ABI"),
+                "requires both registered kind-60 wrappers and one task DWORD")
         } else if matches!(index, 688 | 689) {
             match resolver.state_tree() {
                 Some(spec) if spec.value.receiver == StateTreeReceiver::RemovedModelKind42 => (
@@ -285,7 +310,7 @@ pub(super) fn audit_fes_program(program: &FesProgram, name: &str, audit: &mut Sc
     }
 }
 
-fn startup_entry(resources: &cs2_runtime::ResourceIndex) -> Option<String> {
+pub(super) fn startup_entry(resources: &cs2_runtime::ResourceIndex) -> Option<String> {
     for name in ["config/startup.xml", "startup.xml", "system/config/startup.xml", "system/startup.xml"] {
         let Ok(bytes) = resources.read(name) else { continue; };
         let Ok(config) = cs2_formats::ConfigXml::parse_runtime(&bytes) else { continue; };

@@ -1,9 +1,10 @@
 //! Data-driven SHD selection; only independently understood equations execute.
 //! Repeated SHADER sections are intentional (one file has several FVF variants).
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use cs2_renderer::RgbaFrame;
-use cs2_runtime::ResourceIndex;
+use cs2_runtime::{ResourceIndex, resource_router::ResourceMode};
+use cs2_runtime::ResourceStamp;
 use super::{mesh::Material, string, word};
 #[path = "campanella_canvas_texture.rs"]
 mod texture;
@@ -183,13 +184,43 @@ fn compile(name: &str, header: &BTreeMap<String,String>, sections: &[(Vec<u8>,Ve
         fog:has("fogenable=<fog>;"),writes_fog})
 }
 
+// One preparation uses one texture policy. Resolve each material name normally
+// but decode a given file version or encrypted archive range only once.
+fn material_texture(
+    resources: &ResourceIndex, candidates: &[String], policy: [u32; 2],
+    decoded: &mut HashMap<ResourceStamp, Arc<RgbaFrame>>,
+) -> anyhow::Result<Option<Arc<RgbaFrame>>> {
+    for candidate in candidates {
+        let selected = resources.with_open_resource(candidate, ResourceMode::LooseFirst,
+            |source, metadata, read| -> anyhow::Result<_> {
+                let stamp = ResourceStamp::observe_metadata(source, metadata);
+                if let Some(frame) = stamp.as_ref().and_then(|key| decoded.get(key)) {
+                    return Ok((None, Arc::clone(frame)));
+                }
+                let bytes = read(64 * 1024 * 1024)?.ok_or_else(|| {
+                    cs2_runtime::RuntimeError::Archive("resource exceeds the supported 64 MiB limit".into())
+                })?;
+                let frame = crate::image_manager::decode_image_frame(&bytes, 0)?
+                    .ok_or_else(|| anyhow::anyhow!("MDL texture lacks frame0"))?;
+                let frame = texture::reduce(texture_canvas(frame)?, policy)?;
+                let current = stamp.filter(|key| ResourceStamp::observe(source).as_ref() == Some(key));
+                Ok((current, Arc::new(frame)))
+            })?;
+        if let Some((stamp, frame)) = selected.transpose()? {
+            if let Some(stamp) = stamp { decoded.insert(stamp, Arc::clone(&frame)); }
+            return Ok(Some(frame));
+        }
+    }
+    Ok(None)
+}
+
 impl Assets {
     pub(super) fn prepare(&mut self, resources:&ResourceIndex, encoding:crate::ScriptTextEncoding, texture_policy:[u32;2]) -> anyhow::Result<Vec<String>> {
         // 8ef17..8ef93: view copies configured min/mag and calls80540.
         // 80540 maps0/1/2 to D3D POINT/LINEAR/ANISOTROPIC, not identity.
         // The renderer ctor7df2a defaults both to POINT when absent.
-        let startup=resources.startup_configuration()?;
-        let filter=|key:&str| startup.as_ref().and_then(|xml|crate::xml_integer(xml,key)).unwrap_or(0);
+        let startup=resources.startup_configuration_ref()?;
+        let filter=|key:&str| startup.and_then(|xml|crate::xml_integer(xml,key)).unwrap_or(0);
         let min=filter("TEXTURE/filter_min");
         let mag=filter("TEXTURE/filter_mag");
         anyhow::ensure!(min<=1 && mag<=1,"MDL anisotropic/unknown texture filter lacks its actual sampler");
@@ -202,7 +233,9 @@ impl Assets {
             }
         }
         for archive in resources.archives() { for entry in &archive.entries {
-            if entry.name.to_ascii_lowercase().ends_with(".shd") {names.insert(entry.name.rsplit(['/', '\\']).next().unwrap_or(&entry.name).to_owned());}
+            if entry.name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("shd")) {
+                names.insert(entry.name.rsplit(['/', '\\']).next().unwrap_or(&entry.name).to_owned());
+            }
         }}
         if names.len()>512 {anyhow::bail!("MDL shader registry exceeds512 resources");}
         for name in names {
@@ -239,6 +272,7 @@ impl Assets {
         }
         let mut total=0usize;
         let mut absent=Vec::new();
+        let mut decoded = HashMap::new();
         for material in self.materials.values() {
             for name in &material.textures {
                 if self.textures.contains_key(name) {continue;}
@@ -246,24 +280,14 @@ impl Assets {
                 // creates no cache entry and does not unload the MDL graph.
                 // Keep the real router/patch order; only None is absence.
                 let candidates=resources.category_names(b"texture",&encoding.decode(name))?;
-                let mut bytes=None;
-                for candidate in &candidates {
-                    if let Some(found)=resources.read_mode(candidate,cs2_runtime::resource_router::ResourceMode::LooseFirst)? {
-                        bytes=Some(found);break;
-                    }
-                }
-                let Some(bytes)=bytes else {
+                let Some(frame) = material_texture(resources, &candidates, texture_policy, &mut decoded)? else {
                     absent.push(format!("texture={name:?} candidates={candidates:?}; source absent, no cache insertion"));
                     continue;
                 };
-                let frame=texture_canvas(crate::image_manager::decode_image_frame(&bytes,0)?
-                    .ok_or_else(||anyhow::anyhow!("MDL texture lacks frame0"))?)?;
-                // Keep the original byte name/cache identity. Reduced pixels
-                // go through the same normalized UV and SHD triangle sink.
-                let frame=texture::reduce(frame,texture_policy)?;
+                // Preserve the per-name working-set limit even for aliases.
                 total=total.checked_add(frame.pixels().len()).filter(|&size|size<=256*1024*1024)
                     .ok_or_else(||anyhow::anyhow!("MDL texture working set exceeds256MiB"))?;
-                self.textures.insert(name.clone(),Arc::new(frame));
+                self.textures.insert(name.clone(),frame);
             }
         }
         Ok(absent)
@@ -287,5 +311,83 @@ impl Assets {
             anyhow::bail!("kcView textured particle SHD lacks its recovered diffuse equation");
         }
         Ok(program)
+    }
+}
+
+#[cfg(test)]
+mod texture_tests {
+    use super::*;
+    use image::ImageEncoder;
+
+    fn texture_index(root: &std::path::Path, side: u32) -> anyhow::Result<ResourceIndex> {
+        std::fs::create_dir(root.join("texture"))?;
+        std::fs::write(root.join("startup.xml"), br#"<?xml version="1.0" encoding="UTF-8"?>
+            <document><INT><int00><name>texture</name><int>texture.int</int>
+            <dir>texture</dir><ext>bmp</ext></int00></INT></document>"#)?;
+        let mut bitmap = Vec::new();
+        let pixels = [34, 76, 128].repeat((side * side) as usize);
+        image::codecs::bmp::BmpEncoder::new(&mut bitmap)
+            .write_image(&pixels, side, side, image::ExtendedColorType::Rgb8)?;
+        std::fs::write(root.join("texture/grass.bmp"), bitmap)?;
+        Ok(ResourceIndex::scan(root)?)
+    }
+
+    fn aliases() -> Assets {
+        let mut assets = Assets::default();
+        let textures = ["grass", "grass.bmp", "texture.int/grass.bmp", "TEXTURE.INT/grass.bmp"];
+        for name in textures {
+            assets.materials.insert(name.as_bytes().to_vec(), Material {
+                diffuse: [1.; 4], shader: Vec::new(), textures: vec![name.as_bytes().to_vec()],
+            });
+        }
+        assets
+    }
+
+    #[test]
+    fn mdl_aliases_share_only_the_selected_version_within_one_policy() -> anyhow::Result<()> {
+        let root = crate::tests::TempDir::new();
+        let index = texture_index(&root.0, 16)?;
+        for shift in [0, 1, 2] {
+            let mut assets = aliases();
+            assert!(assets.prepare(&index, crate::ScriptTextEncoding::Cp932, [shift, 0])?.is_empty());
+            assert_eq!(assets.textures.len(), 4);
+            let first = &assets.textures[b"grass".as_slice()];
+            assert_eq!(first.width(), 16 >> shift);
+            assert!(assets.textures.values().all(|frame| Arc::ptr_eq(frame, first)));
+        }
+        let mut decoded = HashMap::new();
+        let names = index.category_names(b"texture", "grass")?;
+        let first = material_texture(&index, &names, [0; 2], &mut decoded)?.unwrap();
+        std::fs::write(root.0.join("texture/grass.bmp"), b"BMbroken")?;
+        assert!(material_texture(&index, &names, [0; 2], &mut decoded).is_err());
+        assert_eq!(&first.pixels()[..4], &[34, 76, 128, 255]);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "offline MDL source reuse benchmark"]
+    fn benchmark_mdl_aliases() -> anyhow::Result<()> {
+        let root = crate::tests::TempDir::new();
+        let index = texture_index(&root.0, 1024)?;
+        for sample in 0..14 {
+            let mut assets = aliases();
+            let started = std::time::Instant::now();
+            let (result, detail) = crate::perf_detail::HostPerfDetails::capture(false, || {
+                assets.prepare(&index, crate::ScriptTextEncoding::Cp932, [1, 0])
+            });
+            let elapsed = started.elapsed().as_micros();
+            assert!(result?.is_empty());
+            assert_eq!(assets.textures.len(), 4);
+            let unique = assets.textures.values().map(Arc::as_ptr).collect::<BTreeSet<_>>();
+            for image in assets.textures.values() {
+                assert_eq!(image.dimensions(), (512, 512));
+                assert_eq!(&image.pixels()[..4], &[34, 76, 128, 255]);
+            }
+            if sample >= 2 {
+                println!("mdl_alias sample={sample} us={elapsed} unique={} {}",
+                    unique.len(), detail.rows(0, sample, 0).trim());
+            }
+        }
+        Ok(())
     }
 }

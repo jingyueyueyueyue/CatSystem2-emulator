@@ -290,6 +290,7 @@ def build_workspace(environment: dict, tools: dict, release: bool, attempt,
         resource = story_replay_resource(target if no_build_cache else cache,
                                          environment, tools, attempt, simulator)
         environment["CS2_REPLAY_SOURCE_SHA256"] = attempt.source["sha256"]
+        environment["CS2_REPLAY_EXTERNAL_MANIFEST"] = "1"
         command.extend(("--", f"-Clink-arg={resource}"))
     log_path = archive / "build.log"
     attempt.run("build", command, env=environment, cwd=simulator)

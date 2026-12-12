@@ -232,8 +232,12 @@ impl Raster {
                 self.source_bytes -= source.bytes;
             }
         }
+        if severe || sources < self.source_cache_budget {
+            super::CachedTexture::trim_snapshots(&mut self.sources, if severe { 0 } else { sources / 4 });
+        }
         self.source_cache_budget = sources;
         if severe {
+            self.discard_plane_output();
             self.discard_atlas();
             self.uploads = Default::default();
             self.trim_android_work_caches(0);
@@ -257,6 +261,8 @@ impl Raster {
         let Ok(maps) = sample.maps else { return false; };
         self.bindings.clear();
         self.native.trim();
+        if action == MaintenanceAction::Retire { self.discard_plane_output(); }
+        super::CachedTexture::trim_snapshots(&mut self.sources, 0);
         for _ in 0..(self.sources.len() / 2).min(16) {
             if let Some(source) = self.sources.pop_front() { self.source_bytes -= source.bytes; }
         }

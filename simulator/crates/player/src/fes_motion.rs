@@ -101,7 +101,7 @@ struct Owner {
 struct CachedMotionProgram {
     program: Arc<KcsProgram>,
     layout: ExternalLayout,
-    version: Option<cs2_runtime::emote::EmoteArchiveVersion>,
+    version: Option<cs2_runtime::ResourceStamp>,
 }
 
 struct MotionNames {
@@ -1752,7 +1752,7 @@ fn load_program(
     owner: &mut Owner,
     raw_name: &[u8],
 ) -> Result<Option<(Arc<KcsProgram>, ExternalLayout)>> {
-    use cs2_runtime::emote::EmoteArchiveVersion;
+    use cs2_runtime::ResourceStamp;
     if !owner.resources.contains_key(raw_name) {
         owner.resources.insert(
             raw_name.to_vec(),
@@ -1772,7 +1772,7 @@ fn load_program(
             return Ok(Some((Arc::clone(&cached.program), cached.layout)));
         }
         if let Some(resource) = host.resources.resolve(name)? {
-            let version = EmoteArchiveVersion::observe(resource);
+            let version = ResourceStamp::observe(resource);
             if let Some(cached) = cached.filter(|cached| cached.version == version) {
                 return Ok(Some((Arc::clone(&cached.program), cached.layout)));
             }
@@ -1781,7 +1781,7 @@ fn load_program(
             }
             let program = Arc::new(KcsProgram::parse(&host.resources.read_candidate(resource)?)?);
             let external = fes_motion_external_layout(&program);
-            if version.is_some() && EmoteArchiveVersion::observe(resource) == version {
+            if version.is_some() && ResourceStamp::observe(resource) == version {
                 owner.programs.insert(key.into_owned(), CachedMotionProgram {
                     program: Arc::clone(&program), layout: external, version,
                 });

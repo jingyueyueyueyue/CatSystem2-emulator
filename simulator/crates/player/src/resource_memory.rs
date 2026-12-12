@@ -82,6 +82,11 @@ impl HeadlessPlayer {
         if policy.pressure != Pressure::Normal {
             data.tasks.render.trim_work_canvases();
         }
+        if policy.pressure == Pressure::Severe {
+            self.scene_compositor.trim_reusable_frames();
+            if let Some(jobs) = &self.scene_render_jobs { jobs.trim_reusable_frames(); }
+            data.prefetch_scratch = Default::default();
+        }
         super::fes_image_cache::set_cache_budget(unit);
         #[cfg(target_os = "android")]
         {

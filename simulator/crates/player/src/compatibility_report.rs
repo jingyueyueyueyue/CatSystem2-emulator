@@ -3,46 +3,39 @@ use super::*;
 
 impl CompatibilityReport {
     pub fn from_scan(scan: &GameScan) -> Self {
-        let mut resource_extensions = BTreeMap::new();
+        let mut resource_extensions = BTreeMap::<String, usize>::new();
         let mut binary_names = Vec::new();
-        let mut audio_formats = BTreeMap::new();
-        let mut video_formats = BTreeMap::new();
-        let mut save_formats = BTreeMap::new();
-        let mut script_formats = BTreeMap::new();
-        let mut all_resource_names = Vec::new();
-
-        for file in scan.resources.files() {
-            let name = file.relative_path.to_string_lossy().replace('\\', "/");
-            if is_binary_path(Path::new(&name)) {
-                binary_names.push(name.clone());
+        let mut count = |name: &str| {
+            let Some(ext) = resource_extension(name) else { return; };
+            let lower;
+            let key = if ext.bytes().any(|ch| ch.is_ascii_uppercase()) {
+                lower = ext.to_ascii_lowercase();
+                lower.as_str()
+            } else { ext };
+            if let Some(value) = resource_extensions.get_mut(key) {
+                *value += 1;
+            } else {
+                resource_extensions.insert(key.to_owned(), 1);
             }
-            all_resource_names.push(name);
+        };
+        for file in scan.resources.files() {
+            let name = file.relative_path.to_string_lossy();
+            count(&name);
+            if is_binary_path(&file.relative_path) {
+                binary_names.push(name.replace('\\', "/").to_ascii_lowercase());
+            }
         }
         for archive in scan.resources.archives() {
             for entry in &archive.entries {
-                all_resource_names.push(entry.name.replace('\\', "/"));
+                count(&entry.name);
             }
         }
-        for name in &all_resource_names {
-            let Some(extension) = resource_extension(name) else {
-                continue;
-            };
-            *resource_extensions.entry(extension.clone()).or_insert(0) += 1;
-            let target = match extension.as_str() {
-                "kcs" | "cst" | "fes" => Some(&mut script_formats),
-                "ogg" | "wav" | "mp3" | "wma" | "mid" | "midi" | "opus" | "flac" => {
-                    Some(&mut audio_formats)
-                }
-                "mpg" | "mpeg" | "m1v" | "mpv" | "m2v" | "webm" | "avi" | "mp4" | "mov" | "wmv" | "asf" => {
-                    Some(&mut video_formats)
-                }
-                "css" | "cs2save" | "sav" | "s00" | "s01" => Some(&mut save_formats),
-                _ => None,
-            };
-            if let Some(target) = target {
-                *target.entry(extension).or_insert(0) += 1;
-            }
-        }
+        let formats = |known: &[&str]| resource_extensions.keys()
+            .filter(|ext| known.contains(&ext.as_str())).cloned().collect::<Vec<_>>();
+        let script_formats = formats(&["kcs", "cst", "fes"]);
+        let audio_extensions = formats(&["ogg", "wav", "mp3", "wma", "mid", "midi", "opus", "flac"]);
+        let video_extensions = formats(&["mpg", "mpeg", "m1v", "mpv", "m2v", "webm", "avi", "mp4", "mov", "wmv", "asf"]);
+        let save_formats = formats(&["css", "cs2save", "sav", "s00", "s01"]);
 
         let primary_executable = select_host_executable(scan).or_else(|| {
             scan.engine
@@ -63,16 +56,12 @@ impl CompatibilityReport {
             .map(|summary| summary.imports.clone())
             .unwrap_or_default();
 
-        let lower_binary_names = binary_names
-            .iter()
-            .map(|name| name.to_ascii_lowercase())
-            .collect::<Vec<_>>();
         let lower_imports = imported_modules
             .iter()
             .map(|name| name.to_ascii_lowercase())
             .collect::<Vec<_>>();
         let has_module = |needle: &str| {
-            lower_binary_names
+            binary_names
                 .iter()
                 .any(|name| name.rsplit('/').next().is_some_and(|name| name == needle))
         };
@@ -101,21 +90,16 @@ impl CompatibilityReport {
         if imports_module("msvfw32.dll") {
             runtime_profiles.push("Video for Windows media path".to_string());
         }
-        if lower_binary_names
+        if binary_names
             .iter()
             .any(|name| name.contains("webmsplit") || name.contains("vp8decoder"))
         {
             runtime_profiles.push("DirectShow WebM/VP8 filter chain".to_string());
         }
-        if lower_binary_names
+        if binary_names
             .iter()
             .any(|name| name.contains("node") || name.contains("v8"))
-            || all_resource_names.iter().any(|name| {
-                matches!(
-                    resource_extension(name).as_deref(),
-                    Some("js" | "html" | "htm" | "mhtml")
-                )
-            })
+            || ["js", "html", "htm", "mhtml"].iter().any(|&ext| resource_extensions.contains_key(ext))
         {
             runtime_profiles.push("embedded web/JavaScript host markers".to_string());
         }
@@ -152,13 +136,9 @@ impl CompatibilityReport {
             })
             .count();
 
-        let audio_extensions = audio_formats.keys().cloned().collect::<Vec<_>>();
-        let video_extensions = video_formats.keys().cloned().collect::<Vec<_>>();
         let movie_decoder = movie::discover_ffmpeg().filter(|path| path.is_file());
         let movie_probe = movie::discover_ffprobe();
         let android_movie_decoder = MpegMovieHost::native_android_decoder_available();
-        let script_formats = script_formats.into_keys().collect::<Vec<_>>();
-        let save_formats = save_formats.into_keys().collect::<Vec<_>>();
         let mut boundaries = vec![
             "Only the simulator process is used; runtime EXE and DLL files are fingerprinted, never loaded or launched.".to_string(),
             "Hook, emotedriver, Steam, and other game-specific DLL side effects are reported as ABI markers but are not invoked.".to_string(),
@@ -203,13 +183,7 @@ impl CompatibilityReport {
         {
             boundaries.push("Game-specific hook/plugin calls may alter behavior beyond the portable script and resource interfaces.".to_string());
         }
-        if script_formats
-            .iter()
-            .any(|format| format == "cst" || format == "fes")
-            || all_resource_names
-                .iter()
-                .any(|name| resource_extension(name).as_deref() == Some("kcs"))
-        {
+        if !script_formats.is_empty() {
             boundaries.push("A detected script format does not imply complete scene, native-call, or menu coverage.".to_string());
         }
 
@@ -311,4 +285,28 @@ impl CompatibilityReport {
             boundaries,
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires CS2_BENCH_GAME; enable perf-allocations for caller-thread allocation counts"]
+fn benchmark_session_and_report() -> Result<()> {
+    let game = std::env::var_os("CS2_BENCH_GAME").context("expected CS2_BENCH_GAME")?;
+    let scratch = crate::tests::TempDir::new();
+    for sample in 0..10 {
+        let started = std::time::Instant::now();
+        let player = HeadlessPlayer::open_with_save_root(&game, &scratch.0)?;
+        let open_us = started.elapsed().as_micros();
+        let started = std::time::Instant::now();
+        let (report, detail) = crate::perf_detail::HostPerfDetails::capture(false, || {
+            player.compatibility_report()
+        });
+        let report_us = started.elapsed().as_micros();
+        if sample >= 2 {
+            println!("startup sample={sample} open_us={open_us} report_us={report_us} signature={} {}",
+                player.scan().engine.signature, detail.rows(0, sample, 0).trim());
+            println!("compatibility_fields {report:?}");
+        }
+    }
+    Ok(())
 }

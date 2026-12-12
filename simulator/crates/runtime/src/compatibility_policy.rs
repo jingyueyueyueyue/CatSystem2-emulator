@@ -153,13 +153,20 @@ impl CompatibilityPolicy {
     /// Retain the first four and then power-of-two occurrences per operation.
     /// Return true only when callers should also publish a text event.
     pub fn record(&mut self, diagnostic: CompatibilityDiagnostic) -> bool {
+        self.record_for_event(diagnostic).is_some()
+    }
+
+    pub fn record_for_event(&mut self, diagnostic: CompatibilityDiagnostic) -> Option<&CompatibilityDiagnostic> {
         let occurrence = self.occurrences.entry(diagnostic.operation).or_default();
         *occurrence = occurrence.saturating_add(1);
         let publish = *occurrence <= 4 || occurrence.is_power_of_two();
         if publish && self.diagnostics.len() < Self::MAX_DIAGNOSTICS {
             self.diagnostics.push(diagnostic);
-            true
-        } else { self.dropped = self.dropped.saturating_add(1); false }
+            self.diagnostics.last()
+        } else {
+            self.dropped = self.dropped.saturating_add(1);
+            None
+        }
     }
     pub fn diagnostics(&self) -> &[CompatibilityDiagnostic] { &self.diagnostics }
     pub fn dropped(&self) -> u64 { self.dropped }

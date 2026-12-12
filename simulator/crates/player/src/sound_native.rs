@@ -420,7 +420,7 @@ impl LoggingHost<'_> {
                 crate::perf_detail::audio_async_note(&format!("event=fast_forward_skip owner={owner} channel={channel} resource={resource:?}"));
                 return Ok(NativeReturn::Value(0));
             }
-            let Some(version) = cs2_runtime::emote::EmoteArchiveVersion::observe(&candidate) else {
+            let Some(version) = cs2_runtime::ResourceStamp::observe(&candidate) else {
                 self.data_services.sound_async.loads.remove(&owner);
                 self.note_sound_resource_failure("load", &resource, "sound material source is unavailable");
                 return Ok(NativeReturn::Value(0));
@@ -452,7 +452,7 @@ impl LoggingHost<'_> {
             return Ok(NativeReturn::Value(0));
         }
         if saved.material.is_none() {
-            let resources = self.data_services.sound_async.resources.get_or_insert_with(|| Arc::new(self.resources.clone())).clone();
+            let resources = self.resources.shared_snapshot(&mut self.data_services.material_resources);
             let cached = self.data_services.ordinary.cached_resource_with_source(&source.resource)
                 .filter(|cached| cached.source == source.candidate).map(|cached| &cached.bytes);
             match material::begin(resources, source.clone(), cached) {
@@ -487,7 +487,7 @@ impl LoggingHost<'_> {
         };
         let committing = std::time::Instant::now();
         let resource = source.resource.clone();
-        if cs2_runtime::emote::EmoteArchiveVersion::observe(&source.candidate).as_ref() != Some(&source.version) {
+        if cs2_runtime::ResourceStamp::observe(&source.candidate).as_ref() != Some(&source.version) {
             self.media.sound_channels.insert(channel, state);
             self.note_sound_resource_failure("load", &resource, "sound material source changed before installation");
             return Ok(NativeReturn::Value(0));
@@ -810,7 +810,6 @@ mod async_load_tests {
         let router = player.scan.resources.resource_router().cloned();
         player.scan.resources = cs2_runtime::ResourceIndex::scan(&_scratch.0).unwrap();
         if let Some(router) = router { player.scan.resources.set_resource_router(router).unwrap(); }
-        player.data_services.sound_async.resources = Some(Arc::new(player.scan.resources.clone()));
         let (material_ready, gate) = mpsc::channel();
         let (entered, material_entered) = mpsc::channel();
         MATERIAL_DELAYS.lock().unwrap().insert(_scratch.0.join(&name).to_string_lossy().into_owned(),

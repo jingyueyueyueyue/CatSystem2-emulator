@@ -111,6 +111,12 @@ impl SceneSnapshot {
         self.text.iter().filter(move |layer| range.contains(&(layer.priority as f32)))
     }
 
+    /// After worker preflight, move text into commands and release the draw
+    /// order as soon as capture finishes. Only legacy layers cross as a group.
+    pub(super) fn into_parts(self) -> (Vec<SceneDrawable>, Vec<fes_text::FesTextProjection>, LegacyLayers) {
+        (self.drawables, self.text, self.legacy)
+    }
+
     pub(super) fn draw_legacy_layers(&self, target: &mut Canvas) -> Result<()> {
         self.legacy.draw(target)
     }
@@ -120,7 +126,7 @@ impl SceneSnapshot {
     }
 
     pub(super) fn stateless_signature(
-        &self, player: &HeadlessPlayer, prefix: Option<&[scene_compositor::SceneImage]>,
+        &self, player: &mut HeadlessPlayer, prefix: Option<&[scene_compositor::SceneImage]>,
         graphics: &mut Option<RgbaFrame>,
     ) -> Result<Option<StatelessScene>> {
         if self.text.iter().any(|layer| layer.options.mask.is_some())
@@ -152,7 +158,7 @@ impl SceneSnapshot {
             if drawable.kind != 2 { return Ok(None); }
             let source = if planes.state(id).is_some_and(|state| state.shape == plane_native::PlaneShape::Canvas) {
                 if planes.vram_overflow.is_some() { return Ok(None); }
-                Some(scene_compositor::graphics_source(&player.graphics_canvas, graphics)?)
+                Some(scene_compositor::graphics_source(&mut player.graphics_canvas, graphics)?)
             } else { None };
             if let Some(plane) = plane_native::capture_scene_plane(&player.scene_nodes[&id], planes,
                 source, &player.movie_host.planes.cameras, &player.movie_host.planes.projection)?

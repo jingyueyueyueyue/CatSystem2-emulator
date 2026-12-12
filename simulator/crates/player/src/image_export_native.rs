@@ -35,6 +35,17 @@ impl Kind {
 }
 
 impl LoggingHost<'_> {
+    pub(super) fn image_import_library(&self) -> anyhow::Result<String> {
+        let application = super::language_platform::image_export_path_fields(
+            self.resources, &self.data_services.language.platform,
+        )?;
+        // The original default library is named imglib. Relocate it beneath
+        // this session's private save root when startup omits FOLDER/imglib.
+        if application[2].is_empty() { return Ok("imglib".into()); }
+        let fields = PathFields { application, save: self.storage.save_root };
+        Ok(String::from_utf16(&fields.library_path()?)?)
+    }
+
     /// Shared original 66c3d0/66c700 filename-marker contract. Tweet1018
     /// uses signed narrow literal widening; Tweet1019 uses proper wide text.
     pub(super) fn expand_tweet_application_path(&self, input: &[u8], wide_input: bool) -> Result<Vec<u16>> {
@@ -171,7 +182,7 @@ fn encode(frame: &RgbaFrame, kind: Kind) -> std::result::Result<Vec<u8>, String>
     Ok(output)
 }
 
-fn private_path(root: &Path, name: &str) -> anyhow::Result<PathBuf> {
+pub(super) fn private_path(root: &Path, name: &str) -> anyhow::Result<PathBuf> {
     let normalized = name.replace('\\', "/");
     let path = Path::new(&normalized);
     // %save% is the real private binding, which may itself be absolute.

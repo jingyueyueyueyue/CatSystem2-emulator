@@ -856,6 +856,7 @@ fn replay(
             if release.is_some() || release_pending.is_some() {
                 None
             } else {
+                if sent_events > player.events().len() { sent_events = 0; }
                 controller.observe_lifecycle_events(player.events(), sent_events);
                 match controller.poll(&mut player, completed, output)? {
                     story_route::Decision::Wait => None,
@@ -1133,6 +1134,8 @@ fn replay(
             } else {
                 player.advance_host_frame(20_000)
             };
+            if sent_events > player.events().len() { sent_events = 0; }
+            if sent_logs > player.log().len() { sent_logs = 0; }
             if let Some(controller) = route.as_deref_mut() {
                 controller.observe_lifecycle_events(player.events(), sent_events);
             }

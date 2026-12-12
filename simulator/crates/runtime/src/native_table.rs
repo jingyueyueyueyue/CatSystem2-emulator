@@ -88,6 +88,16 @@ const SINGLE_TARGET_MESSAGE_PREFIX: &[u8] =
 \x6a\x00\x6a\x00\x6a\x00\x68";
 const SINGLE_TARGET_MESSAGE_TAIL: &[u8] =
     b"\x52\x8b\x51\x04\x52\xff\xd0\xb8\x02\x00\x00\x00\xc2\x10\x00";
+// Grisaia3 FHD 140fc0/140f80 and EX1 1ac170/1ac130. Both wrappers
+// address the first DWORD's task and supply three zero data words. Only the
+// second wrapper publishes the response through the VM result pointer.
+const IMAGE_IMPORT_START: &[u8] =
+    b"\x8b\x4c\x24\x08\x8d\x44\x24\x08\x50\x8b\x44\x24\x10\x6a\0\x8b\x11\x6a\0\x6a\0\
+      \x68\x41\x02\0\0\xff\x30\xff\x71\x04\xff\x52\x10\xb8\x02\0\0\0\xc2\x10\0";
+const IMAGE_IMPORT_POLL: &[u8] =
+    b"\x8b\x4c\x24\x08\x8d\x44\x24\x08\x50\x8b\x44\x24\x10\x6a\0\x8b\x11\x6a\0\x6a\0\
+      \x68\x42\x02\0\0\xff\x30\xff\x71\x04\xff\x52\x10\x8b\x4c\x24\x10\x8b\x44\x24\x08\
+      \x89\x01\xb8\x01\0\0\0\xc2\x10\0";
 // Slot 661 resolves two VM addresses, then sends message 358 with two
 // float3 scratch buffers. The wrapper copies both in order on return.
 const CAMERA_DIRECTION_WRAPPER: &[u8] =
@@ -545,6 +555,7 @@ pub enum RenderArgumentOrder {
 
 #[derive(Debug)]
 pub struct StartupCompanionNatives {
+    pub image_import: bool,
     pub native439_continue: bool,
     pub native925_zero: bool,
     pub null_task_factory: NullTaskFactory,
@@ -566,10 +577,47 @@ pub struct StartupCompanionNatives {
     pub raster_finalize_passthrough: bool,
 }
 
+/// Resolve the evidence hierarchy once. The player installs the selected
+/// capabilities without interpreting PE layout or choosing companion files.
+pub struct StartupBindings {
+    pub ordinary: Option<OrdinaryNativeTable>,
+    pub from_executable: bool,
+    pub companion: Option<StartupCompanionNatives>,
+    pub shared_slots: Option<usize>,
+    pub kc_view: bool,
+    pub emote: bool,
+    pub message_list: Option<u32>,
+}
+
+impl StartupBindings {
+    pub fn resolve_startup(scan: &GameScan, entry: Option<&str>) -> Self {
+        let executable = OrdinaryNativeTable::from_game_executable(scan);
+        let from_executable = executable.is_some();
+        let ordinary = executable.or_else(|| OrdinaryNativeTable::flat_companion_natives(scan, entry?));
+        let companion = if ordinary.is_none() {
+            entry.and_then(|name| OrdinaryNativeTable::startup_companion_natives(scan, name))
+        } else { None };
+        let table = ordinary.as_ref();
+        let startup = companion.as_ref();
+        Self {
+            shared_slots: table.and_then(OrdinaryNativeTable::shared_slots_default)
+                .or_else(|| startup.and_then(|contract| contract.shared_slots_default)),
+            kc_view: table.is_some_and(OrdinaryNativeTable::kc_view_binding)
+                || startup.is_some_and(|contract| contract.kc_view_binding),
+            emote: table.is_some_and(OrdinaryNativeTable::emote_task_family)
+                || startup.is_some_and(|contract| contract.emote_task_family),
+            message_list: table.and_then(OrdinaryNativeTable::message_list_base)
+                .or_else(|| startup.and_then(|contract| contract.message_list_base)),
+            ordinary, from_executable, companion,
+        }
+    }
+}
+
 /// Supported outcomes and argument layouts recovered from a registered
 /// ordinary VM native table in a PE32 image. The executable is read as data only.
 #[derive(Debug)]
 pub struct OrdinaryNativeTable {
+    image_import: bool,
     constants: BTreeMap<u32, ConstantNativeReturn>,
     byte_string_split: bool,
     immediate_task_messages: BTreeMap<u32, u32>,
@@ -667,6 +715,7 @@ impl OrdinaryNativeTable {
         }
         let table = Self::from_archive_companion(scan, &startup.location, Self::from_pe)?;
         Some(StartupCompanionNatives {
+            image_import: table.has_image_import(),
             native439_continue: table.constant(439) == Some(ConstantNativeReturn::Continue),
             native925_zero: table.feature_constant(925) == Some(ConstantNativeReturn::Value(0)),
             null_task_factory: table.null_task_factory(),
@@ -858,6 +907,8 @@ impl OrdinaryNativeTable {
             entries.get(450).and_then(|&(_, bytes)| fes_control_command(450, bytes)),
             entries.get(666).and_then(|&(_, bytes)| fes_control_command(666, bytes)),
         ];
+        let image_import = entries.get(1007).is_some_and(|(_, body)| body.starts_with(IMAGE_IMPORT_START))
+            && entries.get(1008).is_some_and(|(_, body)| body.starts_with(IMAGE_IMPORT_POLL));
         let immediate_task_messages = entries
             .iter()
             .enumerate()
@@ -1053,6 +1104,7 @@ impl OrdinaryNativeTable {
             constants,
             byte_string_split,
             immediate_task_messages,
+            image_import,
             camera_direction_query,
             model_position_query,
             model_local_transform_queries,
@@ -1168,6 +1220,9 @@ impl OrdinaryNativeTable {
     pub fn scene_tool_commands(&self) -> SceneToolCommands {
         self.scene_tool_commands
     }
+
+    /// Both kind-60 wrappers match the recovered start and completion ABI.
+    pub fn has_image_import(&self) -> bool { self.image_import }
 
     /// Message code sent by the registered two-argument wrapper.
     pub fn immediate_task_message(&self, index: u32) -> Option<u32> {
@@ -1687,6 +1742,22 @@ mod tests {
         set_slot(&mut bytes, 927, BASE + CODE_RVA + (TABLE - CODE - 4) as u32);
         set_registration(&mut bytes, REGISTER, BASE + TABLE_RVA);
         bytes
+    }
+
+    #[test]
+    fn image_import_requires_both_registered_wrappers_and_the_poll_result_store() {
+        let mut pe = sample_pe();
+        for (slot, at, body) in [(1007, 0x100, IMAGE_IMPORT_START), (1008, 0x140, IMAGE_IMPORT_POLL)] {
+            set_slot(&mut pe, slot, BASE + CODE_RVA + at as u32);
+            pe[CODE + at..CODE + at + body.len()].copy_from_slice(body);
+        }
+        let recognized = |pe: &[u8]| OrdinaryNativeTable::from_pe(pe).is_some_and(|table| table.has_image_import());
+        assert!(recognized(&pe));
+        pe[CODE + 0x140 + 42] ^= 1;
+        assert!(!recognized(&pe));
+        pe[CODE + 0x140 + 42] ^= 1;
+        set_slot(&mut pe, 1007, BASE + CODE_RVA + 0x20);
+        assert!(!recognized(&pe));
     }
 
     #[test]

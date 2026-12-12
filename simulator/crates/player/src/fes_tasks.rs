@@ -2532,10 +2532,10 @@ impl FesTask {
         candidate: &cs2_runtime::ResourceCandidate,
         prepared: std::sync::Arc<script_load::Prepared>,
     ) -> Result<FesRuntime> {
-        let script_load::Prepared { bytes, document, interpreter, .. } = std::sync::Arc::unwrap_or_clone(prepared);
+        let script_load::Prepared { source, document, interpreter, .. } = std::sync::Arc::unwrap_or_clone(prepared);
         let mut runtime = self.assemble_runtime(document, FesScriptDriver::from_interpreter(interpreter));
         let driver = runtime.driver.as_mut().unwrap();
-        let source = FesPatchSource::new(&bytes);
+        let source = source.source();
         use cs2_runtime::resource_router::FesPatchRuleKind as Rule;
         let declared = host.resources.resource_router().map_or_else(Vec::new, |router| {
             router.fes_patch_rules_for_source(host.resources, candidate, &source)
@@ -2545,7 +2545,7 @@ impl FesTask {
         driver.set_rebellions_message_fes_source(declared.contains(&Rule::RebellionsMessage)
             || is_rebellions_message_fes_source(&source, || host.matches_rebellions_executable()));
         driver.bounded_message_fes_source = Some(declared.contains(&Rule::BoundedMessage)
-            || bounded_message_fes_identity(host).is_some_and(|(size, sha)| bytes.len() as u64 == size
+            || bounded_message_fes_identity(host).is_some_and(|(size, sha)| source.bytes().len() as u64 == size
                 && source.sha256() == sha));
         driver.neko_message_fes_source = Some(declared.contains(&Rule::NekoMessage) || is_neko_message_fes_source(host, &source));
         driver.newton_message_fes_source = Some(declared.contains(&Rule::NewtonMessage)
