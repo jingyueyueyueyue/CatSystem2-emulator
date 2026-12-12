@@ -205,7 +205,10 @@ def sample(args, launch_library_game=None, archive_profile=None):
             raise ValueError(f"Invalid CS2 debug property {name!r}={value!r}")
         properties[name] = value
     prior = {key: adb("shell", "getprop", key).strip() for key in properties}
+    disabled = package == PACKAGE and f"package:{PACKAGE}" in adb("shell", "pm", "list", "packages", "-d", PACKAGE).splitlines()
     try:
+        if disabled:
+            adb("shell", "pm", "enable", "--user", "current", package)
         for key, value in properties.items():
             adb("shell", f"setprop {key} {shlex.quote(value)}")
         thermal("start")
@@ -270,8 +273,12 @@ def sample(args, launch_library_game=None, archive_profile=None):
             finally:
                 capture.close()
     finally:
-        thermal("end")
-        adb("shell", "am", "force-stop", package)
+        try:
+            thermal("end")
+            adb("shell", "am", "force-stop", package)
+        finally:
+            if disabled:
+                adb("shell", "pm", "disable-user", "--user", "current", package)
         if launch_library_game is not None:
             adb("shell", "rm", "-f", "/data/local/tmp/cs2-regression-ui.xml")
         for key, value in prior.items():

@@ -21,6 +21,23 @@ from android_workspace import (
 )
 from generate_android_host_contract import fnv
 
+
+def isolate_test_launcher(project: Path) -> None:
+    """Benchmarks launch PlayerActivity directly. Keep the regular library icon unique."""
+    launcher = project / "launcher"
+    if 'applicationId = "io.jingyue.shiori.perf"' not in (launcher / "build.gradle.kts").read_text("utf-8"):
+        raise ValueError("Expected the isolated performance application ID")
+    manifest = launcher / "src/main/AndroidManifest.xml"
+    text = manifest.read_text(encoding="utf-8")
+    isolated = text.replace('android:label="Shiori"', 'android:label="Shiori Perf"')
+    isolated = re.sub(r'^\s*<category android:name="android\.intent\.category\.LAUNCHER"\s*/>\s*$',
+                      '', isolated, flags=re.MULTILINE)
+    if "android.intent.category.LAUNCHER" in isolated:
+        raise ValueError("Unexpected performance launcher intent filter")
+    if isolated != text:
+        manifest.write_text(isolated, encoding="utf-8")
+
+
 def package_shiori(args: argparse.Namespace, native_apk: Path, host: Path | None = None) -> Path:
     project = args.cache / "shiori"
     if not project.exists():
@@ -41,6 +58,7 @@ def package_shiori(args: argparse.Namespace, native_apk: Path, host: Path | None
         end = source.index("/>", start)
         activity = source[start:end].replace('android:exported="false"', 'android:exported="true"')
         manifest.write_text(source[:start] + activity + source[end:], encoding="utf-8")
+    isolate_test_launcher(project)
     if host is not None:
         shutil.copy2(host / "app/src/main/java/org/catsystem2/player/HostWire.java",
                      project / "engine-cs2/src/main/java/org/catsystem2/player/HostWire.java")

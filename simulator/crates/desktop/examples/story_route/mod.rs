@@ -2425,10 +2425,7 @@ mod tests {
 
     #[test]
     fn daydream_enter_requires_an_exact_guarded_chain_and_terminal_probe() {
-        let scenario: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../../scripts/analysis/pc_story_17_r18_to_r25_guarded_enter.json"
-        )).unwrap();
-        let route = scenario["17"]["route"].clone();
+        let route: serde_json::Value = serde_json::from_str(include_str!("fixtures/guarded_enter.json")).unwrap();
         let validate = |route| Controller::from_route(serde_json::from_value::<Route>(route).unwrap());
         let controller = validate(route.clone()).unwrap();
         assert!(controller.route.steps[..2].iter().all(|step| step.is_daydream_enter()));
@@ -2716,10 +2713,8 @@ mod tests {
 
     #[test]
     fn island_36_stage_once_requires_a_same_instance_terminal_prompt() {
-        let scenario: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../../scripts/analysis/pc_story_island_novel_36_stage_once.json"
-        )).unwrap();
-        let controller = Controller::from_route(serde_json::from_value::<Route>(scenario["3"]["route"].clone()).unwrap()).unwrap();
+        let route: serde_json::Value = serde_json::from_str(include_str!("fixtures/island_novel_36_stage_once.json")).unwrap();
+        let controller = Controller::from_route(serde_json::from_value::<Route>(route).unwrap()).unwrap();
         let steps = &controller.route.steps;
         assert!(steps[12].same_novel_window && steps[12].expects_same_novel_prompt());
         assert_eq!(steps[12].wait.record, Some(270));
@@ -2768,10 +2763,7 @@ mod tests {
 
     #[test]
     fn neko_opening_guard_accepts_only_the_proven_mouse_path() {
-        let scenario: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../../scripts/analysis/pc_story_neko_first_press_once.json"
-        )).unwrap();
-        let route = scenario["1"]["route"].clone();
+        let route: serde_json::Value = serde_json::from_str(include_str!("fixtures/neko_first_press_once.json")).unwrap();
         let validate = |route| Controller::from_route(serde_json::from_value::<Route>(route).unwrap());
         let controller = validate(route.clone()).unwrap();
         let step = &controller.route.steps[1];
@@ -2909,10 +2901,7 @@ mod tests {
 
     #[test]
     fn island_exact_window_segments_link_in_both_directions() {
-        let scenario: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../../scripts/analysis/pc_story_island_novel_45_prompt_to_fullwnd_46_probe.json"
-        )).unwrap();
-        let mut route = scenario["3"]["route"].clone();
+        let mut route: serde_json::Value = serde_json::from_str(include_str!("fixtures/island_novel_45_prompt_to_fullwnd_46_probe.json")).unwrap();
         let validate = |route| Controller::from_route(serde_json::from_value::<Route>(route).unwrap());
         assert!(validate(route.clone()).is_ok());
 
@@ -2945,10 +2934,7 @@ mod tests {
 
     #[test]
     fn novel_to_full_window_can_continue_once_to_an_exact_novel_stop() {
-        let scenario: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../../scripts/analysis/pc_story_island_fullwnd_32_once.json"
-        )).unwrap();
-        let route = scenario["3"]["route"].clone();
+        let route: serde_json::Value = serde_json::from_str(include_str!("fixtures/island_fullwnd_32_once.json")).unwrap();
         let validate = |route| Controller::from_route(serde_json::from_value::<Route>(route).unwrap());
         let controller = validate(route.clone()).unwrap();
         let full = &controller.route.steps[7];
@@ -2982,10 +2968,7 @@ mod tests {
 
     #[test]
     fn novel_segment_requires_an_exact_guarded_chain_and_an_input_free_end() {
-        let scenario: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../../scripts/analysis/pc_story_island_novel_33_segment.json"
-        )).unwrap();
-        let route = scenario["3"]["route"].clone();
+        let route: serde_json::Value = serde_json::from_str(include_str!("fixtures/island_novel_33_segment.json")).unwrap();
         let validate = |route| Controller::from_route(serde_json::from_value::<Route>(route).unwrap());
         let controller = validate(route.clone()).unwrap();
         assert!(controller.route.steps[8..11].iter().all(|step| step.same_novel_window));
@@ -3015,10 +2998,7 @@ mod tests {
 
     #[test]
     fn island_novel_to_meswnd_requires_exact_receipt_and_input_free_terminal_probe() {
-        let scenario: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../../scripts/analysis/pc_story_island_novel_52_to_meswnd_53_probe.json"
-        )).unwrap();
-        let route = scenario["3"]["route"].clone();
+        let route: serde_json::Value = serde_json::from_str(include_str!("fixtures/island_novel_52_to_meswnd_53_probe.json")).unwrap();
         let validate = |route| Controller::from_route(serde_json::from_value::<Route>(route).unwrap());
         let controller = validate(route.clone()).unwrap();
         let last = controller.route.steps.len() - 1;
@@ -3047,10 +3027,7 @@ mod tests {
 
     #[test]
     fn island_meswnd_single_press_requires_an_exact_guarded_successor() {
-        let scenario: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../../scripts/tools/pc_story_island_meswnd_53_to_54_probe.json"
-        )).unwrap();
-        let route = scenario["3"]["route"].clone();
+        let route: serde_json::Value = serde_json::from_str(include_str!("fixtures/island_meswnd_53_to_54_probe.json")).unwrap();
         let validate = |route| Controller::from_route(serde_json::from_value::<Route>(route).unwrap());
         let controller = validate(route.clone()).unwrap();
         let last = controller.route.steps.len() - 1;
@@ -3069,10 +3046,7 @@ mod tests {
 
     #[test]
     fn novel_segment_allows_only_a_guarded_terminal_same_record_prompt() {
-        let scenario: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../../scripts/analysis/pc_story_island_novel_35_prompt_probe.json"
-        )).unwrap();
-        let route = scenario["3"]["route"].clone();
+        let route: serde_json::Value = serde_json::from_str(include_str!("fixtures/island_novel_35_prompt_probe.json")).unwrap();
         let validate = |route| Controller::from_route(serde_json::from_value::<Route>(route).unwrap());
         let controller = validate(route.clone()).unwrap();
         let first_stage = &controller.route.steps[10];
@@ -3112,10 +3086,7 @@ mod tests {
 
     #[test]
     fn guarded_prompt_continuation_requires_an_explicit_second_press_and_a_later_checkpoint() {
-        let scenario: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../../scripts/analysis/pc_story_island_novel_35_prompt_once.json"
-        )).unwrap();
-        let route = scenario["3"]["route"].clone();
+        let route: serde_json::Value = serde_json::from_str(include_str!("fixtures/island_novel_35_prompt_once.json")).unwrap();
         let validate = |route| Controller::from_route(serde_json::from_value::<Route>(route).unwrap());
         let controller = validate(route.clone()).unwrap();
         let steps = &controller.route.steps;

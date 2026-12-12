@@ -21,6 +21,13 @@ local.properties
 *.jks
 *.keystore
 *.log
+*.py[cod]
+*.idsig
+*.cs2save
+*.sav
+*.bak
+.env
+.env.*
 
 # AI assistant session memory stays local.
 /.workbuddy/
