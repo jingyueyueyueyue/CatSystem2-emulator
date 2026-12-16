@@ -129,6 +129,47 @@ fn automove_and_restoremove_dispatch_ordered_pointer_requests() -> Result<()> {
 }
 
 #[test]
+fn gallery_button_waits_for_fade_then_exits_once() -> Result<()> {
+    let section = |header: &[u8], base, lines: &[&[u8]]| cs2_script::FesSection {
+        header: header.to_vec(),
+        lines: lines.iter().enumerate().map(|(index, line)| cs2_script::FesLine {
+            offset: base + index, bytes: line.to_vec(),
+        }).collect(),
+    };
+    let document = FesDocument { sections: vec![
+        section(b"START", 0, &[b"wait 100"]),
+        section(b"item.PUSH_L", 10, &[b"call FADE", b"exit 9", b"next SLEEP"]),
+        section(b"FADE", 20, &[b"wait"]),
+        section(b"SLEEP", 30, &[]),
+    ] };
+    let mut driver = FesScriptDriver::new(&document)?;
+    let mut shared = ExpressionState::default();
+    while driver.initialization_pending() {
+        driver.advance_initialization(&mut shared)?;
+    }
+    assert!(matches!(driver.advance(1, &mut shared, 32)?, FesDriverEffect::Waiting { .. }));
+    let scope = driver.begin_media_notification_scope();
+    driver.on_input(FesDriverInput {
+        code: 2, event: Some(b"PUSH_L".to_vec()),
+        target: Some(FesDriverTarget {
+            name: b"item".to_vec(), bank: 0, default_group: None, value: 17,
+        }),
+    })?;
+    for _ in 0..16 {
+        if driver.advance_media_notification(2, &mut shared)?.is_none() { break; }
+    }
+    assert!(!driver.has_media_notification_work());
+    driver.end_media_notification_scope(scope);
+    assert!(matches!(driver.advance(3, &mut shared, 32)?,
+        FesDriverEffect::Waiting { wait: FesDriverWait::Control { .. }, handler_local: false }));
+    assert!(driver.resume_control(b""));
+    assert!(matches!(driver.advance(4, &mut shared, 32)?, FesDriverEffect::Exit(9)));
+    assert!(matches!(driver.advance(4, &mut shared, 32)?, FesDriverEffect::Frame));
+    assert_eq!(driver.interpreter.current_block(), b"SLEEP");
+    Ok(())
+}
+
+#[test]
 fn routed_click_reaches_next_title_poll_only_once() {
     let (mut driver, mut shared) = driver(&[b"if (_CLICK_L_==17)", b"exit 42", b"endif"]);
     assert!(matches!(

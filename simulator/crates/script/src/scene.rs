@@ -1836,6 +1836,13 @@ impl FesInterpreter {
         self.calls.len()
     }
 
+    /// Inspect the immediate caller without consuming its return address.
+    pub fn caller_continuation(&self) -> Option<&[u8]> {
+        let frame = self.calls.last()?;
+        self.program.blocks.get(frame.block)?.lines.get(frame.pc)
+            .map(|line| line.bytes.as_slice())
+    }
+
     pub fn discard_calls_above(&mut self, depth: usize) {
         self.calls.truncate(depth);
     }

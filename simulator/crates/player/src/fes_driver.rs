@@ -910,6 +910,26 @@ impl FesScriptDriver {
             match event {
                 FesEvent::Wait(count) => return self.install_frame_wait(frame, count),
                 FesEvent::WaitFrame => {
+                    // A button can call a fade helper immediately before exiting
+                    // the panel. A notification cannot sleep, so hand the helper
+                    // and its return address to the ordinary motion-wait pump.
+                    // Finishing locally here would discard the caller's exit.
+                    if self.handler.as_ref().is_some_and(|handler|
+                        handler.phase == HandlerPhase::Object
+                            && self.interpreter.call_depth() == handler.depth + 1)
+                        && self.interpreter.at_block_end()
+                        && self.interpreter.caller_continuation().is_some_and(|line|
+                            line.split(|b| b.is_ascii_whitespace()).find(|word| !word.is_empty())
+                                == Some(b"exit".as_slice()))
+                    {
+                        let transfer = self.finish_handler(true)?;
+                        // The press started this fade. Only new input may skip it.
+                        self.finish_click_input_frame();
+                        self.install_wait(FesDriverWait::Control {
+                            kind: Vec::new(), arguments: Vec::new(), entered: frame,
+                        })?;
+                        return Ok(transfer);
+                    }
                     return self.install_wait(FesDriverWait::Control {
                         kind: Vec::new(), arguments: Vec::new(), entered: frame,
                     });

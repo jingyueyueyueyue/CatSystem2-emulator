@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / 'scripts/build'))
 from android_workspace import build_cache_directory, host_c_compiler, source_snapshot
 
 EXPECTED = {
+    'gallery_button_waits_for_fade_then_exits_once',
     'gallery_explicit_bank_priority_keeps_title_button_above_background',
     'gallery_missing_plane_binding_keeps_pixels_on_owning_list',
 }
