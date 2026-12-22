@@ -1,8 +1,14 @@
 # CatSystem2 Emulator
 
-基于 Rust 重新实现的开源 **CatSystem2** 视觉小说引擎，支持 **Windows** 与 **Android** 平台。
+用 Rust 实现的 **CatSystem2** 视觉小说引擎，支持 Windows 和 Android。可以独立运行，也可以在 [Shiori](https://github.com/jingyueyueyueyue/Shiori) 书架中与 Majiro、EntisGLS 游戏一起管理。
 
 只需要自备游戏本体目录，播放器即可直接读取游戏内的脚本、图片、音视频与 `.int` 封包文件并运行。**本仓库与安装包均不内置任何游戏资源。**
+
+## 致谢
+
+感谢 [Boa](https://github.com/boa-dev/boa) 提供 JavaScript 运行环境，[wgpu](https://github.com/gfx-rs/wgpu) 提供图形后端，[fontdue](https://github.com/mooman219/fontdue) 和 [ttf-parser](https://github.com/harfbuzz/ttf-parser) 支持文字绘制，[Lewton](https://github.com/RustAudio/lewton) 与 [FFmpeg](https://github.com/FFmpeg/FFmpeg) 支持音视频播放。
+
+感谢 [KatzeSystem2](https://github.com/Alphaly2K/KatzeSystem2)、[TriggersTools.CatSystem2](https://github.com/trigger-segfault/TriggersTools.CatSystem2) 和 [catsystem-py](https://github.com/trigger-segfault/catsystem-py) 分享的格式资料。这些项目用于研究参考，未链接进播放器。详见[第三方项目与许可](simulator/THIRD_PARTY.md)。
 
 ## 主要特性
 
