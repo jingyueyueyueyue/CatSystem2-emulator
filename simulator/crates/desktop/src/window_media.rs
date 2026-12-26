@@ -171,7 +171,7 @@ impl WindowPresenter {
                     if ready.stopped {
                         return;
                     }
-                    let next = ready.pending.take().unwrap();
+                    let Some(next) = ready.pending.take() else { continue; };
                     let revision = (next.surface_revision, next.frame.content_revision());
                     let required = ready.tracker.needs_presentation(
                         revision, next.frame.needs_presentation_acknowledgement(),
