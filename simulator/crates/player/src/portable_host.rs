@@ -6,6 +6,75 @@ use std::cell::RefCell;
 use std::time::{Duration, Instant};
 use super::{HeadlessPlayer, PlayerFramePhase};
 
+#[derive(Debug, Default)]
+pub struct HostPresentationTracker {
+    active: Option<(u64, u64)>,
+    presented: Option<(u64, u64)>,
+}
+
+impl HostPresentationTracker {
+    pub fn should_publish(
+        &self,
+        revision: (u64, u64),
+        has_pending: bool,
+        needs_acknowledgement: bool,
+    ) -> bool {
+        needs_acknowledgement || has_pending || self.active.is_some()
+            || self.presented != Some(revision)
+    }
+
+    pub fn needs_presentation(
+        &self,
+        revision: (u64, u64),
+        needs_acknowledgement: bool,
+    ) -> bool {
+        needs_acknowledgement || self.presented != Some(revision)
+    }
+
+    pub fn begin(&mut self, revision: (u64, u64)) {
+        self.active = Some(revision);
+    }
+
+    pub fn complete(&mut self, revision: (u64, u64), presented: bool) {
+        debug_assert_eq!(self.active, Some(revision));
+        self.active = None;
+        if presented {
+            self.presented = Some(revision);
+        }
+    }
+}
+
+#[cfg(test)]
+mod presentation_tracker_tests {
+    use super::*;
+
+    #[test]
+    fn idle_presentation_gate_suppresses_duplicate_work_and_preserves_retries() {
+        let revision = (3, 91);
+        let mut tracker = HostPresentationTracker::default();
+        assert!(tracker.should_publish(revision, false, false));
+        assert!(tracker.should_publish(revision, true, false), "pending replacement order is retained");
+        tracker.begin(revision);
+        assert!(tracker.should_publish(revision, false, false), "an active duplicate remains available for failure retry");
+        assert!(tracker.should_publish(revision, false, true), "movie receipts still require presentation");
+        tracker.complete(revision, true);
+        let mut suppressed = 0;
+        for _ in 0..1000 {
+            suppressed += usize::from(!tracker.should_publish(revision, false, false));
+        }
+        assert_eq!(suppressed, 1000);
+        assert!(!tracker.needs_presentation(revision, false));
+        assert!(tracker.needs_presentation(revision, true));
+        assert!(tracker.should_publish(revision, true, false), "a pending frame keeps replacement order");
+        assert!(tracker.should_publish((4, 91), false, false), "surface recovery invalidates reused content");
+        tracker.begin((4, 91));
+        tracker.complete((4, 91), false);
+        assert!(tracker.needs_presentation((4, 91), false));
+        assert!(tracker.should_publish((4, 91), false, false), "a timed-out draw must be retried");
+        println!("idle_present duplicate_publications_suppressed={suppressed}");
+    }
+}
+
 /// Read-only output from a completed composition, with its per-frame movie
 /// receipts. A device-backed canvas retains its allocation without readback.
 pub struct HostPresentationFrame {

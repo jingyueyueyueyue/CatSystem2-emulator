@@ -100,7 +100,7 @@ mod emocon_native;
 mod string_native;
 mod file_native;
 mod portable_host;
-pub use portable_host::{HostFrameTiming, HostPresentationFrame, HOST_ABI_SIGNATURE, HOST_FRAME_TIMING_PHASES};
+pub use portable_host::{HostFrameTiming, HostPresentationFrame, HostPresentationTracker, HOST_ABI_SIGNATURE, HOST_FRAME_TIMING_PHASES};
 mod perf_detail;
 mod visual_progress;
 mod host_work_budget;

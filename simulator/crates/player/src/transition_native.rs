@@ -48,6 +48,46 @@ struct TransitionSample {
     source_top_down: [bool; 2],
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MaskBlendWork {
+    first: usize,
+    second: usize,
+    mixed: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static MASK_BLEND_WORK: std::cell::Cell<MaskBlendWork> = const { std::cell::Cell::new(MaskBlendWork { first: 0, second: 0, mixed: 0 }) };
+}
+
+#[cfg(test)]
+fn record_mask_blend(weight: u32) {
+    MASK_BLEND_WORK.with(|work| {
+        let mut current = work.get();
+        match weight {
+            0 => current.first += 1,
+            256 => current.second += 1,
+            _ => current.mixed += 1,
+        }
+        work.set(current);
+    });
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn record_mask_blend(_weight: u32) {}
+
+#[cfg(test)]
+fn reset_mask_blend_work() {
+    MASK_BLEND_WORK.with(|work| work.set(MaskBlendWork::default()));
+}
+
+#[cfg(test)]
+fn mask_blend_work() -> MaskBlendWork {
+    MASK_BLEND_WORK.with(std::cell::Cell::get)
+}
+
 impl TransitionSample {
     fn matches(&self, inputs: [Option<&RgbaFrame>; 3], region: [u32; 4], progress: u32,
         source_top_down: [bool; 2]) -> bool {
@@ -426,9 +466,7 @@ impl LoggingHost<'_> {
                             output.copy_from_slice(if u32::from(mask[2]) >= 256 - progress { second } else { first });
                         } else {
                             let weight = weights.as_ref().map_or_else(|| mask_weight(progress, mask[2]), |weights| weights[mask[2] as usize]);
-                            for i in 0..4 {
-                                output[i] = blend_channel(first[i], second[i], weight);
-                            }
+                            blend_masked_pixel(output, first, second, weight);
                         }
                     }
                 } else {
@@ -553,6 +591,17 @@ fn mask_weight(progress: u32, blue: u8) -> u32 {
 
 fn blend_channel(first: u8, second: u8, weight: u32) -> u8 {
     ((u32::from(first) * (256 - weight) + u32::from(second) * weight) >> 8) as u8
+}
+
+fn blend_masked_pixel(output: &mut [u8], first: &[u8], second: &[u8], weight: u32) {
+    record_mask_blend(weight);
+    match weight {
+        0 => output.copy_from_slice(first),
+        256 => output.copy_from_slice(second),
+        _ => for i in 0..4 {
+            output[i] = blend_channel(first[i], second[i], weight);
+        },
+    }
 }
 
 fn blend_crossfade_row(output: &mut [u8], first: &[u8], second: &[u8], weight: u16) {
@@ -827,6 +876,58 @@ mod tests {
             assert_eq!(frame.pixels(), second.as_slice());
             assert_eq!(task.local, [0, 0]);
             assert!(!task.active);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn masked_wipe_copies_exact_endpoints_without_changing_pixels_or_savepoints() -> Result<()> {
+        let root = crate::tests::TempDir::new();
+        let mut player = HeadlessPlayer::open_with_save_root(&root.0, root.0.join("save"))?;
+        player.with_host(|host| {
+            let first = [60, 40, 20, 64].repeat(256);
+            let second = [120, 100, 80, 200].repeat(256);
+            host.scene.image_handles.insert(101, RgbaFrame::from_rgba8(256, 1, first.clone())?);
+            host.scene.image_handles.insert(102, RgbaFrame::from_rgba8(256, 1, second.clone())?);
+            host.scene.image_handles.insert(103, RgbaFrame::from_rgba8(256, 1,
+                (0..=255u8).flat_map(|blue| [0, 0, blue, 255]).collect())?);
+            let id = host.create_task_object(26, 0, b"mask work", b"")?;
+            let record = [100, 101, 0, 0, 102, 0, 0, 103, 0, 0, 256, 1, 0, 0]
+                .into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+            host.apply_transition_command(id, 280, Some(&record), &mut 0)?;
+            let mut task = host.data_services.transitions.tasks.remove(&id).context("mask work task is absent")?;
+            task.active = true;
+            let mut total = MaskBlendWork::default();
+            for (now, expected_work) in [
+                (25, MaskBlendWork { first: 128, second: 0, mixed: 128 }),
+                (50, MaskBlendWork { first: 0, second: 1, mixed: 255 }),
+                (75, MaskBlendWork { first: 0, second: 129, mixed: 127 }),
+            ] {
+                reset_mask_blend_work();
+                host.sample_transition(&mut task, now, false, true)?;
+                let progress = (now << 9) / task.duration;
+                let mut expected = Vec::with_capacity(256 * 4);
+                for blue in 0..=255u8 {
+                    let weight = mask_weight(progress, blue);
+                    for channel in 0..4 {
+                        let offset = blue as usize * 4 + channel;
+                        expected.push(blend_channel(first[offset], second[offset], weight));
+                    }
+                }
+                assert_eq!(task.rendered.as_ref().unwrap().1.pixels(), expected, "elapsed={now}");
+                let actual_work = mask_blend_work();
+                assert_eq!(actual_work, expected_work, "elapsed={now}");
+                total.first += actual_work.first;
+                total.second += actual_work.second;
+                total.mixed += actual_work.mixed;
+            }
+            let copied = total.first + total.second;
+            assert_eq!((total.first, total.second, total.mixed, copied), (128, 130, 510, 258));
+            println!("transition_mask_work pixels=768 endpoint_copies={copied} mixed={} avoided_channel_blends={}", total.mixed, copied * 4);
+            let kinds = BTreeMap::from([(id, 26)]);
+            let store = TransitionStore { tasks: BTreeMap::from([(id, task)]), queued: BTreeMap::new() };
+            let checkpoint = store.capture_checkpoint(&kinds, host.scene.image_handles)?;
+            TransitionStore::prepare_checkpoint(&checkpoint, &kinds, host.scene.image_handles)?;
             Ok(())
         })
     }

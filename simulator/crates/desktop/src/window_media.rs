@@ -1,4 +1,4 @@
-use crate::{HeadlessPlayer, HostPresentationFrame};
+use crate::{HeadlessPlayer, HostPresentationFrame, HostPresentationTracker};
 use anyhow::{Context, Result};
 #[cfg(test)]
 use cs2_renderer::Canvas;
@@ -146,6 +146,7 @@ struct PendingFrame {
 struct PresentationState {
     pending: Option<PendingFrame>,
     surface_revision: u64,
+    tracker: HostPresentationTracker,
     stopped: bool,
     error: Option<String>,
 }
@@ -163,26 +164,27 @@ impl WindowPresenter {
         let worker = Arc::clone(&shared);
         let thread = thread::Builder::new().name("CS2 presenter".into()).spawn(move || {
             let (state, wake) = &*worker;
-            let mut presented_revision = None;
             loop {
-                let next = {
+                let (next, revision, required) = {
                     let ready = state.lock().unwrap();
                     let mut ready = wake.wait_while(ready, |ready| !ready.stopped && ready.pending.is_none()).unwrap();
                     if ready.stopped {
                         return;
                     }
-                    ready.pending.take().unwrap()
+                    let next = ready.pending.take().unwrap();
+                    let revision = (next.surface_revision, next.frame.content_revision());
+                    let required = ready.tracker.needs_presentation(
+                        revision, next.frame.needs_presentation_acknowledgement(),
+                    );
+                    ready.tracker.begin(revision);
+                    (next, revision, required)
                 };
                 let started = next.queued.map(|_| Instant::now());
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let revision = (next.surface_revision, next.frame.content_revision());
-                    if presented_revision == Some(revision) && !next.frame.needs_presentation_acknowledgement() {
-                        return Ok(());
-                    }
+                    if !required { return Ok(false); }
                     let presented = draw(&next.frame)?;
                     if presented {
                         next.frame.acknowledge_presented()?;
-                        presented_revision = Some(revision);
                     }
                     if let (Some(queued), Some(started)) = (next.queued, started) {
                         eprintln!("window_present revision={} presented={} queue_us={} draw_us={} latency_us={}",
@@ -190,17 +192,32 @@ impl WindowPresenter {
                             started.saturating_duration_since(queued).as_micros(),
                             started.elapsed().as_micros(), queued.elapsed().as_micros());
                     }
-                    Ok(())
+                    Ok(presented)
                 })).unwrap_or_else(|_| Err(anyhow::anyhow!("window presentation worker panicked")))
                     .map_err(|error| format!("{error:#}"));
-                if let Err(error) = result {
-                    let mut ready = state.lock().unwrap();
-                    ready.error = Some(error);
-                    ready.stopped = true;
-                    let pending = ready.pending.take();
-                    drop(ready);
-                    drop(pending);
-                    return;
+                let mut ready = state.lock().unwrap();
+                match result {
+                    Ok(presented) => {
+                        ready.tracker.complete(revision, presented);
+                        if presented {
+                            let discard = ready.pending.as_ref().is_some_and(|pending| {
+                                let revision = (pending.surface_revision, pending.frame.content_revision());
+                                !ready.tracker.needs_presentation(
+                                    revision, pending.frame.needs_presentation_acknowledgement(),
+                                )
+                            });
+                            if discard { ready.pending.take(); }
+                        }
+                    }
+                    Err(error) => {
+                        ready.tracker.complete(revision, false);
+                        ready.error = Some(error);
+                        ready.stopped = true;
+                        let pending = ready.pending.take();
+                        drop(ready);
+                        drop(pending);
+                        return;
+                    }
                 }
             }
         }).context("start window presentation worker")?;
@@ -213,6 +230,12 @@ impl WindowPresenter {
             let mut ready = state.lock().unwrap();
             Self::check_state(&ready)?;
             let surface_revision = ready.surface_revision;
+            let revision = (surface_revision, frame.content_revision());
+            if !ready.tracker.should_publish(
+                revision, ready.pending.is_some(), frame.needs_presentation_acknowledgement(),
+            ) {
+                return Ok(());
+            }
             ready.pending.replace(PendingFrame { frame, surface_revision,
                 queued: window_presentation_profiling().then(Instant::now) })
         };

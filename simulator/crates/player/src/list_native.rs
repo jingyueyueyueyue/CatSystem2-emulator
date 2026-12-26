@@ -541,12 +541,32 @@ fn invalidate_entry(host: &mut LoggingHost<'_>, list: u32, key: u32) {
     host.data_services.list_native.invalidated.extend(aliases);
 }
 
+#[cfg(test)]
+thread_local! {
+    static GEOMETRY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_geometry_call() {
+    GEOMETRY_CALLS.with(|calls| calls.set(calls.get() + 1));
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn note_geometry_call() {}
+
+#[cfg(test)]
+fn take_geometry_calls() -> usize {
+    GEOMETRY_CALLS.with(|calls| calls.replace(0))
+}
+
 fn record_geometry(
     host: &mut LoggingHost<'_>,
     list: u32,
     key: u32,
     source_base: bool,
 ) -> Result<()> {
+    note_geometry_call();
     let aliases: Vec<_> = match host.data_services.list_native.entries.0.get(&(list, key)) {
         Some(source) => host
             .data_services
@@ -2209,6 +2229,29 @@ mod registration_tests {
             assert_eq!((contract.bytes, contract.command), (48, 288));
         }
     }
+
+    #[test]
+    fn static_animation_rounds_do_not_record_unchanged_geometry_twice() -> Result<()> {
+        let root = crate::tests::TempDir::new();
+        let mut player = crate::HeadlessPlayer::open_with_save_root(&root.0, root.0.join("profile"))?;
+        player.with_host(|host| {
+            let id = host.create_task_object(15, host.execution.current_task_id, b"static geometry", b"")?;
+            host.initialize_fes_image_list(id, 4, 4)?;
+            for key in [1, 2, 3] {
+                let mut entry = Entry::empty(Source::Empty);
+                entry.key = key;
+                host.data_services.list_native.entries.insert((id, key), entry);
+            }
+            take_geometry_calls();
+            for _ in 0..64 {
+                assert!(update_animations(host, id, 0, 4096)?);
+            }
+            let calls = take_geometry_calls();
+            assert_eq!(calls, 64 * 3);
+            println!("list_static_geometry rounds=64 entries=3 calls={calls} baseline_calls=384 avoided_calls={}", 384 - calls);
+            Ok(())
+        })
+    }
 }
 
 fn list_key(sender: u32, slot: u32) -> u32 {
@@ -2342,15 +2385,17 @@ pub(super) fn update_animations(
         }
         for key in &progress.keys {
             record_geometry(host, id, *key, false)?;
-            let dirty = if let Some(mut entry) =
+            let (dirty, frame_changed) = if let Some(mut entry) =
                 host.data_services.list_native.entries.get_mut(&(id, *key))
             {
                 let changed = select_animation_frame(&mut entry, host.scene.image_handles);
-                changed && entry.visible && entry.animation.display().visible != 0
+                (changed && entry.visible && entry.animation.display().visible != 0, changed)
             } else {
-                false
+                (false, false)
             };
-            record_geometry(host, id, *key, false)?;
+            if frame_changed {
+                record_geometry(host, id, *key, false)?;
+            }
             if dirty || progress.resource_changes.contains(key)
                 || progress.command.is_some_and(|command| command.code == 306) {
                 invalidate_entry(host, id, *key);
