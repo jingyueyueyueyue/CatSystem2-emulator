@@ -95,10 +95,10 @@
     "rgba:remaining"
   ],
   "source_bindings": {
-    "simulator/crates/android/src/lib.rs": "d3adadfc0b67ad5a5e3d4abf576e8e8da3de6e0953305575c14e5e5e2e7b7b39",
+    "simulator/crates/android/src/lib.rs": "7f8660c238e7e8aaced3f396264ded4c254322d2df67920631169a69a8eaafe1",
     "simulator/crates/player/src/settings_menu_native.rs": "d1078ec2b66546484e49898cb7fc61a1988263bc8e9c1e7b9e1284b4978b8251",
     "simulator/crates/player/src/tweet_host.rs": "fb0f4f364c0e12bf5a5e7108d7b930ed4f67f33ac156749356dfdecf76d34f25",
-    "simulator/android/app/src/main/java/org/catsystem2/player/PlayerEngineActivity.java": "4cff01d3cbe236be77e245524df12cc2bbd23f144d321a25d097f13c41d335eb",
+    "simulator/android/app/src/main/java/org/catsystem2/player/PlayerEngineActivity.java": "927a36c36d54bfd4398c89e3b0edce7525968d25488004c6023615bf051dafce",
     "simulator/android/app/src/main/java/org/catsystem2/player/AndroidTweetHost.java": "d6adbea5484f778b50b027ce422421694b5db94306e6eae1f162600c472085ac",
     "simulator/android/app/src/main/kotlin/org/catsystem2/player/PlayerActivity.kt": "13e02d1a5c40a9ac26b7a6b1e925eb1bda5493d8de094e686419ab43779c163a"
   }

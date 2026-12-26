@@ -1286,6 +1286,9 @@ mod tests {
 fn apply_pcm_volume_pan(mut samples: Vec<i16>, channels: u8, volume: f32, pan: f32) -> Vec<i16> {
     let volume = volume.clamp(0.0, 1.0);
     let pan = pan.clamp(-1.0, 1.0);
+    if volume == 1.0 && (pan == 0.0 || channels == 1) {
+        return samples;
+    }
     for frame in samples.chunks_exact_mut(usize::from(channels)) {
         let left_gain = volume
             * if channels == 2 && pan > 0.0 {
@@ -1495,8 +1498,10 @@ mod pcm_worker {
         let mut staged_chunk_key = None;
         loop {
             if !restore_hold && !capture_hold { repeats.refresh(&parameters); }
-            let timeout = if paused || suspended || restore_hold || capture_hold {
+            let timeout = if restore_hold || capture_hold {
                 Duration::from_millis(50)
+            } else if paused || suspended {
+                Duration::from_millis(250)
             } else {
                 refill_wait
             };

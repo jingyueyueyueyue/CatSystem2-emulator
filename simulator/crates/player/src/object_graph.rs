@@ -99,6 +99,10 @@ impl HeadlessPlayer {
     }
 
     fn check_object_graph_boundary(&self) -> anyhow::Result<()> {
+        self.check_object_graph_boundary_with_fes().map(|_| ())
+    }
+
+    fn check_object_graph_boundary_with_fes(&self) -> anyhow::Result<Vec<u8>> {
         self.check_input_callbacks_for_graph()?;
         if self.data_services.emote.has_pending_loads() {
             anyhow::bail!("host graph is waiting for asynchronous E-mote material preparation");
@@ -125,7 +129,7 @@ impl HeadlessPlayer {
         let data = &self.data_services;
         // Validate actual driver/notification/owned-buffer state, not only
         // the absence of an opaque guard. Commit restores these same owners.
-        self.capture_fes_task_state()?;
+        let fes_tasks = self.capture_fes_task_state()?;
         self.check_plane_visuals_graph_boundary()?;
         // The FES transaction above has validated the complete bank+physical
         // particle component; only that exact opaque count is now accounted.
@@ -148,7 +152,7 @@ impl HeadlessPlayer {
         if !tasks.records.contains_key(&self.current_task_id) {
             anyhow::bail!("host graph needs a registered root task; run its normal initialization first");
         }
-        Ok(())
+        Ok(fes_tasks)
     }
 
     pub fn capture_object_graph(&self) -> anyhow::Result<ObjectGraphSnapshot> {
@@ -156,7 +160,7 @@ impl HeadlessPlayer {
     }
 
     fn capture_object_graph_inner(&self, save_receipt: Option<Request>) -> anyhow::Result<ObjectGraphSnapshot> {
-        self.check_object_graph_boundary()?;
+        let fes_tasks = self.check_object_graph_boundary_with_fes()?;
         self.data_services.image_manager.validate_resource_layer_owners(&self.image_resources)?;
         let tasks = &self.data_services.tasks;
         let mut owners = BTreeMap::new();
@@ -202,7 +206,7 @@ impl HeadlessPlayer {
             language: r.language_notifications.clone(), shared_area: r.shared_area, registered: r.registered,
         }))).collect::<anyhow::Result<BTreeMap<_, _>>>()?;
         let mut pixels = BTreeMap::new();
-        self.image_export_state_snapshot()?;
+        let image_export = self.image_export_state_snapshot()?;
         for (&wrapper, &pixel) in &self.data_services.image_wrapper_pixels {
             pixels.entry(pixel).or_insert_with(|| capture_frame(&self.image_handles[&wrapper]));
         }
@@ -219,8 +223,9 @@ impl HeadlessPlayer {
         };
         let saved = ObjectGraphSnapshot {
             version: 4, pe_sha256: self.graph_pe_sha().to_owned(), root: self.current_task_id,
-            next_task_id: self.next_task_id, host_continuation: self.encode_fes_graph_host(wire::encode_component(&host)?)
-                .context("encode host graph continuation")?,
+            next_task_id: self.next_task_id, host_continuation: Self::encode_fes_graph_host_with_tasks(
+                wire::encode_component(&host)?, fes_tasks,
+            ).context("encode host graph continuation")?,
             external_size: self.external_size, configured_shared_slots: self.configured_shared_slots,
             records, reserved: tasks.reserved.clone(), external_tasks: tasks.external_tasks.clone(),
             // History proxies are drawable object identities, not task-tree
@@ -236,7 +241,7 @@ impl HeadlessPlayer {
             wrapper_pixels: self.data_services.image_wrapper_pixels.clone(),
             wrapper_owners: self.data_services.image_wrapper_owners.clone(),
             image_control: self.data_services.image_control_values.clone(),
-            image_export: self.image_export_state_snapshot()?,
+            image_export,
             image_resources: self.image_resources.iter().map(|(&id, r)| Ok((id, ImageResourceSnapshot {
                 image: capture_frame(&r.image), owner: r.owner, references: r.references,
                 has_source_layer: r.has_source_layer, updated: r.updated, uses_alpha: r.uses_alpha,

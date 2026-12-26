@@ -68,6 +68,14 @@ impl MessageListStore {
 }
 
 impl HeadlessPlayer {
+    /// Borrow the live inspector rows only for the duration of host encoding.
+    /// The caller can check visibility without copying any history.
+    pub fn message_list_snapshots(&self) -> impl ExactSizeIterator<Item = MessageListSnapshot<'_>> + Clone {
+        self.data_services.tasks.message_lists.tasks.iter().map(|(&task, data)| MessageListSnapshot {
+            task, visible: data.visible, rows: &data.rows, encoding: data.encoding,
+        })
+    }
+
     pub fn message_list_revision(&self) -> u64 {
         self.data_services.tasks.message_lists.revision
     }
@@ -102,6 +110,14 @@ impl HeadlessPlayer {
         if changed { self.data_services.tasks.message_lists.changed(); }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy)]
+pub struct MessageListSnapshot<'a> {
+    pub task: u32,
+    pub visible: bool,
+    pub rows: &'a [MessageListRow],
+    pub encoding: ScriptTextEncoding,
 }
 
 impl LoggingHost<'_> {

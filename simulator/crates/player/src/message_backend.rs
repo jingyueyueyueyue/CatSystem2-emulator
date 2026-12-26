@@ -543,7 +543,9 @@ impl MessageSurface {
     fn submit_dirty(&mut self, rectangle: Rect) {
         copy_rectangle(&mut self.submitted, &self.visible, rectangle);
         if let Some(projection) = self.projection.get_mut() {
-            add_dirty(&mut projection.source_dirty, Some(rectangle));
+            if projection.source.is_some() {
+                add_dirty(&mut projection.source_dirty, Some(rectangle));
+            }
             add_dirty(&mut projection.dirty, Some(rectangle));
         }
     }
@@ -551,7 +553,7 @@ impl MessageSurface {
 
 #[derive(Debug)]
 struct MessageProjection {
-    source: RgbaFrame,
+    source: Option<RgbaFrame>,
     source_dirty: Option<Rect>,
     tint: u32,
     shift: [i64; 2],
@@ -985,7 +987,7 @@ impl DesktopMessageDevice {
                 surface.submitted.width(), surface.submitted.height(), surface.submitted.pixels().to_vec(),
             )?.with_upload_slot(Arc::clone(&surface.upload_slot));
             *projection = Some(MessageProjection {
-                source: source.clone(), source_dirty: None, tint: u32::MAX, shift: [0; 2],
+                source: None, source_dirty: None, tint: u32::MAX, shift: [0; 2],
                 frame: source, dirty: None,
             });
         }
@@ -1004,28 +1006,66 @@ impl DesktopMessageDevice {
             }
             return Ok(Some(cached.frame.clone()));
         }
-        if let Some(dirty) = cached.source_dirty {
-            if let Some((rectangle, rgba)) = message_projection_region(&surface.submitted, dirty, [0; 2]) {
-                cached.source.replace_region_rgba_mut(rectangle, &rgba)?;
+        if tint == u32::MAX && shift == [0; 2] {
+            if let Some(mut source) = cached.source.take() {
+                if let Some(dirty) = cached.source_dirty {
+                    if let Some((rectangle, rgba)) = message_projection_region(&surface.submitted, dirty, [0; 2]) {
+                        if let Err(error) = source.replace_region_rgba_mut(rectangle, &rgba) {
+                            cached.source = Some(source);
+                            return Err(error);
+                        }
+                    }
+                    cached.source_dirty = None;
+                }
+                cached.tint = u32::MAX;
+                cached.shift = [0; 2];
+                cached.frame = source;
+                cached.dirty = None;
+                return Ok(Some(cached.frame.clone()));
             }
+            let source = RgbaFrame::from_rgba8(
+                surface.submitted.width(), surface.submitted.height(), surface.submitted.pixels().to_vec(),
+            )?.with_upload_slot(Arc::clone(&surface.upload_slot));
             cached.source_dirty = None;
+            cached.tint = u32::MAX;
+            cached.shift = [0; 2];
+            cached.frame = source;
+            cached.dirty = None;
+            return Ok(Some(cached.frame.clone()));
         }
+        if let Some(source) = cached.source.as_mut() {
+            if let Some(dirty) = cached.source_dirty {
+                if let Some((rectangle, rgba)) = message_projection_region(&surface.submitted, dirty, [0; 2]) {
+                    source.replace_region_rgba_mut(rectangle, &rgba)?;
+                }
+                cached.source_dirty = None;
+            }
+        } else if let Some(dirty) = cached.dirty {
+            if let Some((rectangle, rgba)) = message_projection_region(&surface.submitted, dirty, [0; 2]) {
+                cached.frame.replace_region_rgba_mut(rectangle, &rgba)?;
+            }
+            cached.dirty = None;
+        }
+        let source_ref = cached.source.as_ref().unwrap_or(&cached.frame);
         let mut frame = if tint == u32::MAX {
-            cached.source.clone()
+            source_ref.clone()
         } else {
-            let mut pixels = cached.source.pixels().to_vec();
+            let mut pixels = source_ref.pixels().to_vec();
             tint_message_rgba(&mut pixels, tint);
-            RgbaFrame::from_rgba8(cached.source.width(), cached.source.height(), pixels)?
+            RgbaFrame::from_rgba8(source_ref.width(), source_ref.height(), pixels)?
         };
         if shift != [0; 2] {
             frame = shift_message_texture(&frame, shift)?;
         }
         let frame = frame.with_upload_slot(Arc::clone(&surface.upload_slot));
+        let previous = std::mem::replace(&mut cached.frame, frame);
+        if cached.source.is_none() {
+            cached.source = Some(previous);
+        }
         cached.tint = tint;
         cached.shift = shift;
-        cached.frame = frame.clone();
         cached.dirty = None;
-        Ok(Some(frame))
+        Ok(Some(cached.frame.clone()))
     }
 
     pub(super) fn snapshot_pixels(&self, id: i32) -> Option<MessagePixelSnapshot> {
@@ -3770,6 +3810,7 @@ pub(super) fn paint_message_user_glyph(
 }
 
 pub(super) fn paint_message_mask(
+    device: &DesktopMessageDevice,
     target: &mut Canvas,
     glyph: &GlyphMask,
     position: [i32; 2],
@@ -3778,7 +3819,17 @@ pub(super) fn paint_message_mask(
     shadow_color: u32,
     effects: GlyphEffects,
 ) -> Result<[i32; 4]> {
-    paint_font_glyph(target, glyph, position, size, color, shadow_color, effects, false, None)
+    paint_font_glyph(
+        target,
+        glyph,
+        position,
+        size,
+        color,
+        shadow_color,
+        effects,
+        false,
+        Some(&device.composited_glyphs),
+    )
 }
 
 fn paint_font_glyph(

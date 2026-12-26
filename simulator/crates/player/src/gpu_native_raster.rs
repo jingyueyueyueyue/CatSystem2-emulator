@@ -167,6 +167,8 @@ pub(crate) struct NativeFrame {
     texture: Arc<NativeTexture>,
     pack: wgpu::ComputePipeline,
     source_leases: Vec<Arc<SourceLayer>>,
+    // Moved to the pending encoder before this frame is published.
+    sampled_target: Option<Arc<NativeTexture>>,
 }
 
 struct PendingLease {
@@ -179,22 +181,28 @@ struct PendingCommands<E = wgpu::CommandEncoder, L = PendingLease> {
     owner: Option<Arc<super::RasterSessionState>>,
     mesh: Option<Arc<super::emote_raster::MeshSubmission>>,
     source_leases: Vec<L>,
+    sampled_targets: Vec<Arc<NativeTexture>>,
     groups: usize,
 }
 
 impl<E, L> Default for PendingCommands<E, L> {
-    fn default() -> Self { Self { encoder: None, owner: None, mesh: None, source_leases: Vec::new(), groups: 0 } }
+    fn default() -> Self { Self { encoder: None, owner: None, mesh: None, source_leases: Vec::new(),
+        sampled_targets: Vec::new(), groups: 0 } }
 }
 
 impl<E, L> PendingCommands<E, L> {
     fn boundary(&self, owner: &Arc<super::RasterSessionState>) -> bool {
         self.owner.as_ref().is_some_and(|previous| !Arc::ptr_eq(previous, owner)) || self.groups >= 128
+            || self.sampled_targets.len() >= 4
+            || self.sampled_targets.iter().map(|frame| u64::from(frame.size[0]) * u64::from(frame.size[1]) * 4)
+                .sum::<u64>() >= TARGET_BYTES / 2
     }
 
     fn submit_with(&mut self, submit: impl FnOnce(E)) {
         let Some(encoder) = self.encoder.take() else { return; };
         submit(encoder);
         self.source_leases.clear();
+        self.sampled_targets.clear();
         self.owner = None;
         self.groups = 0;
     }
@@ -292,6 +300,7 @@ impl NativeCommands {
         // revisions and pending commands belong exclusively to that device.
         if self.failed.load(Ordering::Relaxed) { return None; }
         if let Some(mesh) = mesh { pending.mesh = Some(mesh.clone()); }
+        if let Some(target) = frame.sampled_target.take() { pending.sampled_targets.push(target); }
         pending.source_leases.extend(std::mem::take(&mut frame.source_leases).into_iter().map(|source|
             PendingLease { _source: Some(source), _buffer: None }));
         pending.source_leases.extend(buffers.iter().map(|buffer|
@@ -733,7 +742,7 @@ impl NativeRaster {
         // by remaining owned through cached TextureViews and BindGroups.
         let cached = |view: &wgpu::TextureView| *view == self.empty
             || self.sources.iter().any(|source| source.resource.layer.view == *view);
-        if cached(source) && cached(mask) {
+        if cached(source) && cached(mask) && self.targets.slots.iter().any(|target| target.view == *previous) {
             if self.ordered_bindings.len() >= 128 { self.ordered_bindings.clear(); }
             self.ordered_bindings.insert(key, binding.clone());
         }
@@ -817,7 +826,7 @@ impl NativeRaster {
             first = end;
         }
         NativeFrame { texture: targets[sequence.current].clone(), pack: self.pack.clone(),
-            source_leases: _source_lease.into_iter().collect() }
+            source_leases: _source_lease.into_iter().collect(), sampled_target: None }
     }
 
     fn target(&mut self, device: &wgpu::Device, size: [u32; 2]) -> Arc<NativeTexture> {
@@ -926,7 +935,7 @@ impl NativeRaster {
         });
         crate::perf_detail::gpu_command(crate::perf_detail::GpuCommand::Seed, 1);
         render(encoder, &self.seed, &binding, &output.view, RasterRect { origin: [0; 2], size });
-        NativeFrame { texture: output, pack: self.pack.clone(), source_leases: Vec::new() }
+        NativeFrame { texture: output, pack: self.pack.clone(), source_leases: Vec::new(), sampled_target: None }
     }
 
     pub(super) fn try_encode_with_source(&mut self, device: &wgpu::Device, limits: &wgpu::Limits,
@@ -982,11 +991,13 @@ impl NativeRaster {
         let targets = [self.target(device, size), self.target(device, size)];
         let arguments = self.arguments.clone();
         let params = |index: usize| argument_ranges[index].binding(&arguments);
+        let mut initial = None;
         // A first full Copy writes every pixel, including alpha, before any
         // destination-dependent operation. Preserve no replaced canvas data.
         if !starts_with_full_copy(size, draws) {
             if let Some(previous) = destination.filter(|frame| frame.size() == size) {
                 repair(encoder, previous.texture(), &targets[0].texture, RasterRect { origin: [0; 2], size });
+                initial = Some(previous);
             } else {
                 let seed = crate::gpu_raster::profiled_bind_group(&device, &wgpu::BindGroupDescriptor {
                     label: Some("CS2 native seed"), layout: &self.seed.get_bind_group_layout(0),
@@ -1011,6 +1022,7 @@ impl NativeRaster {
             };
             (source, mask, overwrites_destination(&draw.operation, opaque), source_lease, mask_lease)
         }).collect();
+        let mut sampled_target = None;
         let mut index = 0;
         while index < draws.len() {
             let draw = &draws[index];
@@ -1071,17 +1083,27 @@ impl NativeRaster {
                 .map(|next| draws[next].rect);
             let end = index + disjoint_run_length(candidates);
             let region = draws[index + 1..end].iter().map(|draw| draw.rect).fold(draw.rect, RasterRect::union);
-            let (current, next, dirty) = sequence.advance(region);
-            repair(encoder, &targets[current].texture, &targets[next].texture, dirty);
+            let (background, next) = if let Some(previous) = initial.filter(|_| index == 0) {
+                // Target 0 is already seeded. Sample the immutable input for
+                // this first run. Target 1 has never been initialized, so
+                // leave the full repair pending for the first actual swap.
+                sampled_target = Some(previous.texture.clone());
+                (previous.view(), sequence.current)
+            } else {
+                let (current, next, dirty) = sequence.advance(region);
+                repair(encoder, &targets[current].texture, &targets[next].texture, dirty);
+                (&targets[current].view, next)
+            };
             let bindings: Vec<_> = (index..end).map(|next| {
                 (self.ordered_binding(device, &inputs[next].0, &inputs[next].1,
-                    &targets[current].view, argument_ranges[next], false), draws[next].rect)
+                    background, argument_ranges[next], false), draws[next].rect)
             }).collect();
             render_spans(encoder, &self.draw, &targets[next].view, &bindings);
             index = end;
         }
         let source_leases = inputs.into_iter().flat_map(|(_, _, _, source, mask)| source.into_iter().chain(mask)).collect();
-        Some(NativeFrame { texture: Arc::clone(&targets[sequence.current]), pack: self.pack.clone(), source_leases })
+        Some(NativeFrame { texture: Arc::clone(&targets[sequence.current]), pack: self.pack.clone(),
+            source_leases, sampled_target })
     }
 
     /// Composite a device E-mote pose into the same immutable canvas texture
@@ -1151,7 +1173,7 @@ impl NativeRaster {
             preserve_pose_background(encoder, previous.texture(), &output.texture, size, region, method);
             render(encoder, &self.pose, &binding, &output.view, region);
         }
-        Some(NativeFrame { texture: output, pack: self.pack.clone(), source_leases: Vec::new() })
+        Some(NativeFrame { texture: output, pack: self.pack.clone(), source_leases: Vec::new(), sampled_target: None })
     }
 }
 
@@ -1305,7 +1327,7 @@ mod tests {
         let other = Arc::new(super::super::RasterSessionState::default());
         let layer = Arc::new(());
         let mut pending = PendingCommands { encoder: Some(17), owner: Some(owner.clone()), mesh: None,
-            source_leases: vec![layer.clone()], groups: 3 };
+            source_leases: vec![layer.clone()], sampled_targets: Vec::new(), groups: 3 };
         assert!(!pending.boundary(&owner));
         assert!(pending.boundary(&other));
         pending.groups = 128;
@@ -1708,6 +1730,53 @@ mod tests {
             assert!(frame.read_rgba(&mut pixels));
             assert_eq!(pixels, source.pixels());
         }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a DX12 adapter"]
+    fn native_blends_sample_previous_once_then_repair_uninitialized_scratch() -> anyhow::Result<()> {
+        use super::super::{Canvas, Raster, RasterOutput, device_frame};
+        use cs2_renderer::{Color, blend_into};
+        let _deferred = super::super::DeferredSceneReadback::begin();
+        let _format = super::super::PackedSceneScope::begin(false);
+        let mut raster = Raster::new()?;
+        raster.test_direct_output = true;
+        let size = [24, 16];
+        let bounds = RasterRect { origin: [0; 2], size };
+        let mut expected = [41, 101, 161, 121].repeat(24 * 16);
+        let seed = RgbaFrame::from_rgba8(size[0], size[1], expected.clone())?;
+        let mut canvas = Canvas::new(size[0], size[1])?;
+        assert!(raster.draw_jobs(&mut canvas, &[bounds], &[RasterJob {
+            rect: bounds, source: Some(&seed), atlas: None, operation: Draw::Copy { source_origin: [0; 2] }
+        }], RasterOutput::Canvas, false)?);
+        let published = canvas.clone();
+        let source = RgbaFrame::from_rgba8(4, 4, [211, 37, 129, 191].repeat(16))?;
+        for count in [1, 2, 1, 1, 1, 2] {
+            let jobs: Vec<_> = [[1, 1], [3, 2]].into_iter().take(count).map(|origin|
+                RasterJob { rect: RasterRect { origin, size: [4, 4] }, source: Some(&source), atlas: None,
+                    operation: Draw::PlaneSpan { source_origin: [0; 2], opacity: 255, blend: BlendMode::SourceOver } }
+            ).collect();
+            for job in &jobs {
+                for y in job.rect.origin[1]..job.rect.origin[1] + 4 {
+                    for x in job.rect.origin[0]..job.rect.origin[0] + 4 {
+                        blend_into((&mut expected[((y * size[0] + x) * 4) as usize..][..4]).try_into()?,
+                            Color::rgba(211, 37, 129, 191), BlendMode::SourceOver);
+                    }
+                }
+            }
+            let (drawn, details) = crate::perf_detail::HostPerfDetails::capture(false, ||
+                raster.draw_jobs(&mut canvas, &[bounds], &jobs, RasterOutput::Canvas, false));
+            assert!(drawn?);
+            let rows = details.rows(0, 0, 0);
+            assert!(rows.contains(&format!("texture_copy_bytes={} ", count * expected.len())), "{rows}");
+        }
+        let mut actual = vec![0; expected.len()];
+        assert!(device_frame(&canvas).expect("native blend").read_rgba(&mut actual));
+        assert_eq!(actual, expected);
+        assert!(device_frame(&published).expect("immutable seed").read_rgba(&mut actual));
+        assert_eq!(actual, seed.pixels());
         Ok(())
     }
 

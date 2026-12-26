@@ -10,6 +10,7 @@ const MAX_ENTRIES: usize = 4;
 const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
 // 1920 * 1080 * 4 = 8_294_400 bytes already fits this bounded 8 MiB slot.
 const MAX_FRAME_BYTES: u64 = 8 * 1024 * 1024;
+const FULL_SLOT_BYTES: usize = MAX_SOURCE_BYTES + MAX_FRAME_BYTES as usize;
 const MAX_INFLATED_BYTES: u64 = 16 * 1024 * 1024;
 
 fn same_encoded(left: &[u8], right: &[u8]) -> bool {
@@ -29,18 +30,21 @@ fn same_encoded(left: &[u8], right: &[u8]) -> bool {
 pub(super) struct ImagePredecode {
     entries: VecDeque<Arc<Entry>>,
     host_limit: Option<usize>,
+    slot_bytes: Option<usize>,
 }
 
 #[derive(Debug)]
 pub(crate) struct Entry {
     source: Arc<Vec<u8>>,
+    frame_limit: u64,
     claimed: AtomicBool,
     decoded: OnceLock<Option<RgbaFrame>>,
 }
 
 impl Entry {
-    fn new(source: Arc<Vec<u8>>) -> Self {
-        Self { source, claimed: AtomicBool::new(false), decoded: OnceLock::new() }
+    fn new(source: Arc<Vec<u8>>, slot_bytes: usize) -> Self {
+        let frame_limit = MAX_FRAME_BYTES.min(slot_bytes.saturating_sub(source.capacity()) as u64);
+        Self { source, frame_limit, claimed: AtomicBool::new(false), decoded: OnceLock::new() }
     }
 
     // Called only on resource workers. Demand can claim queued work on a
@@ -48,7 +52,7 @@ impl Entry {
     fn prepare(&self) -> Option<(&RgbaFrame, bool)> {
         let already_claimed = self.claimed.swap(true, Ordering::AcqRel);
         if !already_claimed {
-            let _ = self.decoded.set(decode(&self.source));
+            let _ = self.decoded.set(decode(&self.source, self.frame_limit));
         }
         self.decoded.get()?.as_ref().map(|frame| (frame, already_claimed))
     }
@@ -87,7 +91,20 @@ impl WarmFrame {
 impl ImagePredecode {
     pub(super) fn set_host_budget(&mut self, bytes: usize) {
         // Each queued item can retain both its source and one decoded frame.
-        let limit = (bytes / (MAX_SOURCE_BYTES + MAX_FRAME_BYTES as usize)).min(MAX_ENTRIES);
+        // Keep one slot once the host grants at least 4 MiB so baseline and
+        // light-pressure sessions do not truncate predecode to zero.
+        let limit = if bytes < MAX_SOURCE_BYTES {
+            0
+        } else {
+            (bytes / FULL_SLOT_BYTES).clamp(1, MAX_ENTRIES)
+        };
+        // Pending workers were admitted under the old ceiling. Revoke them
+        // when shrinking a slot, even if the number of slots is unchanged.
+        let slot_bytes = bytes.min(FULL_SLOT_BYTES);
+        if slot_bytes < self.slot_bytes.unwrap_or(FULL_SLOT_BYTES) {
+            self.entries.clear();
+        }
+        self.slot_bytes = Some(slot_bytes);
         self.host_limit = Some(limit);
         while self.entries.len() > limit {
             self.entries.pop_front();
@@ -129,7 +146,8 @@ impl ImagePredecode {
     fn enqueue(&mut self, source: Arc<Vec<u8>>) {
         let limit = self.host_limit.unwrap_or(MAX_ENTRIES);
         if limit == 0 { return; }
-        let entry = Arc::new(Entry::new(source));
+        let entry = Arc::new(Entry::new(source, self.slot_bytes.unwrap_or(FULL_SLOT_BYTES)));
+        if entry.frame_limit < 4 { return; }
         if crate::resource_workers::submit(crate::resource_workers::Priority::Prefetch,
             Arc::downgrade(&entry), run_job).is_ok() {
             if self.entries.len() >= limit { self.entries.pop_front(); }
@@ -155,7 +173,7 @@ fn run_job(job: Weak<Entry>) {
     if let Some(entry) = job.upgrade() { let _ = entry.prepare(); }
 }
 
-fn decode(bytes: &[u8]) -> Option<RgbaFrame> {
+fn decode(bytes: &[u8], frame_limit: u64) -> Option<RgbaFrame> {
     let file = HgFile::parse(bytes).ok()?;
     let (index, frame) = file
         .frames
@@ -165,7 +183,7 @@ fn decode(bytes: &[u8]) -> Option<RgbaFrame> {
     let pixel_bytes = u64::from(frame.width)
         .checked_mul(u64::from(frame.height))?
         .checked_mul(4)?;
-    if pixel_bytes > MAX_FRAME_BYTES {
+    if pixel_bytes > frame_limit {
         return None;
     }
     let inflated = match frame.encoded_image.as_ref() {
@@ -216,8 +234,8 @@ mod tests {
         }
         assert!(same_encoded(&source, &copy));
         let mut cache = ImagePredecode::default();
-        cache.entries.push_back(Arc::new(Entry::new(Arc::new(copy))));
-        cache.entries.push_back(Arc::new(Entry::new(source.clone())));
+        cache.entries.push_back(Arc::new(Entry::new(Arc::new(copy), FULL_SLOT_BYTES)));
+        cache.entries.push_back(Arc::new(Entry::new(source.clone(), FULL_SLOT_BYTES)));
         assert_eq!(cache.source_index(&source), Some(1));
     }
 
@@ -254,7 +272,7 @@ mod tests {
         let source = Arc::new(hg_frame([120, 156, 83, 5, 0, 0, 38, 0, 38]));
         let changed = Arc::new(hg_frame([120, 156, 83, 3, 0, 0, 39, 0, 39]));
         let mut predecode = ImagePredecode::default();
-        predecode.entries.push_back(Arc::new(Entry::new(source.clone())));
+        predecode.entries.push_back(Arc::new(Entry::new(source.clone(), FULL_SLOT_BYTES)));
         let snapshot = predecode.snapshot();
         assert!(WarmFrame::lookup(&snapshot, &changed).is_none());
         let (first, reused) = WarmFrame::lookup(&snapshot, &source).unwrap();
@@ -273,12 +291,12 @@ mod tests {
     fn pending_snapshot_never_waits_for_an_active_or_revoked_job() {
         let source = Arc::new(hg_frame([120, 156, 83, 5, 0, 0, 38, 0, 38]));
         let mut predecode = ImagePredecode::default();
-        predecode.entries.push_back(Arc::new(Entry::new(source.clone())));
+        predecode.entries.push_back(Arc::new(Entry::new(source.clone(), FULL_SLOT_BYTES)));
         let snapshot = predecode.snapshot();
         let entry = &predecode.entries[0];
         entry.claimed.store(true, Ordering::Release);
         assert!(WarmFrame::lookup(&snapshot, &source).is_none());
-        let completed = decode(&source).unwrap();
+        let completed = decode(&source, MAX_FRAME_BYTES).unwrap();
         assert!(entry.decoded.set(Some(completed.clone())).is_ok());
         let (late, reused) = WarmFrame::lookup(&snapshot, &source).unwrap();
         assert!(reused && completed.pixel_identity().matches(&late));
@@ -290,12 +308,40 @@ mod tests {
     fn pending_predecode_can_fall_back_and_reset() {
         let asset = hg_frame([120, 156, 83, 5, 0, 0, 38, 0, 38]);
         let mut predecode = ImagePredecode::default();
-        let pending = Arc::new(Entry::new(Arc::new(asset.clone())));
+        let pending = Arc::new(Entry::new(Arc::new(asset.clone()), FULL_SLOT_BYTES));
         predecode.entries.push_back(pending.clone());
         assert!(predecode.take(&asset, 0).is_none());
         assert!(predecode.entries.is_empty());
         predecode.entries.push_back(pending);
         predecode.clear();
         assert!(predecode.entries.is_empty());
+    }
+
+    #[test]
+    fn small_slot_reserves_source_and_revokes_larger_jobs() {
+        let source = Arc::new(hg_frame([120, 156, 83, 5, 0, 0, 38, 0, 38]));
+        let slot = source.capacity();
+        assert!(Entry::new(source.clone(), slot + 3).prepare().is_none());
+        assert!(Entry::new(source.clone(), slot + 4).prepare().is_some());
+        let mut predecode = ImagePredecode::default();
+        predecode.set_host_budget(FULL_SLOT_BYTES);
+        predecode.entries.push_back(Arc::new(Entry::new(source, FULL_SLOT_BYTES)));
+        predecode.set_host_budget(MAX_SOURCE_BYTES);
+        assert!(predecode.entries.is_empty());
+    }
+
+    #[test]
+    fn host_budget_keeps_one_slot_from_four_mib_and_clears_below() {
+        let mut predecode = ImagePredecode::default();
+        predecode.set_host_budget(0);
+        assert_eq!(predecode.host_limit, Some(0));
+        predecode.set_host_budget(MAX_SOURCE_BYTES - 1);
+        assert_eq!(predecode.host_limit, Some(0));
+        predecode.set_host_budget(MAX_SOURCE_BYTES);
+        assert_eq!(predecode.host_limit, Some(1));
+        predecode.set_host_budget(24 * 1024 * 1024);
+        assert_eq!(predecode.host_limit, Some(2));
+        predecode.set_host_budget(64 * 1024 * 1024);
+        assert_eq!(predecode.host_limit, Some(MAX_ENTRIES));
     }
 }

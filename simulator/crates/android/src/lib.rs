@@ -35,9 +35,9 @@ struct Sessions {
     clipboard: CString,
     clipboard_units: Vec<u16>,
     message_lists: Vec<u8>,
-    message_revisions: BTreeMap<u64, u64>,
+    message_revisions: BTreeMap<u64, (u64, Vec<(u32, bool)>)>,
     scene_tools: Vec<u8>,
-    scene_revisions: BTreeMap<u64, u64>,
+    scene_revisions: BTreeMap<u64, (u64, Vec<(u32, u32, bool)>)>,
     system_open: Vec<u8>,
     tweet: Vec<u8>,
     dialog: Vec<u8>,
@@ -555,12 +555,29 @@ pub unsafe extern "C" fn cs2_android_message_lists(
         unsafe { *output = std::ptr::null(); *length = 0; }
         let player = sessions.players.get(&id).ok_or("Android session is absent")?;
         let revision = player.message_list_revision();
-        if sessions.message_revisions.get(&id) == Some(&revision) { return Ok(0); }
-        let views = player.message_list_views();
+        if sessions.message_revisions.get(&id).is_some_and(|state| state.0 == revision) {
+            return Ok(0);
+        }
+        let views = player.message_list_snapshots();
         if views.len() > wire_schema::MAX_VIEWS { return Err("Too many message-list views".into()); }
+        let signature = views.clone().map(|view| (view.task, view.visible));
+        if !views.clone().any(|view| view.visible)
+            && let Some(state) = sessions.message_revisions.get_mut(&id)
+            && state.1.iter().copied().eq(signature.clone())
+        {
+            state.0 = revision;
+            return Ok(0);
+        }
+        let visibility = signature.collect();
         let mut bytes = Vec::new();
         append_message_bytes(&mut bytes, &(views.len() as u32).to_le_bytes())?;
         for view in views {
+            if !view.visible {
+                for word in [view.task, 0u32, 0u32] {
+                    append_message_bytes(&mut bytes, &word.to_le_bytes())?;
+                }
+                continue;
+            }
             if view.rows.len() > wire_schema::MAX_MESSAGE_ROWS { return Err("Too many message-list rows".into()); }
             for word in [view.task, u32::from(view.visible), view.rows.len() as u32] {
                 append_message_bytes(&mut bytes, &word.to_le_bytes())?;
@@ -571,7 +588,7 @@ pub unsafe extern "C" fn cs2_android_message_lists(
             }
         }
         sessions.message_lists = bytes;
-        sessions.message_revisions.insert(id, revision);
+        sessions.message_revisions.insert(id, (revision, visibility));
         unsafe {
             *output = sessions.message_lists.as_ptr();
             *length = sessions.message_lists.len();
@@ -597,13 +614,32 @@ pub unsafe extern "C" fn cs2_android_scene_tools(
         unsafe { *output = std::ptr::null(); *length = 0; }
         let player = sessions.players.get(&id).ok_or("Android session is absent")?;
         let revision = player.scene_tool_revision();
-        if sessions.scene_revisions.get(&id) == Some(&revision) { return Ok(0); }
-        let views = player.scene_tool_views();
+        if sessions.scene_revisions.get(&id).is_some_and(|state| state.0 == revision) {
+            return Ok(0);
+        }
+        let views = player.scene_tool_snapshots();
         if views.len() > wire_schema::MAX_VIEWS { return Err("Too many scene-tool views".into()); }
+        if views.clone().any(|view| !matches!(view.kind, 32 | 33)) {
+            return Err("Unknown scene-tool kind".into());
+        }
+        let signature = views.clone().map(|view| (view.task, view.kind, view.visible));
+        if !views.clone().any(|view| view.visible)
+            && let Some(state) = sessions.scene_revisions.get_mut(&id)
+            && state.1.iter().copied().eq(signature.clone())
+        {
+            state.0 = revision;
+            return Ok(0);
+        }
+        let visibility = signature.collect();
         let mut bytes = Vec::new();
         append_message_bytes(&mut bytes, &(views.len() as u32).to_le_bytes())?;
         for view in views {
-            if !matches!(view.kind, 32 | 33) { return Err("Unknown scene-tool kind".into()); }
+            if !view.visible {
+                for word in [view.task, view.kind, 0u32, 0u32] {
+                    append_message_bytes(&mut bytes, &word.to_le_bytes())?;
+                }
+                continue;
+            }
             let row_count = if view.kind == 33 { Some(view.scenes.len()) }
                 else { view.records.len().checked_add(view.variables.len())
                     .and_then(|count| count.checked_add(view.log.len())).and_then(|count| count.checked_add(1)) }
@@ -618,7 +654,7 @@ pub unsafe extern "C" fn cs2_android_scene_tools(
                             view.encoding.decode(&scene.scene), scene.value as i32))?;
                 }
             } else {
-                for (index, record) in view.records.into_iter().enumerate() {
+                for (index, record) in view.records.iter().enumerate() {
                     let mut text = view.encoding.decode(&record.name);
                     for offset in (0x108..0x160).step_by(4) {
                         let value = record.word(offset).ok_or("Scene-tool record lost its fixed fields")?;
@@ -627,20 +663,20 @@ pub unsafe extern "C" fn cs2_android_scene_tools(
                     append_inspector_row(&mut bytes, index as u32,
                         &view.encoding.decode(&record.label), &text)?;
                 }
-                for (index, value) in view.variables.into_iter().enumerate() {
+                for (index, &value) in view.variables.iter().enumerate() {
                     append_inspector_row(&mut bytes, 1_000_000 + index as u32, "variable",
                         &format!("{index}: {} (0x{value:08x})", value as i32))?;
                 }
-                for (index, text) in view.log.into_iter().enumerate() {
+                for (index, text) in view.log.iter().enumerate() {
                     append_inspector_row(&mut bytes, 2_000_000 + index as u32, "log",
-                        &view.encoding.decode(&text))?;
+                        &view.encoding.decode(text))?;
                 }
                 append_inspector_row(&mut bytes, 3_000_000, "stack",
                     &format!("offset={} (0x{:08x})", view.stack_offset, view.stack_offset))?;
             }
         }
         sessions.scene_tools = bytes;
-        sessions.scene_revisions.insert(id, revision);
+        sessions.scene_revisions.insert(id, (revision, visibility));
         unsafe { *output = sessions.scene_tools.as_ptr(); *length = sessions.scene_tools.len(); }
         Ok(1)
     })

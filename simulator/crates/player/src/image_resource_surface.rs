@@ -148,32 +148,78 @@ pub(super) fn validate(s: &Surface, layers: &[ResourceLayer], geometry: &PlanGeo
 
 pub(super) fn redraw(layers: &[ResourceLayer], s: &Surface, current: &RgbaFrame) -> Result<RgbaFrame> {
     let _timing = crate::measure_host_phase(crate::HostPhase::ComposeResourceRedraw);
-    let mut target = LayerComposition {
-        width: current.width(), height: current.height(), pixels: current.pixels().to_vec(),
-        metadata: current.metadata(), attributes: current.hg_attributes().as_map().clone(),
+    let frame_bounds = [0, 0, current.width() as i32, current.height() as i32];
+    let mut has_dirty = false;
+    let mut clipped_dirty = Vec::new();
+    let mut dirty_union = None;
+    for r in s.dirty.iter().flatten() {
+        has_dirty = true;
+        if let Some(clipped) = intersect(*r, frame_bounds) {
+            dirty_union = union(dirty_union, Some(clipped));
+            clipped_dirty.push(clipped);
+        }
+    }
+    let Some([u0, u1, u2, u3]) = dirty_union else {
+        let mut attributes = current.hg_attributes().as_map().clone();
+        if has_dirty {
+            for (layer, _) in layers.iter().zip(&s.registrations) {
+                let animated = layer.animation.timeline().is_some();
+                if animated && layer.animation.display().visible == 0 { continue; }
+                attributes.extend(
+                    layer.frames[&layer.selected].hg_attributes().iter().map(|(&id, &values)| (id, values))
+                );
+            }
+        }
+        return Ok(current.clone().with_hg_attributes(HgFrameAttributes::new(attributes)));
     };
+    let patch_w = (u2 - u0) as u32;
+    let patch_h = (u3 - u1) as u32;
+    let patch_len = patch_w as usize * patch_h as usize * 4;
+    let mut patch_pixels = vec![0u8; patch_len];
     // Clear/draw in ORIGINAL list-local coordinates. Current offset and its
     // larger dimensions are not the list origin; expansion must survive.
-    for r in s.dirty.iter().flatten() {
-        let clipped = intersect(*r, [0, 0, target.width as i32, target.height as i32]);
-        if let Some(r) = clipped {
+    if clipped_dirty.len() > 1 {
+        let src = current.pixels();
+        let src_stride = current.width() as usize * 4;
+        let dst_stride = patch_w as usize * 4;
+        for ly in 0..patch_h as usize {
+            let src_start = (u1 as usize + ly) * src_stride + u0 as usize * 4;
+            let dst_start = ly * dst_stride;
+            patch_pixels[dst_start..dst_start + dst_stride]
+                .copy_from_slice(&src[src_start..src_start + dst_stride]);
+        }
+        for r in &clipped_dirty {
             for y in r[1]..r[3] {
-                let start = (y as usize * target.width as usize
-                    + r[0] as usize) * 4;
-                target.pixels[start..start + (r[2] - r[0]) as usize * 4].fill(0);
+                let start = ((y - u1) as usize * patch_w as usize + (r[0] - u0) as usize) * 4;
+                patch_pixels[start..start + (r[2] - r[0]) as usize * 4].fill(0);
             }
         }
     }
+    let mut target = LayerComposition {
+        width: patch_w, height: patch_h, pixels: patch_pixels,
+        metadata: current.metadata(), attributes: current.hg_attributes().as_map().clone(),
+    };
     for (layer, registration) in layers.iter().zip(&s.registrations) {
         let animated = layer.animation.timeline().is_some();
         let d = layer.animation.display();
         if animated && d.visible == 0 { continue; }
-        for r in s.dirty.iter().flatten() {
-            target.draw_animation_at(&layer.frames[&layer.selected], placement(layer, registration),
-                if animated { d.compose((0., 0.), 255, 1).blend as u32 } else { 255 }, Some(*r))?;
+        let frame = &layer.frames[&layer.selected];
+        let pos = placement(layer, registration);
+        let local_pos = [i64::from(pos[0]) - i64::from(u0), i64::from(pos[1]) - i64::from(u1)];
+        let opacity = if animated { d.compose((0., 0.), 255, 1).blend as u32 } else { 255 };
+        for r in &clipped_dirty {
+            let local_clip = [r[0] - u0, r[1] - u1, r[2] - u0, r[3] - u1];
+            target.draw_animation_at(frame, local_pos, opacity, Some(local_clip))?;
         }
     }
-    target.finish()
+    if patch_w == current.width() && patch_h == current.height() {
+        target.finish()
+    } else {
+        let rect = cs2_renderer::Rect::new(u0, u1, patch_w, patch_h);
+        current.replace_region_rgba(rect, &target.pixels)
+            .map(|frame| frame.with_hg_attributes(HgFrameAttributes::new(target.attributes)))
+            .map_err(|_| native_state_error("resource list dirty-region update failed"))
+    }
 }
 
 #[cfg(test)]

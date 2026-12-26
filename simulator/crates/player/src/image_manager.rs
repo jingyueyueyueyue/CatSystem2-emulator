@@ -1723,41 +1723,57 @@ impl LayerComposition {
         let meta = source.metadata();
         let at = [meta.offset[0].wrapping_add(position[0]).wrapping_sub(self.metadata.offset[0]),
             meta.offset[1].wrapping_add(position[1]).wrapping_sub(self.metadata.offset[1])];
-        self.draw_animation_at(source, at, opacity, None)
+        self.draw_animation_at(source, [i64::from(at[0]), i64::from(at[1])], opacity, None)
     }
 
-    fn draw_animation_at(&mut self, source: &RgbaFrame, at: [i32; 2], opacity: u32,
+    fn draw_animation_at(&mut self, source: &RgbaFrame, at: [i64; 2], opacity: u32,
         clip: Option<[i32; 4]>) -> Result<()> {
         self.attributes.extend(source.hg_attributes().iter().map(|(&id, &values)| (id, values)));
         if opacity == 0 { return Ok(()); }
+        let y_min = clip.map_or(0, |r| i64::from(r[1]).max(0));
+        let y_max = clip.map_or(i64::from(self.height), |r| i64::from(r[3]).min(i64::from(self.height)));
+        let x_min = clip.map_or(0, |r| i64::from(r[0]).max(0));
+        let x_max = clip.map_or(i64::from(self.width), |r| i64::from(r[2]).min(i64::from(self.width)));
+        if y_min >= y_max || x_min >= x_max { return Ok(()); }
+        let sy_start = (y_min - at[1]).max(0).min(i64::from(source.height())) as u32;
+        let sy_end = (y_max - at[1]).max(0).min(i64::from(source.height())) as u32;
+        let sx_start = (x_min - at[0]).max(0).min(i64::from(source.width())) as u32;
+        let sx_end = (x_max - at[0]).max(0).min(i64::from(source.width())) as u32;
+        if sy_start >= sy_end || sx_start >= sx_end { return Ok(()); }
         let meta = source.metadata();
         let opaque = match meta.container {
             cs2_renderer::HgContainer::Hg3V300 => meta.alpha_flag == 0,
             _ => !source.has_alpha(),
         };
-        for sy in 0..source.height() {
-            let y = i64::from(at[1]) + i64::from(sy);
-            if y < 0 || y >= i64::from(self.height) { continue; }
-            if clip.is_some_and(|r| y < i64::from(r[1]) || y >= i64::from(r[3])) { continue; }
-            for sx in 0..source.width() {
-                let x = i64::from(at[0]) + i64::from(sx);
-                if x < 0 || x >= i64::from(self.width) { continue; }
-                if clip.is_some_and(|r| x < i64::from(r[0]) || x >= i64::from(r[2])) { continue; }
-                let input = (sy as usize * source.width() as usize + sx as usize) * 4;
-                let output = (y as usize * self.width as usize + x as usize) * 4;
-                let pixel: [u8; 4] = source.pixels()[input..input + 4].try_into().unwrap();
-                if opaque && opacity == 255 {
-                    self.pixels[output..output + 4].copy_from_slice(&pixel);
-                } else {
-                    super::list_native::blend_list_pixel(&mut self.pixels[output..output + 4], pixel, opacity);
-                    for neighbor in [x - 1, x + 1] {
-                        if clip.is_some_and(|r| neighbor < i64::from(r[0]) || neighbor >= i64::from(r[2])) {
-                            continue;
-                        }
-                        if neighbor >= 0 && neighbor < i64::from(self.width) {
-                            let at = (y as usize * self.width as usize + neighbor as usize) * 4;
-                            super::image_blit::seed_rgb(&mut self.pixels[at..at + 4], pixel);
-                        }
+        let src = source.pixels();
+        let src_width = source.width() as usize;
+        let dst_width = self.width as usize;
+        if opaque && opacity == 255 {
+            let row_bytes = (sx_end - sx_start) as usize * 4;
+            let dst_x = (at[0] + i64::from(sx_start)) as usize;
+            for sy in sy_start..sy_end {
+                let y = (at[1] + i64::from(sy)) as usize;
+                let input = (sy as usize * src_width + sx_start as usize) * 4;
+                let output = (y * dst_width + dst_x) * 4;
+                self.pixels[output..output + row_bytes]
+                    .copy_from_slice(&src[input..input + row_bytes]);
+            }
+            return Ok(());
+        }
+        for sy in sy_start..sy_end {
+            let y = (at[1] + i64::from(sy)) as usize;
+            let src_row = sy as usize * src_width;
+            let dst_row = y * dst_width;
+            for sx in sx_start..sx_end {
+                let x = at[0] + i64::from(sx);
+                let input = (src_row + sx as usize) * 4;
+                let output = (dst_row + x as usize) * 4;
+                let pixel = [src[input], src[input + 1], src[input + 2], src[input + 3]];
+                super::list_native::blend_list_pixel(&mut self.pixels[output..output + 4], pixel, opacity);
+                for neighbor in [x - 1, x + 1] {
+                    if neighbor >= x_min && neighbor < x_max {
+                        let neighbor_at = (dst_row + neighbor as usize) * 4;
+                        super::image_blit::seed_rgb(&mut self.pixels[neighbor_at..neighbor_at + 4], pixel);
                     }
                 }
             }

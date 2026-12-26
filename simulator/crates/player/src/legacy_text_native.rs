@@ -1192,6 +1192,7 @@ impl LegacyTextObject {
                     let glyph =
                         device.legacy_mask(font_request, record.character.unwrap(), raster_size)?;
                     super::message_backend::paint_message_mask(
+                        device,
                         &mut self.surface,
                         &glyph,
                         record.position,

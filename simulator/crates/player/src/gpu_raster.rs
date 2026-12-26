@@ -1249,6 +1249,21 @@ fn list_seed_requires_complete_dirty_coverage() {
     assert!(!list_region_is_clear(region, &[]));
 }
 
+pub(super) fn can_draw_list_group_local(
+    size: [u32; 2], areas: &[Rect], draws: &[RasterJob<'_>], previous: RenderRevision,
+) -> bool {
+    if list_raster_mode() != ListRasterMode::Batched
+        || local_list_regions_for_size(size, areas, draws).is_none()
+    {
+        return false;
+    }
+    RASTER.with_borrow(|slot| {
+        slot.as_ref().is_some_and(|raster| {
+            previous.device == raster.device_generation && !raster.failed.load(Ordering::Relaxed)
+        })
+    })
+}
+
 pub(super) fn draw_list_group_local(
     canvas: &mut Canvas, areas: &[Rect], draws: &[RasterJob<'_>], previous: RenderRevision,
 ) -> Result<Option<RenderRevision>> {
@@ -1289,15 +1304,22 @@ fn record_list_gpu_draws(raster: &mut Raster, draws: &[RasterJob<'_>], regions: 
 }
 
 fn local_list_regions(canvas: &Canvas, areas: &[Rect], draws: &[RasterJob<'_>]) -> Option<Vec<RasterRect>> {
-    if canvas.device_pixels().is_some() || draws.is_empty() || draws.len() > 1024 || areas.is_empty() {
+    if canvas.device_pixels().is_some() {
+        return None;
+    }
+    local_list_regions_for_size([canvas.width(), canvas.height()], areas, draws)
+}
+
+fn local_list_regions_for_size(size: [u32; 2], areas: &[Rect], draws: &[RasterJob<'_>]) -> Option<Vec<RasterRect>> {
+    if draws.is_empty() || draws.len() > 1024 || areas.is_empty() {
         return None;
     }
     let mut regions: Vec<RasterRect> = Vec::with_capacity(areas.len());
     let mut pixels = 0u64;
     for &area in areas {
         if area.width == 0 || area.height == 0
-            || i64::from(area.x) + i64::from(area.width) > i64::from(canvas.width())
-            || i64::from(area.y) + i64::from(area.height) > i64::from(canvas.height())
+            || i64::from(area.x) + i64::from(area.width) > i64::from(size[0])
+            || i64::from(area.y) + i64::from(area.height) > i64::from(size[1])
         {
             return None;
         }
@@ -1309,7 +1331,7 @@ fn local_list_regions(canvas: &Canvas, areas: &[Rect], draws: &[RasterJob<'_>]) 
         pixels = pixels.checked_add(region.pixels())?;
         regions.push(region);
     }
-    let full = u64::from(canvas.width()).checked_mul(u64::from(canvas.height()))?;
+    let full = u64::from(size[0]).checked_mul(u64::from(size[1]))?;
     if pixels >= full { return None; }
     for job in draws {
         if job.atlas.is_some()

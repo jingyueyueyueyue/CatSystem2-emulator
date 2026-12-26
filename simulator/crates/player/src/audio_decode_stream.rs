@@ -20,6 +20,8 @@ struct IndexedPacket {
 pub(super) struct IndexedVorbis {
     pub(super) metadata: AudioMetadata,
     pub(super) encoded: Arc<Vec<u8>>,
+    ident: IdentHeader,
+    setup: SetupHeader,
     packets: Vec<IndexedPacket>,
 }
 
@@ -97,6 +99,8 @@ impl IndexedVorbis {
         Ok(Some(Self {
             metadata,
             encoded,
+            ident,
+            setup,
             packets,
         }))
     }
@@ -177,12 +181,10 @@ impl IndexedVorbis {
     }
 
     pub(super) fn reader(&self) -> RuntimeResult<VorbisReader<'_>> {
-        let mut stream = PacketReader::new(Cursor::new(self.encoded.as_slice()));
-        let ((ident, _, setup), _) = read_headers(&mut stream).map_err(packet_error)?;
         Ok(VorbisReader {
             source: self,
-            ident,
-            setup,
+            ident: &self.ident,
+            setup: &self.setup,
             window: PreviousWindowRight::new(),
             packet_index: None,
             packet_pcm: Vec::new(),
@@ -194,8 +196,8 @@ impl IndexedVorbis {
 
 pub(super) struct VorbisReader<'a> {
     source: &'a IndexedVorbis,
-    ident: IdentHeader,
-    setup: SetupHeader,
+    ident: &'a IdentHeader,
+    setup: &'a SetupHeader,
     window: PreviousWindowRight,
     packet_index: Option<usize>,
     packet_pcm: Vec<i16>,
@@ -268,8 +270,8 @@ impl VorbisReader<'_> {
             self.window = PreviousWindowRight::new();
             if let Some(previous) = index.checked_sub(1) {
                 decode_packet(
-                    &self.ident,
-                    &self.setup,
+                    self.ident,
+                    self.setup,
                     &self.source.packets[previous].encoded,
                     &mut self.window,
                 )?;
@@ -277,7 +279,7 @@ impl VorbisReader<'_> {
         }
         let packet = &self.source.packets[index];
         self.packet_index = None;
-        let mut pcm = decode_packet(&self.ident, &self.setup, &packet.encoded, &mut self.window)?;
+        let mut pcm = decode_packet(self.ident, self.setup, &packet.encoded, &mut self.window)?;
         let channels = usize::from(self.source.metadata.channels);
         if pcm.len() != packet.decoded_frames * channels {
             return Err(packet_error("decoded length differs from indexed frames"));

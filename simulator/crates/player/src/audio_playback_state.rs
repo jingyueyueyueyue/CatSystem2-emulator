@@ -67,6 +67,7 @@ impl QueueState {
 pub(crate) struct TrackedOutput {
     output: Box<dyn crate::movie_audio::MovieAudioOutput>,
     queue: QueueState,
+    front_offset: usize,
     base: u64,
     rate: u32,
     channels: u8,
@@ -91,18 +92,26 @@ impl TrackedOutput {
             }
             saved.clone()
         } else { QueueState { consumed: 0, submitted: 0, chunks: VecDeque::new() } };
-        Ok(Self { base: queue.consumed, output, queue, rate, channels, unavailable: None })
+        Ok(Self { base: queue.consumed, output, queue, front_offset: 0, rate, channels, unavailable: None })
     }
     fn retire(&mut self, frames: u64) -> cs2_runtime::RuntimeResult<()> {
         let consumed = self.base.checked_add(frames).ok_or_else(|| error("SOUND device timeline overflow"))?;
         if consumed < self.queue.consumed || consumed > self.queue.submitted { return Err(error("SOUND device frame counter left its submitted PCM timeline")); }
+        let channels = usize::from(self.channels);
         let mut remaining = (consumed - self.queue.consumed) as usize;
         while remaining != 0 {
-            let front = self.queue.chunks.front_mut().ok_or_else(|| error("SOUND device queue lost accepted PCM"))?;
-            let count = remaining.min(front.len() / usize::from(self.channels));
-            front.drain(..count * usize::from(self.channels));
+            let front_len = self.queue.chunks.front().ok_or_else(|| error("SOUND device queue lost accepted PCM"))?.len();
+            let available = front_len.saturating_sub(self.front_offset);
+            let count = remaining.min(available / channels);
+            if count == 0 && self.front_offset < front_len {
+                return Err(error("SOUND device queue is not frame aligned"));
+            }
+            self.front_offset += count * channels;
             remaining -= count;
-            if front.is_empty() { self.queue.chunks.pop_front(); }
+            if self.front_offset >= front_len {
+                self.queue.chunks.pop_front();
+                self.front_offset = 0;
+            }
         }
         self.queue.consumed = consumed;
         Ok(())
@@ -111,8 +120,22 @@ impl TrackedOutput {
         if let Some(reason) = &self.unavailable { return Err(error(reason)); }
         let frames = self.output.checkpoint_position_frames()?;
         self.retire(frames)?;
-        self.queue.validate(self.channels)?;
-        Ok(self.queue.clone())
+        let mut chunks = VecDeque::with_capacity(self.queue.chunks.len());
+        let mut iter = self.queue.chunks.iter();
+        if let Some(front) = iter.next() {
+            let tail = front
+                .get(self.front_offset..)
+                .ok_or_else(|| error("SOUND device queue offset exceeded front chunk"))?;
+            chunks.push_back(tail.to_vec());
+            chunks.extend(iter.cloned());
+        }
+        let captured = QueueState {
+            consumed: self.queue.consumed,
+            submitted: self.queue.submitted,
+            chunks,
+        };
+        captured.validate(self.channels)?;
+        Ok(captured)
     }
 }
 #[cfg(any(windows, target_os = "android"))]
@@ -124,22 +147,37 @@ impl crate::movie_audio::MovieAudioOutput for TrackedOutput {
         self.queue.submitted = submitted;
         if self.unavailable.is_none() {
             self.queue.chunks.push_back(samples.to_vec());
-            if self.queue.chunks.len() > 1024 || self.queue.chunks.iter().map(Vec::len).sum::<usize>() > 4 * 1024 * 1024 {
+            if self.queue.chunks.len() > 1024
+                || self.queue.chunks.iter().map(Vec::len).sum::<usize>().saturating_sub(self.front_offset) > 4 * 1024 * 1024
+            {
                 self.unavailable = Some("SOUND device queue exceeded checkpoint tracking bound".into());
                 self.queue.chunks.clear();
+                self.front_offset = 0;
             }
         }
         Ok(true)
     }
     fn position_seconds(&mut self) -> cs2_runtime::RuntimeResult<f64> {
-        let seconds = self.output.position_seconds()?;
         if self.unavailable.is_none() {
-            let result = self.output.checkpoint_position_frames().and_then(|frames| self.retire(frames));
-            if let Err(cause) = result {
-                self.unavailable = Some(cause.to_string());
-                self.queue.chunks.clear();
+            match self.output.checkpoint_position_frames() {
+                Ok(frames) => {
+                    if let Err(cause) = self.retire(frames) {
+                        self.unavailable = Some(cause.to_string());
+                        self.queue.chunks.clear();
+                        self.front_offset = 0;
+                        return Ok(self.base as f64 / f64::from(self.rate)
+                            + frames as f64 / f64::from(self.rate));
+                    }
+                    return Ok(self.queue.consumed as f64 / f64::from(self.rate));
+                }
+                Err(cause) => {
+                    self.unavailable = Some(cause.to_string());
+                    self.queue.chunks.clear();
+                    self.front_offset = 0;
+                }
             }
         }
+        let seconds = self.output.position_seconds()?;
         Ok(self.base as f64 / f64::from(self.rate) + seconds)
     }
     fn checkpoint_position_frames(&mut self) -> cs2_runtime::RuntimeResult<u64> { Ok(self.capture()?.consumed) }

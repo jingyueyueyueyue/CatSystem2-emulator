@@ -694,6 +694,41 @@ impl ImportDialog {
 }
 
 #[cfg(windows)]
+#[derive(Default)]
+struct HighResTimerGuard {
+    active: bool,
+}
+
+#[cfg(windows)]
+impl HighResTimerGuard {
+    fn set_active(&mut self, active: bool) {
+        #[link(name = "winmm")]
+        unsafe extern "system" {
+            fn timeBeginPeriod(period: u32) -> u32;
+            fn timeEndPeriod(period: u32) -> u32;
+        }
+        if active == self.active {
+            return;
+        }
+        if active {
+            if unsafe { timeBeginPeriod(1) } == 0 {
+                self.active = true;
+            }
+        } else {
+            let _ = unsafe { timeEndPeriod(1) };
+            self.active = false;
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        self.set_active(false);
+    }
+}
+
+#[cfg(windows)]
 pub fn run_windowed(path: impl AsRef<Path>) -> Result<()> {
     use std::time::Instant;
     use winit::application::ApplicationHandler;
@@ -712,6 +747,8 @@ pub fn run_windowed(path: impl AsRef<Path>) -> Result<()> {
         image_dialog: Option<ImportDialog>,
         applied_title: String,
         fullscreen: bool,
+        focused: bool,
+        timer: HighResTimerGuard,
         error: Option<String>,
     }
 
@@ -758,6 +795,8 @@ pub fn run_windowed(path: impl AsRef<Path>) -> Result<()> {
                 }
             };
             window.set_ime_allowed(true);
+            let size = window.inner_size();
+            self.timer.set_active(self.focused && size.width > 0 && size.height > 0);
             self.player = Some(player);
             self.presenter = Some(presenter);
             self.window = Some(window);
@@ -804,12 +843,15 @@ pub fn run_windowed(path: impl AsRef<Path>) -> Result<()> {
             }
             match event {
                 WindowEvent::CloseRequested => event_loop.exit(),
-                WindowEvent::Focused(_) => {
+                WindowEvent::Focused(focused) => {
+                    self.focused = focused;
+                    self.timer.set_active(focused && size.width > 0 && size.height > 0);
                     if let Some(presenter) = &self.presenter { presenter.discard_pending(); }
                     self.pacer.reset(Instant::now());
                     window.request_redraw();
                 }
-                WindowEvent::Resized(_) => {
+                WindowEvent::Resized(new_size) => {
+                    self.timer.set_active(self.focused && new_size.width > 0 && new_size.height > 0);
                     if let Some(presenter) = &self.presenter { presenter.discard_pending(); }
                     window.request_redraw();
                 }
@@ -882,11 +924,14 @@ pub fn run_windowed(path: impl AsRef<Path>) -> Result<()> {
         image_dialog: None,
         applied_title: String::new(),
         fullscreen: false,
+        focused: true,
+        timer: HighResTimerGuard::default(),
         error: None,
     };
     event_loop
         .run_app(&mut app)
         .context("run Windows event loop")?;
+    app.timer.set_active(false);
     if let Some(player) = app.player.as_mut() { player.cancel_host_image_imports(); }
     if let Some(error) = app.error {
         settings_menu_windows::show_runtime_error(&error);

@@ -9,7 +9,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 
 final class HostWire {
-    static final long SIGNATURE = 0xa87d1ae289b50c22L;
+    static final long SIGNATURE = 0x3e8df647da003596L;
     static final int MAX_BYTES = 67108864;
     static final class Row {
         final int input; final String name, text;

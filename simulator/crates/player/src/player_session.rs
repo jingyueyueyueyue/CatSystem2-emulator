@@ -10,8 +10,9 @@ impl HeadlessPlayer {
     pub fn open_window_session(path: impl AsRef<Path>) -> Result<Self> {
         #[cfg(all(windows, feature = "gpu-raster"))]
         gpu_raster::enable_window_device_output();
+        let available = fes_task_platform::ImageListMemory::for_host().available_bytes();
         let open = || Self::open_internal(path.as_ref(), None,
-            cs2_runtime::resource_router::GameLanguage::Automatic, ScriptRandom::for_session(), Some(0));
+            cs2_runtime::resource_router::GameLanguage::Automatic, ScriptRandom::for_session(), Some(available));
         #[cfg(all(windows, feature = "gpu-raster"))]
         let open = || gpu_raster::open_with_device(open);
         let mut player = open()?;
@@ -207,8 +208,8 @@ impl HeadlessPlayer {
         player.data_services.native_profile = player.scan.engine.primary_executable.as_ref()
             .and_then(|binary| cs2_runtime::native_profile::profile_for_pe_sha256(&binary.sha256, None));
         if let Some(available) = available_memory_bytes {
-            player.enable_host_fast_forward(available);
-            player.configure_resource_cache_budgets(available);
+            let emote_budget = player.enable_host_fast_forward(available);
+            player.configure_resource_cache_budgets(available, emote_budget);
             player.data_services.image_list_memory = fes_task_platform::ImageListMemory::new(available);
         }
         #[cfg(windows)]

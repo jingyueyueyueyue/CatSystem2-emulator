@@ -328,7 +328,6 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         playerThread = new HandlerThread("CS2 player");
         playerThread.start();
         worker = new Handler(playerThread.getLooper());
@@ -2395,7 +2394,7 @@ public abstract class PlayerEngineActivity extends ComponentActivity implements 
         boolean primaryDown = down && button == 0;
         long eventToUiMs = primaryDown ? Math.max(0, SystemClock.uptimeMillis() - event.getEventTime()) : -1;
         long inputUiMonoUs = primaryDown ? System.nanoTime() / 1000 : 0;
-        if (primaryDown) {
+        if (primaryDown && android.util.Log.isLoggable("CS2Perf", android.util.Log.DEBUG)) {
             android.util.Log.i("CS2Perf", "primary_down_ui session=" + handle
                 + " input_ui_mono_us=" + inputUiMonoUs + " event_to_ui_ms=" + eventToUiMs);
         }

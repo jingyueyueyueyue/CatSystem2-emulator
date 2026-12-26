@@ -417,9 +417,13 @@ impl HeadlessPlayer {
     }
 
     pub(crate) fn encode_fes_graph_host(&self, host: Vec<u8>) -> Result<Vec<u8>> {
+        Self::encode_fes_graph_host_with_tasks(host, self.capture_fes_task_state()?)
+    }
+
+    pub(crate) fn encode_fes_graph_host_with_tasks(host: Vec<u8>, tasks: Vec<u8>) -> Result<Vec<u8>> {
         let mut bytes = HOST_TAG.to_vec();
         bytes.extend_from_slice(&wire::encode_component(&HostEnvelope {
-            version: 1, host, tasks: self.capture_fes_task_state()?,
+            version: 1, host, tasks,
         })?);
         Ok(bytes)
     }

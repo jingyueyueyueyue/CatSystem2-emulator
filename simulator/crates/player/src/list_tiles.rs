@@ -829,6 +829,9 @@ fn draw_list_layers_local(
     if jobs.is_empty() || jobs.iter().all(|job| matches!(job.operation, crate::gpu_raster::Draw::Copy { .. })) {
         return Ok(None);
     }
+    if !crate::gpu_raster::can_draw_list_group_local([old.width(), old.height()], areas, &jobs, previous) {
+        return Ok(None);
+    }
     let mut pixels = Vec::new();
     pixels.try_reserve_exact(old.pixels().len()).context("allocate local image-list snapshot")?;
     pixels.extend_from_slice(old.pixels());

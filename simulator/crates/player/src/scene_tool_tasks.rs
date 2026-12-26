@@ -45,6 +45,19 @@ pub(crate) struct SceneToolStore {
     revision: u64,
 }
 
+#[derive(Clone, Copy)]
+pub struct SceneToolSnapshot<'a> {
+    pub task: u32,
+    pub kind: u32,
+    pub visible: bool,
+    pub records: &'a [SceneDebugRecord],
+    pub log: &'a [Vec<u8>],
+    pub variables: &'a [u32],
+    pub stack_offset: u32,
+    pub scenes: &'a [SceneListEntry],
+    pub encoding: ScriptTextEncoding,
+}
+
 struct Tool {
     kind: u32,
     source: u32,
@@ -164,6 +177,13 @@ impl SceneToolStore {
 }
 
 impl HeadlessPlayer {
+    pub fn scene_tool_snapshots(&self) -> impl ExactSizeIterator<Item = SceneToolSnapshot<'_>> + Clone {
+        self.data_services.tasks.scene_tools.tasks.iter().map(|(&task, data)| SceneToolSnapshot {
+            task, kind: data.kind, visible: data.visible, records: &data.records, log: &data.log,
+            variables: &data.variables, stack_offset: data.stack_offset, scenes: &data.scenes, encoding: data.encoding,
+        })
+    }
+
     pub fn scene_tool_revision(&self) -> u64 { self.data_services.tasks.scene_tools.revision }
     pub fn scene_tool_views(&self) -> Vec<SceneToolView> {
         let store = &self.data_services.tasks.scene_tools;

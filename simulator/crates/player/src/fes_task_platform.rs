@@ -572,6 +572,20 @@ impl ImageListMemory {
         Self { available_bytes }
     }
 
+    pub(super) fn available_bytes(&self) -> u64 {
+        self.available_bytes
+    }
+
+    #[cfg(windows)]
+    pub(super) fn for_host() -> Self {
+        Self::for_windows_host()
+    }
+
+    #[cfg(not(windows))]
+    pub(super) fn for_host() -> Self {
+        Self::default()
+    }
+
     pub(super) fn limit(&self) -> u64 {
         (self.available_bytes / 8).clamp(BASE_IMAGE_LIST_BYTES, MAX_IMAGE_LIST_BYTES)
     }
@@ -609,6 +623,15 @@ fn retained_frame_budget_has_a_stable_floor_and_scales_with_available_memory() {
     assert_eq!(ImageListMemory::default().retained_frame_limit(), 512 * MIB as usize);
     assert_eq!(ImageListMemory::new(3 * 1024 * MIB).retained_frame_limit(), 768 * MIB as usize);
     assert_eq!(ImageListMemory::new(u64::MAX).retained_frame_limit(), 1024 * MIB as usize);
+}
+
+#[cfg(test)]
+#[test]
+fn available_bytes_reports_sampled_memory() {
+    assert_eq!(ImageListMemory::default().available_bytes(), 0);
+    assert_eq!(ImageListMemory::new(4_u64 << 30).available_bytes(), 4_u64 << 30);
+    #[cfg(not(windows))]
+    assert_eq!(ImageListMemory::for_host().available_bytes(), 0);
 }
 
 impl LoggingHost<'_> {

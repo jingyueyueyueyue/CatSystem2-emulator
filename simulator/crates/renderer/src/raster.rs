@@ -172,7 +172,7 @@ pub fn draw_pixel_rows(
     let use_row_pool = *USE_ROW_POOL.get_or_init(|| {
         match std::env::var("CS2_RENDERER_ROW_POOL") {
             Ok(value) => value == "1",
-            Err(_) => cfg!(target_os = "android"),
+            Err(_) => true,
         }
     });
     if use_row_pool {

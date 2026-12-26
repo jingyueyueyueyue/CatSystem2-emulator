@@ -36,9 +36,9 @@ pub(super) use render_tasks::RenderTaskStore;
 pub(super) use export_tasks::ExportTaskStore;
 pub(crate) use export_tasks::{ExportSoundPrompt, ExportSoundQuestion};
 pub(crate) use render_tasks::RenderTaskOperation;
-pub use message_list_tasks::MessageListView;
+pub use message_list_tasks::{MessageListSnapshot, MessageListView};
 pub(super) use message_list_tasks::MessageListStore;
-pub use scene_tool_tasks::SceneToolView;
+pub use scene_tool_tasks::{SceneToolSnapshot, SceneToolView};
 pub(super) use scene_tool_tasks::SceneToolStore;
 pub(crate) use scene_tool_tasks::PreparedSceneMessageMemory;
 #[path = "native_object_state.rs"]
